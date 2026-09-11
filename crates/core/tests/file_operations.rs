@@ -220,7 +220,24 @@ fn transfer_keeps_staging_private_and_preserves_directory_modes() {
                 cut,
             },
             true,
-            &|| Ok(()),
+            &|| {
+                for entry in fs::read_dir(&dest).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".shell-projection-transfer-")
+                    {
+                        assert_eq!(
+                            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                            0o700,
+                            "staging root must stay private and writable until installation"
+                        );
+                    }
+                }
+                Ok(())
+            },
             &|patch| {
                 if patch["phase"] == "copying" {
                     let stage = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
@@ -294,7 +311,8 @@ fn failed_install_cleans_staging_after_read_only_modes_are_restored() {
                     .unwrap()
                     .to_string_lossy()
                     .starts_with(".shell-projection-transfer-")
-                    && fs::metadata(path).unwrap().permissions().mode() & 0o777 == 0o550
+                    && fs::metadata(path.join("nested"))
+                        .is_ok_and(|metadata| metadata.permissions().mode() & 0o777 == 0o550)
                     && !injected.swap(true, Ordering::SeqCst)
                 {
                     fs::write(dest.join("source"), "concurrent destination").unwrap();

@@ -277,17 +277,15 @@ pub fn transfer(
             }
             // Keep staging directories private and writable while building the tree.
             // Restore children first so restrictive parent modes cannot block traversal.
+            // Keep the root at 0700 through installation: some macOS filesystems
+            // reject renaming a read-only directory. This also keeps staging private.
             for item in items
                 .iter()
                 .rev()
-                .filter(|item| item.metadata["type"] == "directory")
+                .filter(|item| item.metadata["type"] == "directory" && !item.relative.is_empty())
             {
                 check()?;
-                let path = if item.relative.is_empty() {
-                    stage.clone()
-                } else {
-                    path_join(&stage, &item.relative)
-                };
+                let path = path_join(&stage, &item.relative);
                 let mode = item.metadata["mode"].as_str().ok_or("資料夾權限無效")?;
                 let mode = &mode[mode.len().saturating_sub(3)..];
                 chmod(destination, &path, &format!("{mode:0>3}"))?;
@@ -298,6 +296,13 @@ pub fn transfer(
                 json!({"from":stage,"to":target,"expected":existing["signature"]}),
             )?;
             cleanup.clear();
+            if items[0].metadata["type"] == "directory" {
+                let mode = items[0].metadata["mode"].as_str().ok_or("資料夾權限無效")?;
+                let mode = &mode[mode.len().saturating_sub(3)..];
+                // Do not cancel between installation and restoring the root mode.
+                // If chmod fails, retain both the installed copy and the source.
+                chmod(destination, &target, &format!("{mode:0>3}"))?;
+            }
             progress(json!({"copied":root,"destination":target,"phase":"committed"}));
             if options.cut {
                 // Validate every original before deleting anything. Remove only the enumerated files;
