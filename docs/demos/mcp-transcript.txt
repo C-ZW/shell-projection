@@ -1,0 +1,76 @@
+SHELL PROJECTION  /  MCP
+Real SSH device · typed operations · verified writes
+
+→ session_connect
+Device A · SSH · independently verified fixture host key
+{
+  "session": {
+    "generation": 1,
+    "id": "profile-a2132243dbcb3ee7d49fc341342c7d3323aa20b0442509e92b8232813f3c1add"
+  },
+  "device": "device-a"
+}
+
+→ operations_list
+{
+  "session": {
+    "generation": 1,
+    "id": "profile-a2132243dbcb3ee7d49fc341342c7d3323aa20b0442509e92b8232813f3c1add"
+  },
+  "operation": "files.write"
+}
+{
+  "operation": "files.write",
+  "supported": true
+}
+
+→ device_read
+{
+  "apiVersion": 1,
+  "session": {
+    "generation": 1,
+    "id": "profile-a2132243dbcb3ee7d49fc341342c7d3323aa20b0442509e92b8232813f3c1add"
+  },
+  "operation": "files.read",
+  "input": "/home/fixture/Desktop/mcp-demo.conf"
+}
+{
+  "content": "mode=development\n",
+  "version": "a51e6407e631ed337cc97a227b4e269452005d006a994a4a8d66d3efcdcdb379"
+}
+
+→ device_write
+{
+  "apiVersion": 1,
+  "session": {
+    "generation": 1,
+    "id": "profile-a2132243dbcb3ee7d49fc341342c7d3323aa20b0442509e92b8232813f3c1add"
+  },
+  "operation": "files.write",
+  "input": {
+    "path": "/home/fixture/Desktop/mcp-demo.conf",
+    "version": "a51e6407e631ed337cc97a227b4e269452005d006a994a4a8d66d3efcdcdb379",
+    "content": "mode=verified\n"
+  }
+}
+{
+  "content": "mode=verified\n",
+  "version": "3225996ecda2273487c9bf662a5f4b79b47f58afee927cd758c7a0220e4a002c"
+}
+
+→ device_read
+{
+  "apiVersion": 1,
+  "session": {
+    "generation": 1,
+    "id": "profile-a2132243dbcb3ee7d49fc341342c7d3323aa20b0442509e92b8232813f3c1add"
+  },
+  "operation": "files.read",
+  "input": "/home/fixture/Desktop/mcp-demo.conf"
+}
+{
+  "content": "mode=verified\n"
+}
+
+✓ Read → versioned write → readback verified.
+No desktop required.

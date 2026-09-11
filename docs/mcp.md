@@ -27,6 +27,8 @@ This is a generic MCP client configuration example, not an instruction to modify
 
 ## Tools
 
+For agent-authored HTML Apps, `app_schema`, `app_validate`, `app_install`, `app_list`, `app_get`, `app_update` and `app_remove` manage the shared desktop catalog. See [HTML Apps](html-apps.md) for source, bindings and JavaScript runtime semantics. Existing `app_describe` continues to describe declarative custom Apps.
+
 | Tool | Purpose |
 | --- | --- |
 | `operations_list` | Discover supported operations, JSON Schemas, examples, limits and retry guidance for an exact session |

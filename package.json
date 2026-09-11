@@ -4,11 +4,11 @@
   "description": "A Rust desktop shell for headless devices",
   "private": true,
   "author": "Shell Projection contributors",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "scripts": {
     "start": "tauri dev",
     "build:frontend": "node scripts/build-frontend.cjs",
-    "test": "npm run build:frontend && cargo test --locked --workspace",
+    "test": "npm run build:frontend && npm run test:i18n && npm run test:terminal && cargo test --locked --workspace",
     "check": "npm run build:frontend && node scripts/check.cjs && cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings",
     "package": "tauri build",
     "test:ui": "node scripts/test-ui.cjs",
@@ -16,14 +16,26 @@
     "test:devices": "node scripts/test-devices.cjs",
     "test:mcp": "node scripts/test-mcp.cjs",
     "test:mcp:agent": "node scripts/test-mcp-agent.cjs",
+    "test:html:agent": "node scripts/test-html-agent.cjs",
     "build:mcp": "cargo build --locked --release -p shell-projection-mcp",
     "package:release": "node scripts/package-release.cjs",
-    "test:mcp:ssh": "node scripts/test-mcp-ssh.cjs"
+    "test:mcp:ssh": "node scripts/test-mcp-ssh.cjs",
+    "test:i18n": "node scripts/test-i18n.cjs && node scripts/test-error-i18n.cjs",
+    "test:i18n:ui": "node scripts/test-i18n-ui.cjs",
+    "test:terminal": "node scripts/test-terminal-input.cjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.11.4",
     "@xterm/xterm": "6.0.0",
     "@xterm/addon-fit": "0.11.0",
     "ssh2": "1.17.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/C-ZW/shell-projection.git"
+  },
+  "homepage": "https://github.com/C-ZW/shell-projection",
+  "bugs": {
+    "url": "https://github.com/C-ZW/shell-projection/issues"
   }
 }

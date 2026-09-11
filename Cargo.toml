@@ -6,7 +6,9 @@ resolver = "2"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
-license = "LicenseRef-Proprietary"
+license = "MIT"
+repository = "https://github.com/C-ZW/shell-projection"
+authors = ["C-ZW and Shell Projection contributors"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

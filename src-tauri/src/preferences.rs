@@ -62,7 +62,7 @@ impl Preferences {
             if ext.len() > 32
                 || !matches!(
                     app.as_str(),
-                    Some("editor" | "download" | "launcher" | "terminal")
+                    Some("editor" | "external" | "download" | "launcher" | "terminal")
                 )
             {
                 return Err("開啟方式無效".into());

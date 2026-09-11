@@ -84,7 +84,15 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             let Some(file) = app
                 .dialog()
                 .file()
-                .add_filter("App 定義", &["json"])
+                .set_title(crate::locale::tr(
+                    app,
+                    "匯入 App 定義",
+                    "Import App definition",
+                ))
+                .add_filter(
+                    crate::locale::tr(app, "App 定義", "App definition"),
+                    &["json"],
+                )
                 .blocking_pick_file()
             else {
                 return Ok(Value::Null);
@@ -110,8 +118,16 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             let Some(file) = app
                 .dialog()
                 .file()
+                .set_title(crate::locale::tr(
+                    app,
+                    "匯出 App 定義",
+                    "Export App definition",
+                ))
                 .set_file_name("custom-app.json")
-                .add_filter("App 定義", &["json"])
+                .add_filter(
+                    crate::locale::tr(app, "App 定義", "App definition"),
+                    &["json"],
+                )
                 .blocking_save_file()
             else {
                 return Ok(json!(false));

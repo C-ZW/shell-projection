@@ -21,6 +21,14 @@ pub struct TransferOptions {
 fn stat(driver: &Driver, path: &str) -> Result<Value> {
     driver.read.invoke(R::Stat, json!(path))?.json()
 }
+fn chmod(driver: &Driver, path: &str, mode: &str) -> Result<()> {
+    let metadata = stat(driver, path)?;
+    driver.write.invoke(
+        W::Chmod,
+        json!({"path":path,"mode":mode,"signature":metadata["signature"]}),
+    )?;
+    Ok(())
+}
 fn list(driver: &Driver, path: &str) -> Result<Vec<Value>> {
     Ok(driver.read.invoke(R::List, json!(path))?.json()?["entries"]
         .as_array()
@@ -53,6 +61,25 @@ struct Item {
     relative: String,
     metadata: Value,
     digest: Option<String>,
+}
+fn verify_source(driver: &Driver, item: &Item, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    if stat(driver, &item.path)?["signature"] != item.metadata["signature"] {
+        return Err("CONFLICT: 複製成功，但來源已變更；未完成剪下".into());
+    }
+    if let Some(expected) = &item.digest {
+        let digest = hash(
+            driver,
+            &item.path,
+            item.metadata["size"].as_u64().ok_or("檔案大小無效")?,
+            check,
+        )?;
+        if digest != *expected
+            || stat(driver, &item.path)?["signature"] != item.metadata["signature"]
+        {
+            return Err("CONFLICT: 複製成功，但來源內容已變更；保留來源".into());
+        }
+    }
+    Ok(())
 }
 fn enumerate(driver: &Driver, root: &str, check: &dyn Fn() -> Result<()>) -> Result<Vec<Item>> {
     let mut pending = vec![(root.to_owned(), String::new())];
@@ -197,7 +224,7 @@ pub fn transfer(
                 };
                 let is_dir = item.metadata["type"] == "directory";
                 if is_dir {
-                    destination.write.invoke(W::Mkdir, json!(path))?;
+                    destination.write.mkdir_private(&path)?;
                 } else {
                     destination
                         .write
@@ -246,8 +273,24 @@ pub fn transfer(
                 item.digest = Some(expected);
                 let mode = item.metadata["mode"].as_str().unwrap_or("600");
                 let mode = &mode[mode.len().saturating_sub(3)..];
-                let metadata = stat(destination, &path)?;
-                destination.write.invoke(W::Chmod,json!({"path":path,"mode":format!("{mode:0>3}"),"signature":metadata["signature"]}))?;
+                chmod(destination, &path, &format!("{mode:0>3}"))?;
+            }
+            // Keep staging directories private and writable while building the tree.
+            // Restore children first so restrictive parent modes cannot block traversal.
+            for item in items
+                .iter()
+                .rev()
+                .filter(|item| item.metadata["type"] == "directory")
+            {
+                check()?;
+                let path = if item.relative.is_empty() {
+                    stage.clone()
+                } else {
+                    path_join(&stage, &item.relative)
+                };
+                let mode = item.metadata["mode"].as_str().ok_or("資料夾權限無效")?;
+                let mode = &mode[mode.len().saturating_sub(3)..];
+                chmod(destination, &path, &format!("{mode:0>3}"))?;
             }
             check()?;
             destination.write.invoke(
@@ -261,22 +304,17 @@ pub fn transfer(
                 // rmdir refuses directories changed by another process. No recursive rm is used.
                 for item in &items {
                     check()?;
-                    if stat(source, &item.path)?["signature"] != item.metadata["signature"] {
-                        return Err("CONFLICT: 複製成功，但來源已變更；未完成剪下".into());
-                    }
-                    if let Some(expected) = &item.digest
-                        && hash(
-                            source,
-                            &item.path,
-                            item.metadata["size"].as_u64().unwrap(),
-                            check,
-                        )? != *expected
-                    {
-                        return Err("CONFLICT: 複製成功，但來源內容已變更；保留來源".into());
-                    }
+                    verify_source(source, item, check)?;
                 }
                 for item in items.iter().rev() {
                     check()?;
+                    // Other files may have changed while the rest of the tree was hashed.
+                    // Recheck each file immediately before removal. This narrows the race;
+                    // the final check and rm are still not an atomic compare-and-delete.
+                    // Directory signatures change as children are removed; rmdir handles them.
+                    if item.digest.is_some() {
+                        verify_source(source, item, check)?;
+                    }
                     source.write.invoke(
                         W::Remove,
                         json!({"path":item.path,"directory":item.metadata["type"]=="directory"}),
@@ -288,6 +326,13 @@ pub fn transfer(
             );
             Ok(())
         })();
+        // A failed install or cancellation can leave read-only directories behind.
+        // Reopen our staged tree from the root down before removing its contents.
+        for (path, directory) in &cleanup {
+            if *directory {
+                let _ = chmod(destination, path, "700");
+            }
+        }
         let mut remaining = Vec::new();
         for (path, directory) in cleanup.into_iter().rev() {
             if destination

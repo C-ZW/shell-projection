@@ -12,9 +12,9 @@ impl ShellTarget {
         let path = absolute_path(string_input(input)?)?;
         let p = quote(&path);
         let format = if self.platform == Platform::Mac {
-            "stat -f '%z %m %c %i %Lp %u %g'"
+            "stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc'"
         } else {
-            "stat -c '%s %Y %Z %i %a %u %g'"
+            "stat -c '%s %Y %Z %i %a %u %g|%y|%z'"
         };
         let output = self.checked(&format!("if [ ! -e {p} ] && [ ! -L {p} ]; then printf absent; exit; fi; t=special; if [ -L {p} ]; then t=link; elif [ -d {p} ]; then t=directory; elif [ -f {p} ]; then t=file; fi; printf '%s\\n' \"$t\"; {format} {p} || exit; if [ -L {p} ]; then readlink {p}; fi"), ExecOptions::default())?;
         let text = String::from_utf8(output).map_err(|_| "檔案資訊不是 UTF-8")?;
@@ -24,7 +24,10 @@ impl ShellTarget {
         let mut lines = text.splitn(3, '\n');
         let kind = lines.next().ok_or("缺少檔案類型")?;
         let signature = lines.next().ok_or("缺少檔案資訊")?;
-        let values: Vec<_> = signature.split_whitespace().collect();
+        // Keep public timestamps in seconds, but include subsecond mtime/ctime
+        // in the opaque signature so equal-length edits within a second differ.
+        let metadata = signature.split('|').next().ok_or("缺少檔案資訊")?;
+        let values: Vec<_> = metadata.split_whitespace().collect();
         if values.len() != 7 {
             return Err("stat 格式不支援".into());
         }

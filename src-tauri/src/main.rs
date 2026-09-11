@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod custom_apps;
 mod devices;
+mod external_editor;
 mod file_jobs;
+mod html_apps;
+mod locale;
 mod preferences;
 mod webapps;
 use serde_json::{Value, json};
@@ -18,7 +21,6 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as NativeItem, Submenu};
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -31,6 +33,9 @@ struct Session {
     writes: Mutex<()>,
 }
 struct DesktopState {
+    locale: locale::Locale,
+    external_editor: Mutex<external_editor::Store>,
+    html_apps: shell_projection_core::html_apps::Store,
     preferences: Mutex<preferences::Preferences>,
     jobs: file_jobs::Jobs,
     app_state: Mutex<shell_projection_core::app_state::AppStateStore>,
@@ -95,6 +100,27 @@ fn session(app: &tauri::AppHandle) -> Result<Arc<Session>> {
 fn valid_session(app: &tauri::AppHandle, current: &Session) -> bool {
     devices::session(app, &current.profile_id).is_ok_and(|s| s.generation == current.generation)
 }
+fn connection_label(config: &Value, profiles: &[Value]) -> Result<Option<String>> {
+    if config.get("label").is_some_and(|value| !value.is_string()) {
+        return Err("label 輸入無效".into());
+    }
+    let label = input_text(config, "label", 256)?.trim();
+    if label.chars().any(char::is_control) {
+        return Err("label 不可包含控制字元".into());
+    }
+    if !label.is_empty() {
+        return Ok(Some(label.into()));
+    }
+    let id = shell_projection_core::store::profile_id(config)?;
+    let saved = profiles.iter().find(|profile| {
+        shell_projection_core::store::profile_id(profile).is_ok_and(|saved| saved == id)
+    });
+    Ok(saved
+        .and_then(|profile| input_text(profile, "label", 256).ok())
+        .map(str::trim)
+        .filter(|label| !label.is_empty() && !label.chars().any(char::is_control))
+        .map(str::to_owned))
+}
 fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value> {
     let state = app.state::<DesktopState>();
     let _gate = state
@@ -105,6 +131,15 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         return Err("請先儲存或放棄編輯變更".into());
     }
     let profile_id = shell_projection_core::store::profile_id(&config)?;
+    let label = connection_label(
+        &config,
+        &state
+            .store
+            .lock()
+            .map_err(|_| "設定鎖錯誤")?
+            .read()?
+            .profiles,
+    )?;
     if let Ok(current) = devices::session(app, &profile_id) {
         if legacy {
             *state.session.lock().map_err(|_| "連線鎖錯誤")? = Some(current.clone());
@@ -156,7 +191,7 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         }
     });
     let kind = input_text(&config, "type", 16)?;
-    let (transport, platform, profile): (Arc<dyn Transport>, Platform, Value) = match kind {
+    let (transport, platform, mut profile): (Arc<dyn Transport>, Platform, Value) = match kind {
         "local" => {
             if !cfg!(target_os = "macos") {
                 return Err("本機 driver 目前支援 macOS".into());
@@ -194,7 +229,24 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
                     {
                         return Ok(true);
                     }
-                    let approved=app.dialog().message(format!("首次連接 {host}:{port}\n\n請比對裝置的主機指紋：\n{fingerprint}\n\n確認後將記住此指紋。")).title("確認 SSH 主機身分").kind(MessageDialogKind::Warning).buttons(MessageDialogButtons::OkCancelCustom("信任並連線".into(),"取消".into())).blocking_show();
+                    let message = locale::language(app).choose(
+                        format!("首次連接 {host}:{port}\n\n請比對裝置的主機指紋：\n{fingerprint}\n\n確認後將記住此指紋。"),
+                        format!("First connection to {host}:{port}\n\nVerify the device host fingerprint:\n{fingerprint}\n\nThis fingerprint will be remembered after confirmation."),
+                    );
+                    let approved = app
+                        .dialog()
+                        .message(message)
+                        .title(locale::tr(
+                            app,
+                            "確認 SSH 主機身分",
+                            "Verify SSH host identity",
+                        ))
+                        .kind(MessageDialogKind::Warning)
+                        .buttons(MessageDialogButtons::OkCancelCustom(
+                            locale::tr(app, "信任並連線", "Trust and connect").into(),
+                            locale::tr(app, "取消", "Cancel").into(),
+                        ))
+                        .blocking_show();
                     if !approved || state.closing.load(Ordering::SeqCst) {
                         return Ok(false);
                     }
@@ -224,6 +276,9 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         }
         _ => return Err("不支援的連線類型".into()),
     };
+    if let Some(label) = label {
+        profile["label"] = json!(label);
+    }
     let driver = Driver::new(transport, platform, kind)?;
     let info = if kind == "serial" {
         Value::Null
@@ -260,6 +315,15 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
 }
 
 fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
+    if command == "language-set" {
+        return locale::set(app, payload);
+    }
+    if command.starts_with("external-editor-") {
+        return external_editor::dispatch(app, command, payload);
+    }
+    if command.starts_with("html-") {
+        return html_apps::dispatch(app, command, payload);
+    }
     if command == "finish-exit" {
         let state = app.state::<DesktopState>();
         if !state.flushing_exit.swap(false, Ordering::SeqCst) {
@@ -319,7 +383,7 @@ fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Val
                 match app
                     .dialog()
                     .file()
-                    .set_title("選擇 SSH 私鑰")
+                    .set_title(locale::tr(app, "選擇 SSH 私鑰", "Choose SSH private key"))
                     .blocking_pick_file()
                 {
                     Some(file) => json!(
@@ -404,7 +468,11 @@ fn dispatch_session(
             let Some(destination) = app
                 .dialog()
                 .file()
-                .set_title("下載檔案（上限 16 MiB）")
+                .set_title(locale::tr(
+                    app,
+                    "下載檔案（上限 16 MiB）",
+                    "Download file (16 MiB limit)",
+                ))
                 .set_file_name(name)
                 .blocking_save_file()
             else {
@@ -531,11 +599,11 @@ fn confirm_exit(app: &tauri::AppHandle) {
     }
     let handle = app.clone();
     app.dialog()
-        .message("未儲存的文字會遺失。連線將關閉，遠端程序可能繼續執行。")
-        .title("結束 Shell Projection？")
+        .message(locale::tr(app, "未儲存的文字會遺失。連線將關閉，遠端程序可能繼續執行。", "Unsaved text will be lost. Connections will close; remote processes may continue running."))
+        .title(locale::tr(app, "結束 Shell Projection？", "Quit Shell Projection?"))
         .buttons(MessageDialogButtons::OkCancelCustom(
-            "結束".into(),
-            "取消".into(),
+            locale::tr(app, "結束", "Quit").into(),
+            locale::tr(app, "取消", "Cancel").into(),
         ))
         .show(move |approved| {
             handle
@@ -547,70 +615,79 @@ fn confirm_exit(app: &tauri::AppHandle) {
             }
         });
 }
+#[cfg(debug_assertions)]
+fn smoke_store_identifier(root: &std::path::Path) -> Result<[u8; 16]> {
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("Invalid UI test root: {e}"))?;
+    // Stable, non-secret namespace hash. Canonicalization keeps /var and
+    // /private/var aliases on the same store across test-process restarts.
+    let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58du128;
+    for byte in root.as_os_str().as_encoded_bytes() {
+        hash ^= u128::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    Ok(hash.to_be_bytes())
+}
+#[cfg(debug_assertions)]
+fn isolate_smoke_webview(config: &mut tauri::Config, root: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let supported = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|version| version.trim().split('.').next()?.parse::<u32>().ok())
+        .is_some_and(|major| major >= 14);
+    #[cfg(not(target_os = "macos"))]
+    let supported = false;
+    if !supported {
+        return Err(
+            "isolated UI tests require macOS 14+; refusing to use the normal WebView data store"
+                .into(),
+        );
+    }
+    let identifier = smoke_store_identifier(root)?;
+    let main = config
+        .app
+        .windows
+        .iter_mut()
+        .find(|window| window.label == "main")
+        .ok_or("Missing main UI test window")?;
+    main.data_store_identifier = Some(identifier);
+    // tauri-runtime 2.11.3's WindowConfig conversion drops this identifier.
+    // Build the smoke window explicitly below so it cannot use the default store.
+    main.create = false;
+    Ok(())
+}
 fn main() {
+    let context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    let context = {
+        let mut context = context;
+        if let Some(root) = std::env::var_os("SHELL_PROJECTION_SMOKE")
+            && let Err(error) =
+                isolate_smoke_webview(context.config_mut(), std::path::Path::new(&root))
+        {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        context
+    };
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .menu(|app| {
-            // Keep Cmd+W / Cmd+M available for the projected desktop's windows.
-            Menu::with_items(
-                app,
-                &[
-                    &Submenu::with_items(
-                        app,
-                        "Shell Projection",
-                        true,
-                        &[
-                            &NativeItem::about(app, None, None)?,
-                            &NativeItem::separator(app)?,
-                            &NativeItem::quit(app, None)?,
-                        ],
-                    )?,
-                    &Submenu::with_items(
-                        app,
-                        "Edit",
-                        true,
-                        &[
-                            &NativeItem::undo(app, None)?,
-                            &NativeItem::redo(app, None)?,
-                            &NativeItem::separator(app)?,
-                            &NativeItem::cut(app, None)?,
-                            &NativeItem::copy(app, None)?,
-                            &NativeItem::paste(app, None)?,
-                            &NativeItem::select_all(app, None)?,
-                        ],
-                    )?,
-                    &Submenu::with_items(
-                        app,
-                        "網頁",
-                        true,
-                        &[
-                            &MenuItem::with_id(app, "web-back", "上一頁", true, Some("Alt+Left"))?,
-                            &MenuItem::with_id(
-                                app,
-                                "web-forward",
-                                "下一頁",
-                                true,
-                                Some("Alt+Right"),
-                            )?,
-                            &MenuItem::with_id(
-                                app,
-                                "web-reload",
-                                "重新整理",
-                                true,
-                                Some("CmdOrCtrl+R"),
-                            )?,
-                            &MenuItem::with_id(
-                                app,
-                                "web-home",
-                                "應用程式首頁",
-                                true,
-                                None::<&str>,
-                            )?,
-                        ],
-                    )?,
-                ],
-            )
+        .register_uri_scheme_protocol("htmlapp", |context, request| {
+            let result = html_apps::document(context.app_handle(), request.uri().path(), request.uri().query().unwrap_or(""));
+            let status = if result.is_ok() { 200 } else { 404 };
+            tauri::http::Response::builder().status(status)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .header("Referrer-Policy", "no-referrer")
+                .header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox allow-scripts")
+                .body(result.unwrap_or_else(|_| "HTML App unavailable".into()).into_bytes()).unwrap()
         })
+        .plugin(tauri_plugin_dialog::init())
+        .menu(|app| locale::menu(app, locale::Language::TraditionalChinese))
         .on_menu_event(|app, event| {
             for (label, window) in app.webview_windows() {
                 if !label.starts_with("webapp-") || !window.is_focused().unwrap_or(false) {
@@ -654,6 +731,13 @@ fn main() {
                 .map(|r| r.join("profile"))
                 .unwrap_or(directory);
             app.manage(DesktopState {
+                locale: locale::Locale::default(),
+                external_editor: Mutex::new(external_editor::Store::new(&directory)),
+                html_apps: shell_projection_core::html_apps::Store(
+                    std::env::var_os("SHELL_PROJECTION_APP_DIR")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| directory.clone()),
+                ),
                 preferences: Mutex::new(preferences::Preferences::new(&directory)),
                 jobs: file_jobs::Jobs::default(),
                 app_state: Mutex::new(shell_projection_core::app_state::AppStateStore::new(
@@ -681,6 +765,18 @@ fn main() {
                 #[cfg(debug_assertions)]
                 smoke,
             });
+            #[cfg(debug_assertions)]
+            if let Some(root) = &app.state::<DesktopState>().smoke {
+                let config = app.config().app.windows.iter()
+                    .find(|window| window.label == "main")
+                    .ok_or("Missing main UI test window")?;
+                let identifier = config.data_store_identifier
+                    .ok_or("Missing isolated UI test data store identifier")?;
+                tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .data_store_identifier(identifier)
+                    .data_directory(root.join("webview"))
+                    .build()?;
+            }
             Ok(())
         })
         .on_page_load(|window, payload| {
@@ -690,15 +786,23 @@ fn main() {
             {
                 let app = window.app_handle();
                 let state = app.state::<DesktopState>();
-                if let Some(root) = &state.smoke {
+                if let Some(root) = &state.smoke
+                    && !root.join("demo-mode").exists()
+                {
                     let script = format!(
-                        "window.__smokeRoot = {}; window.__smokeWebUrl = {};\n{}",
+                        "window.__smokeRoot = {}; window.__smokeWebUrl = {}; window.__smokeI18nIsolationProbe = {};\n{}\n{}",
                         serde_json::to_string(&root.to_string_lossy()).unwrap(),
                         serde_json::to_string(
                             &std::fs::read_to_string(root.join("web-url.txt")).unwrap_or_default()
                         )
                         .unwrap(),
-                        if root.join("devices.json").exists() {
+                        root.join("i18n-isolation-probe").exists(),
+                        include_str!("smoke_html.js"),
+                        if root.join("i18n-mode").exists() {
+                            include_str!("smoke_i18n.js")
+                        } else if root.join("html-agent.json").exists() {
+                            include_str!("smoke_html_agent.js")
+                        } else if root.join("devices.json").exists() {
                             include_str!("smoke_devices.js")
                         } else if root.join("restore-phase").exists() {
                             include_str!("smoke_restore.js")
@@ -728,7 +832,7 @@ fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("無法啟動 Shell Projection")
         .run(|app, event| match event {
             tauri::RunEvent::ExitRequested { api, .. }
@@ -748,4 +852,74 @@ fn main() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod connection_label_tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_keeps_saved_label_by_normalized_endpoint_identity() {
+        let saved = json!({"type":"ssh","host":"DEVICE.EXAMPLE","port":22,"username":"fixture","label":"Device A","auth":"key"});
+        let config = json!({"type":"ssh","host":" device.example ","port":"22","username":" fixture ","auth":"password"});
+        assert_eq!(
+            connection_label(&config, std::slice::from_ref(&saved))
+                .unwrap()
+                .as_deref(),
+            Some("Device A")
+        );
+        let mut explicit = config.clone();
+        explicit["label"] = json!("  Renamed device  ");
+        assert_eq!(
+            connection_label(&explicit, std::slice::from_ref(&saved))
+                .unwrap()
+                .as_deref(),
+            Some("Renamed device")
+        );
+        let mut different = config.clone();
+        different["port"] = json!(2222);
+        assert_eq!(connection_label(&different, &[saved]).unwrap(), None);
+    }
+
+    #[test]
+    fn connection_labels_are_bounded_and_validated() {
+        let mut config = json!({"type":"local"});
+        for label in [
+            json!("x".repeat(257)),
+            json!("bad\0label"),
+            json!("bad\nlabel"),
+            json!(42),
+        ] {
+            config["label"] = label;
+            assert!(connection_label(&config, &[]).is_err());
+        }
+        config["label"] = json!("   ");
+        assert_eq!(connection_label(&config, &[]).unwrap(), None);
+    }
+}
+
+#[cfg(all(test, debug_assertions, unix))]
+mod smoke_store_tests {
+    use super::*;
+    #[test]
+    fn smoke_roots_have_distinct_stable_stores_and_aliases_share_one() {
+        let base = std::env::temp_dir().join(format!(
+            "projection-store-test-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let first = base.join("first");
+        let second = base.join("second");
+        let alias = base.join("alias");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let id = smoke_store_identifier(&first).unwrap();
+        assert_eq!(id, smoke_store_identifier(&first).unwrap());
+        assert_eq!(id, smoke_store_identifier(&alias).unwrap());
+        assert_ne!(id, smoke_store_identifier(&second).unwrap());
+        assert!(smoke_store_identifier(&base.join("absent")).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }

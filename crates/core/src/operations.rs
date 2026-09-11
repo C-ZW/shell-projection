@@ -68,6 +68,9 @@ pub trait ReadTarget: Send + Sync {
 }
 pub trait WriteTarget: Send + Sync {
     fn write(&self, operation: WriteOperation, input: Value) -> Result<Value>;
+    fn mkdir_private(&self, _path: &str) -> Result<()> {
+        Err("UNSUPPORTED_OPERATION: 此 target 不支援私有傳輸目錄".into())
+    }
 }
 pub type ReadHandler = Arc<dyn Fn(&dyn ReadTarget, Value) -> Result<ReadOutput> + Send + Sync>;
 pub type WriteHandler = Arc<dyn Fn(&dyn WriteTarget, Value) -> Result<Value> + Send + Sync>;
@@ -177,6 +180,13 @@ impl ReadSource {
     }
 }
 impl WriteSource {
+    pub(crate) fn mkdir_private(&self, path: &str) -> Result<()> {
+        let binding = self
+            .bindings
+            .get(&WriteOperation::Mkdir)
+            .ok_or("UNSUPPORTED_OPERATION: 此 WriteSource 未實作 mkdir")?;
+        self.targets[binding.target.as_str()].mkdir_private(path)
+    }
     pub fn new(
         bindings: HashMap<WriteOperation, WriteBinding>,
         targets: HashMap<String, Arc<dyn WriteTarget>>,

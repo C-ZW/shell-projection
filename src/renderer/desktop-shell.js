@@ -34,7 +34,7 @@ function drawFileIcon(node, entry) {
   else if (entry.type === 'link') kind = 'link';
   else if (entry.type === 'special') kind = 'special';
   else if (entry.type === 'unknown') kind = 'file';
-  const titles = {folder:'資料夾',file:'檔案',link:'符號連結',special:'特殊檔案',code:'程式碼／腳本',config:'設定檔',archive:'壓縮檔',image:'圖片',audio:'音訊',video:'影片',text:'文字檔',pdf:'PDF 文件'};
+  const titles = {folder:t("資料夾","Folder"),file:t("檔案","File"),link:t("符號連結","Symbolic link"),special:t("特殊檔案","Special file"),code:t("程式碼／腳本","Code / script"),config:t("設定檔","Configuration"),archive:t("壓縮檔","Archive"),image:t("圖片","Image"),audio:t("音訊","Audio"),video:t("影片","Video"),text:t("文字檔","Text file"),pdf:t("PDF 文件","PDF document")};
   const colors = {file:'#7591a1',link:'#738ea5',special:'#8b839b',code:'#648e7a',config:'#8b7eb0',archive:'#b4925e',image:'#6999b4',audio:'#ae7e9c',video:'#7e8ec0',text:'#7295a8',pdf:'#b77772'};
   const symbols = {
     file:'<path d="M23 31h15M23 38h18M23 45h12"/>',
@@ -63,7 +63,7 @@ class DesktopWindowManager {
   constructor({ onFocus, beforeClose }) {
     this.windows = new Map(); this.active = null; this.order = 10; this.onFocus = onFocus; this.beforeClose = beforeClose;
     this.desktop = document.querySelector('#desktop');
-    const labels = { files: '檔案管理器', editor: '文字編輯器', launcher: '執行命令', processes: '工作管理員', terminal: '終端機', settings: '系統設定', webapps: '網頁應用', customapps: '自訂 App', appbuilder: 'App 編輯器' };
+    const labels = { files: t("檔案管理器","File Manager"), editor: t("文字編輯器","Text Editor"), launcher: t("執行命令","Run Command"), processes: t("工作管理員","Task Manager"), terminal: t("終端機","Terminal"), settings: t("系統設定","Settings"), webapps: t("網頁應用","Web Apps"), customapps: t("自訂 App","Custom Apps"), appbuilder: t("App 編輯器","App Builder") };
     const icons = { files: 'folder', editor: 'editor', launcher: 'launcher', processes: 'processes', terminal: 'terminal', settings: 'settings', webapps: 'web', customapps: 'launcher', appbuilder: 'editor' };
     for (const [id, label] of Object.entries(labels)) this.register(id, label, icons[id], document.querySelector(`#view-${id}`));
     window.addEventListener('resize', () => { for (const id of this.windows.keys()) this.applyRect(id); });
@@ -73,7 +73,7 @@ class DesktopWindowManager {
     const index = this.windows.size % 8;
       const header = document.createElement('header'); header.className = 'window-titlebar';
       const controls = document.createElement('div'); controls.className = 'window-controls';
-      for (const [action, title, glyph] of [['close', '關閉', '×'], ['minimize', '最小化', '−'], ['maximize', '最大化或還原', '+']]) {
+      for (const [action, title, glyph] of [['close', t("關閉","Close"), '×'], ['minimize', t("最小化","Minimize"), '−'], ['maximize', t("最大化或還原","Maximize or Restore"), '+']]) {
         const control = document.createElement('button'); control.type = 'button'; control.className = `window-${action}`; control.dataset.action = action;
         control.setAttribute('aria-label', `${title} ${label}`); control.title = title; control.textContent = glyph;
         control.addEventListener('click', () => this[action](id)); controls.append(control);
@@ -83,7 +83,7 @@ class DesktopWindowManager {
       const text = document.createElement('span'); text.textContent = label; title.append(icon, text);
       header.append(controls, title); node.prepend(header);
       const initial = { x: 135 + index * 30, y: 48 + index * 24, width: id === 'settings' ? 600 : id === 'launcher' ? 720 : 920, height: id === 'settings' ? 565 : 580 };
-      this.windows.set(id, { node, label, title: text, open: false, minimized: false, maximized: false, rect: initial });
+      this.windows.set(id, { node, label, title: text, icon: iconType, open: false, minimized: false, maximized: false, rect: initial });
       this.applyRect(id);
       node.addEventListener('pointerdown', () => this.focus(id));
       node.addEventListener('focusin', () => this.focus(id, false));
@@ -98,7 +98,7 @@ class DesktopWindowManager {
     const w = this.windows.get(id); if (!w) return;
     w.node.remove(); this.windows.delete(id); this.nextFocus(id); this.syncDock();
   }
-  bounds() { return { width: this.desktop.clientWidth, height: this.desktop.clientHeight - 88 }; }
+  bounds() { return { width: this.desktop.clientWidth, height: this.desktop.clientHeight - 62 }; }
   applyRect(id) {
     const w = this.windows.get(id), area = this.bounds();
     if (w.maximized) Object.assign(w.node.style, { left: '8px', top: '8px', width: `${area.width - 16}px`, height: `${area.height - 16}px` });
@@ -136,8 +136,31 @@ class DesktopWindowManager {
     this.syncDock();
   }
   cycle() { const ids = [...this.windows].filter(([, w]) => w.open).map(([id]) => id); if (ids.length) this.open(ids[(ids.indexOf(this.active) + 1) % ids.length]); }
-  syncDock() { for (const [id, w] of this.windows) { const dock = document.querySelector(`.dock [data-view="${id}"]`); if (!dock) continue; dock.classList.toggle('running', w.open); dock.classList.toggle('active', this.active === id && !w.minimized); dock.setAttribute('aria-pressed', String(this.active === id && !w.minimized)); } }
-  setTitle(id, title) { this.windows.get(id).title.textContent = title; }
+  syncDock() {
+    const dock = document.querySelector('.dock'), list = document.querySelector('#window-dock');
+    if (!list) return;
+    const entries = [...this.windows].filter(([,w]) => w.open).map(([id,w]) => ({id,label:w.dockLabel || w.title.textContent,title:w.dockTitle || w.title.textContent,icon:w.icon,active:this.active===id&&!w.minimized,open:()=>this.open(id)}));
+    entries.push(...(this.externalWindows?.() || []));
+    const existing = new Map([...list.children].map(control => [control.dataset.view, control]));
+    const live = new Set(entries.map(entry => entry.id));
+    for (const [id, control] of existing) if (!live.has(id)) control.remove();
+    dock.hidden = entries.length === 0;
+    for (const [index, entry] of entries.entries()) {
+      let control = existing.get(entry.id);
+      if (!control) {
+        control = document.createElement('button'); control.type='button'; control.dataset.view=entry.id;
+        control.append(document.createElement('i'), document.createElement('span'));
+        control.addEventListener('click', () => control.dockAction());
+      }
+      control.dockAction=entry.open; control.title=entry.title || entry.label;
+      control.setAttribute('aria-label',entry.title || entry.label); control.setAttribute('aria-pressed',String(Boolean(entry.active))); control.classList.toggle('active',Boolean(entry.active));
+      if (control.dataset.icon !== entry.icon) { drawIcon(control.firstElementChild,entry.icon); control.dataset.icon=entry.icon; }
+      control.lastElementChild.textContent=entry.label;
+      // Retain existing nodes and their keyboard focus across state updates.
+      if (list.children[index] !== control) list.insertBefore(control,list.children[index] || null);
+    }
+  }
+  setTitle(id, title) { this.windows.get(id).title.textContent = title; this.syncDock(); }
   movePointer(event, update) {
     if (event.button !== 0) return;
     event.preventDefault(); const target = event.currentTarget; target.setPointerCapture(event.pointerId);

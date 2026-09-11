@@ -111,6 +111,8 @@ Transfers use 256 KiB chunks, verify destination SHA-256, and stage each top-lev
 
 Conflict policies are `error`, `skip`, `rename` (generate a new name), and `overwrite` (ordinary files only). Existing directories are not merged or overwritten. Cut verifies originals again before deleting only the enumerated files and then empty directories. Partial jobs keep completed destinations; cancellation and failures are not rolled back as a transaction. A failed cut may leave both copies, or partially removed originals if deletion has already started. Do not blindly replay failed writes; refresh state and resolve conflicts before retrying. Retries retain the original session references and omit completed roots.
 
+Cut checks each file's digest and metadata immediately before removal, including subsecond timestamps where the target filesystem provides them. These POSIX checks and deletion are separate operations, not an atomic snapshot against external writers. Stop other writers when moving live data; on a conflict, inspect both the preserved source and committed destination before retrying.
+
 ## Error contract
 
 Desktop IPC rejects with a JSON object:

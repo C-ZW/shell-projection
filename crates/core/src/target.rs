@@ -337,6 +337,11 @@ impl ReadTarget for ShellTarget {
     }
 }
 impl WriteTarget for ShellTarget {
+    fn mkdir_private(&self, path: &str) -> Result<()> {
+        let path = quote(&absolute_path(path)?);
+        self.checked(&format!("umask 077; mkdir {path}"), ExecOptions::default())?;
+        Ok(())
+    }
     fn write(&self, operation: WriteOperation, input: Value) -> Result<Value> {
         match operation {
             WriteOperation::Create => self.create_file(input),

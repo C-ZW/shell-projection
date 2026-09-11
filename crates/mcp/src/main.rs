@@ -18,6 +18,7 @@ struct Session {
     driver: Driver,
     generation: u64,
     info: Value,
+    fingerprint: Option<String>,
 }
 #[derive(Default)]
 struct Server {
@@ -50,7 +51,7 @@ fn tools() -> Value {
             "session_connect",
             "Connect a local Mac, SSH, or serial device. SSH requires a verified SHA256 host fingerprint. Secrets stay in process memory.",
             schema(
-                json!({"type":{"enum":["local","ssh","serial"]},"host":{"type":"string"},"port":{"type":"integer"},"username":{"type":"string"},"auth":{"enum":["password","key","agent"]},"password":{"type":"string"},"keyPath":{"type":"string"},"passphrase":{"type":"string"},"fingerprint":{"type":"string"},"path":{"type":"string"},"baudRate":{"type":"integer"}}),
+                json!({"type":{"enum":["local","ssh","serial"]},"host":{"type":"string"},"port":{"type":"integer","minimum":1,"maximum":65535},"username":{"type":"string"},"auth":{"enum":["password","key","agent"]},"password":{"type":"string"},"keyPath":{"type":"string"},"passphrase":{"type":"string"},"fingerprint":{"type":"string"},"path":{"type":"string"},"baudRate":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
                 &["type"],
             ),
             false,
@@ -89,7 +90,49 @@ fn tools() -> Value {
             false,
         ),
     ];
-    json!({"tools":definitions.into_iter().map(|(name,description,input_schema,read_only)|json!({"name":name,"description":description,"inputSchema":input_schema,"outputSchema":schema(json!({"data":{}}), &["data"]),"annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":true}})).collect::<Vec<_>>()})
+    let mut entries: Vec<Value> = definitions.into_iter().map(|(name,description,input_schema,read_only)|json!({"name":name,"description":description,"inputSchema":input_schema,"annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":true}})).collect();
+    let definition = shell_projection_core::html_apps::schema()["definition"].clone();
+    for (name, description, required) in [
+        (
+            "app_schema",
+            "Discover personal HTML App source format, JavaScript bridge API, binding semantics and an executable example. Call before authoring an App.",
+            vec![],
+        ),
+        (
+            "app_list",
+            "List installed HTML Apps in the shared desktop catalog without executing them.",
+            vec![],
+        ),
+        (
+            "app_get",
+            "Read HTML/CSS/JavaScript source and saved device bindings for an installed App.",
+            vec!["id"],
+        ),
+        (
+            "app_validate",
+            "Validate HTML App structure. Does not execute or syntax-check JavaScript.",
+            vec!["definition"],
+        ),
+        (
+            "app_install",
+            "Install a personal HTML App into the desktop catalog. It appears in the desktop/Dock without executing code. Bind aliases explicitly with connection profiles; no credentials are saved. Desktop connects separately.",
+            vec!["definition"],
+        ),
+        (
+            "app_update",
+            "Replace an HTML App and bindings using its exact revision. Omitted bindings mean unbound. Existing open windows require reload.",
+            vec!["id", "revision", "definition"],
+        ),
+        (
+            "app_remove",
+            "Remove an HTML App using its exact revision. Device files are untouched.",
+            vec!["id", "revision"],
+        ),
+    ] {
+        let read = !matches!(name, "app_install" | "app_update" | "app_remove");
+        entries.push(json!({"name":name,"description":description,"inputSchema":schema(json!({"id":{"type":"string"},"revision":{"type":"integer","minimum":1},"definition":definition,"bindings":{"type":"object","description":"Alias to connection profile, e.g. {near:{type:local},far:{type:ssh,host:...,port:22,username:...,auth:password}}. Never include passwords.","additionalProperties":{"type":"object"}}}),&required),"annotations":{"readOnlyHint":read,"destructiveHint":!read,"openWorldHint":true}}));
+    }
+    json!({"tools":entries})
 }
 impl Server {
     fn current(&self, reference: &SessionRef) -> Result<&Session> {
@@ -106,6 +149,21 @@ impl Server {
         json!(self.sessions.iter().map(|(id,s)|json!({"session":{"id":id,"generation":s.generation},"info":s.info,"state":if s.driver.transport.connected(){"connected"}else{"disconnected"},"capabilities":catalog::capabilities(&s.driver, &s.info, Surface::Mcp)})).collect::<Vec<_>>())
     }
     fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        if matches!(
+            name,
+            "app_schema"
+                | "app_list"
+                | "app_get"
+                | "app_validate"
+                | "app_install"
+                | "app_update"
+                | "app_remove"
+        ) {
+            return shell_projection_core::html_apps::Store(
+                shell_projection_core::html_apps::default_directory()?,
+            )
+            .dispatch(name, args);
+        }
         match name {
             "operations_list" => {
                 #[derive(serde::Deserialize)]
@@ -154,10 +212,34 @@ impl Server {
             }
             "session_list" => Ok(self.list()),
             "session_connect" => {
+                // Validate before endpoint identity or reuse: malformed numbers must
+                // never identify one endpoint while connecting to a default port.
+                let number = |key: &str, default: u64, maximum: u64| -> Result<u64> {
+                    match args.get(key) {
+                        None => Ok(default),
+                        Some(value) => value
+                            .as_u64()
+                            .filter(|n| *n > 0 && *n <= maximum)
+                            .ok_or_else(|| format!("INVALID_REQUEST: {key} must be an integer between 1 and {maximum}")),
+                    }
+                };
+                let port = number("port", 22, u16::MAX.into())? as u16;
+                let baud_rate = number("baudRate", 115200, u32::MAX.into())? as u32;
+                let fingerprint = if args["type"] == "ssh" {
+                    Some(args["fingerprint"].as_str()
+                        .filter(|pin| pin.starts_with("SHA256:") && pin.len() > 7)
+                        .ok_or("INVALID_REQUEST: Supply the device's verified SHA256 host fingerprint")?
+                        .to_owned())
+                } else {
+                    None
+                };
                 let id = profile_id(&args)?;
                 if let Some(s) = self.sessions.get(&id)
                     && s.driver.transport.connected()
                 {
+                    if s.fingerprint != fingerprint {
+                        return Err("INVALID_REQUEST: SSH host fingerprint does not match the connected session".into());
+                    }
                     return Ok(
                         json!({"session":{"id":id,"generation":s.generation},"info":s.info,"state":if s.driver.transport.connected(){"connected"}else{"disconnected"},"capabilities":catalog::capabilities(&s.driver, &s.info, Surface::Mcp)}),
                     );
@@ -170,14 +252,9 @@ impl Server {
                 let driver = match args["type"].as_str() {
                     Some("local") => Driver::macos()?,
                     Some("ssh") => {
-                        let fingerprint = text("fingerprint");
-                        if !fingerprint.starts_with("SHA256:") {
-                            return Err("INVALID_REQUEST: Supply the device's verified SHA256 host fingerprint".into());
-                        }
                         let config = SshConfig {
                             host: text("host"),
-                            port: u16::try_from(args["port"].as_u64().unwrap_or(22))
-                                .map_err(|_| "Invalid port")?,
+                            port,
                             username: text("username"),
                             auth: args["auth"].as_str().unwrap_or("agent").into(),
                             password: text("password").into(),
@@ -187,7 +264,7 @@ impl Server {
                         Driver::new(
                             Arc::new(SshTransport::connect(
                                 config,
-                                |actual| Ok(actual == fingerprint),
+                                |actual| Ok(Some(actual) == fingerprint.as_deref()),
                                 silent_events(),
                             )?),
                             Platform::Linux,
@@ -197,11 +274,7 @@ impl Server {
                     Some("serial") => Driver::new(
                         Arc::new(SerialTransport::connect(
                             &text("path"),
-                            args["baudRate"]
-                                .as_u64()
-                                .unwrap_or(115200)
-                                .try_into()
-                                .map_err(|_| "Invalid baud rate")?,
+                            baud_rate,
                             silent_events(),
                         )?),
                         Platform::Linux,
@@ -225,6 +298,7 @@ impl Server {
                         driver,
                         generation: self.generation,
                         info,
+                        fingerprint,
                     },
                 );
                 Ok(result)
@@ -411,9 +485,34 @@ impl ParseOptions for shell_projection_core::file_jobs::TransferOptions {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_connection_numbers_are_rejected_before_connecting() {
+        for (key, kind, maximum) in [
+            ("port", "ssh", u16::MAX as u64),
+            ("baudRate", "serial", u32::MAX as u64),
+        ] {
+            for value in [
+                json!("2222"),
+                json!(null),
+                json!(true),
+                json!(-1),
+                json!(0),
+                json!(1.5),
+                json!(maximum + 1),
+            ] {
+                let mut args = json!({"type":kind,"host":"127.0.0.1","username":"fixture","path":"/nonexistent","fingerprint":"SHA256:test"});
+                args[key] = value;
+                let error = Server::default().call("session_connect", args).unwrap_err();
+                assert!(
+                    error.starts_with(&format!("INVALID_REQUEST: {key} must be an integer")),
+                    "{error}"
+                );
+            }
+        }
+    }
     #[test]
     fn invalid_device_envelope_identifies_the_missing_field() {
         let error = Server::default()
@@ -426,6 +525,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn reconnect_and_disconnect_recover_dead_sessions_without_retargeting() {
         let mut server = Server::default();
         let first = server

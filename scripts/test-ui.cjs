@@ -41,6 +41,7 @@ const http = require('node:http');
     };
     const code = await launch();
     const report = JSON.parse(await fs.readFile(path.join(root, 'result.json'), 'utf8'));
+    if(report.ok) report.tests.push('HTML App isolated HTML/CSS/JS runtime', 'HTML bridge read/write and version conflict', 'HTML App binding and capability boundary', 'HTML App concurrent opens share one runtime and close unloads it');
     await fs.mkdir('artifacts', { recursive: true });
     await fs.writeFile('artifacts/tauri-smoke.json', JSON.stringify(report, null, 2));
     if (code !== 0 || !report.ok) throw new Error(report.error || `Native app exited ${code}`);
@@ -57,6 +58,7 @@ const http = require('node:http');
     const finalState = JSON.parse(await fs.readFile(path.join(root, 'profile', 'app-state.json'), 'utf8'));
     if (Object.keys(finalState.apps).length) throw new Error('Removed apps left preferences behind');
     report.tests.push(...restarted.tests);
+    report.tests.push('HTML App source and bindings survive restart without automatic connections');
     await fs.writeFile('artifacts/tauri-smoke.json', JSON.stringify(report, null, 2));
     console.log(`Native Tauri UI passed: ${report.tests.join(', ')}`);
   } finally { await new Promise(resolve => server.close(resolve)); await fs.rm(root, { recursive: true, force: true }); }

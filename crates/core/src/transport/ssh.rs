@@ -1,7 +1,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use sha2::{Digest, Sha256};
-use ssh2::{Channel, ErrorCode, Session};
+use ssh2::{BlockDirections, Channel, ErrorCode, Session};
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpStream, ToSocketAddrs},
@@ -26,14 +26,68 @@ pub struct SshConfig {
 fn would_block(e: &ssh2::Error) -> bool {
     e.code() == ErrorCode::Session(-37)
 }
-// Connection failures are shared by exec and the PTY reader. Channel errors,
-// command deadlines and output limits must not invalidate a healthy session.
+fn outbound_pending(session: &Session) -> bool {
+    matches!(
+        session.block_directions(),
+        BlockDirections::Outbound | BlockDirections::Both
+    )
+}
+// Connection failures are shared by exec and the PTY reader. Command deadlines
+// and output limits retain healthy sessions unless they abandon an unfinished
+// packet or negotiation, which requires closing its transport.
 struct Connection {
     tcp: TcpStream,
     live: AtomicBool,
     events: EventSink,
 }
 impl Connection {
+    // An outbound EAGAIN retains a packet referencing this exact operation's
+    // buffer. Its owner must finish the same call before releasing io_gate.
+    // Inbound-only waits have no pending send and can yield to other channels.
+    fn poll_io<T>(
+        &self,
+        session: &Session,
+        deadline: Instant,
+        mut call: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        loop {
+            match call() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && outbound_pending(session) =>
+                {
+                    if Instant::now() >= deadline || !self.live.load(Ordering::SeqCst) {
+                        self.lost();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "SSH pending packet timed out; connection closed, inspect remote state",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(3));
+                }
+                result => return result,
+            }
+        }
+    }
+    fn poll_ssh<T>(
+        &self,
+        session: &Session,
+        deadline: Instant,
+        mut call: impl FnMut() -> std::result::Result<T, ssh2::Error>,
+    ) -> std::result::Result<T, ssh2::Error> {
+        loop {
+            match call() {
+                Err(error) if would_block(&error) && outbound_pending(session) => {
+                    if Instant::now() >= deadline || !self.live.load(Ordering::SeqCst) {
+                        self.lost();
+                        return Err(error);
+                    }
+                    thread::sleep(Duration::from_millis(3));
+                }
+                result => return result,
+            }
+        }
+    }
     fn lost(&self) {
         if self.live.swap(false, Ordering::SeqCst) {
             let _ = self.tcp.shutdown(Shutdown::Both);
@@ -79,6 +133,12 @@ impl Connection {
                 Err(error) if would_block(&error) && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(4))
                 }
+                Err(error) if would_block(&error) => {
+                    // A partially negotiated request cannot be handed to a
+                    // different caller after its owning retry loop ends.
+                    self.lost();
+                    return Err(error.to_string());
+                }
                 Err(error) => return Err(self.ssh_error(error)),
             }
         }
@@ -86,6 +146,9 @@ impl Connection {
 }
 pub struct SshTransport {
     session: Session,
+    // libssh2's nonblocking packet/negotiation state is session-wide. Protect
+    // retry sequences and individual streaming polls, not entire commands.
+    io_gate: Arc<Mutex<()>>,
     connection: Arc<Connection>,
     terminal: Arc<Mutex<Option<Channel>>>,
 }
@@ -145,6 +208,7 @@ impl SshTransport {
         session.set_keepalive(true, 15);
         Ok(Self {
             session,
+            io_gate: Arc::new(Mutex::new(())),
             connection: Arc::new(Connection {
                 tcp,
                 live: AtomicBool::new(true),
@@ -167,10 +231,14 @@ impl Transport for SshTransport {
             return Err("SSH 已中斷".into());
         }
         let deadline = Instant::now() + options.timeout;
-        let mut channel = self
-            .connection
-            .retry(deadline, || self.session.channel_session())?;
-        self.connection.retry(deadline, || channel.exec(command))?;
+        let mut channel = {
+            let _opening = self.io_gate.lock().map_err(|_| "SSH channel lock failed")?;
+            let mut channel = self
+                .connection
+                .retry(deadline, || self.session.channel_session())?;
+            self.connection.retry(deadline, || channel.exec(command))?;
+            channel
+        };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut offset = 0;
@@ -178,6 +246,7 @@ impl Transport for SshTransport {
         let mut buf = [0u8; 8192];
         let result = (|| {
             loop {
+                let io = self.io_gate.lock().map_err(|_| "SSH I/O lock failed")?;
                 if !self.connected() {
                     return Err("SSH 中斷，操作結果未知".into());
                 }
@@ -185,13 +254,18 @@ impl Transport for SshTransport {
                     return Err("SSH 命令逾時，遠端可能仍在執行；操作結果未知".into());
                 }
                 if offset < options.input.len() {
-                    match channel.write(&options.input[offset..]) {
+                    match self.connection.poll_io(&self.session, deadline, || {
+                        channel.write(&options.input[offset..])
+                    }) {
                         Ok(n) => offset += n,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => return Err(self.connection.io_error(&self.session, e)),
                     }
                 } else if !eof_sent {
-                    match channel.send_eof() {
+                    match self
+                        .connection
+                        .poll_ssh(&self.session, deadline, || channel.send_eof())
+                    {
                         Ok(()) => eof_sent = true,
                         Err(e) if would_block(&e) => {}
                         Err(e) => return Err(self.connection.ssh_error(e)),
@@ -199,7 +273,9 @@ impl Transport for SshTransport {
                 }
                 let mut read_something = false;
                 for (stream_id, destination) in [(0, &mut stdout), (1, &mut stderr)] {
-                    match channel.stream(stream_id).read(&mut buf) {
+                    match self.connection.poll_io(&self.session, deadline, || {
+                        channel.stream(stream_id).read(&mut buf)
+                    }) {
                         Ok(n) => {
                             destination.extend_from_slice(&buf[..n]);
                             read_something |= n > 0;
@@ -214,10 +290,12 @@ impl Transport for SshTransport {
                 if channel.eof() && !read_something {
                     break;
                 }
+                drop(io);
                 if !read_something {
                     thread::sleep(Duration::from_millis(3));
                 }
             }
+            let _io = self.io_gate.lock().map_err(|_| "SSH I/O lock failed")?;
             self.connection.retry(deadline, || channel.wait_close())?;
             let signal = channel
                 .exit_signal()
@@ -233,9 +311,15 @@ impl Transport for SshTransport {
                     .map_err(|e| self.connection.ssh_error(e))?,
             })
         })();
+        let _io = self.io_gate.lock().map_err(|_| "SSH I/O lock failed")?;
         if result.is_err() {
-            let _ = channel.close();
+            let _ = self.connection.poll_ssh(
+                &self.session,
+                Instant::now() + Duration::from_secs(2),
+                || channel.close(),
+            );
         }
+        drop(channel);
         result
     }
     fn terminal_open(&self) -> Result<()> {
@@ -247,18 +331,23 @@ impl Transport for SshTransport {
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(15);
-        let mut channel = self
-            .connection
-            .retry(deadline, || self.session.channel_session())?;
-        self.connection.retry(deadline, || {
-            channel.request_pty("xterm-256color", None, Some((100, 28, 0, 0)))
-        })?;
-        self.connection.retry(deadline, || channel.shell())?;
+        let channel = {
+            let _opening = self.io_gate.lock().map_err(|_| "SSH channel lock failed")?;
+            let mut channel = self
+                .connection
+                .retry(deadline, || self.session.channel_session())?;
+            self.connection.retry(deadline, || {
+                channel.request_pty("xterm-256color", None, Some((100, 28, 0, 0)))
+            })?;
+            self.connection.retry(deadline, || channel.shell())?;
+            channel
+        };
         *guard = Some(channel);
         drop(guard);
         let terminal = self.terminal.clone();
         let connection = self.connection.clone();
         let session = self.session.clone();
+        let io_gate = self.io_gate.clone();
         thread::spawn(move || {
             let mut decoder = Vec::new();
             while connection.live.load(Ordering::SeqCst) {
@@ -269,8 +358,14 @@ impl Transport for SshTransport {
                 let Some(channel) = guard.as_mut() else {
                     break;
                 };
+                let io = match io_gate.lock() {
+                    Ok(io) => io,
+                    Err(_) => break,
+                };
                 let mut buf = [0u8; 8192];
-                match channel.read(&mut buf) {
+                match connection.poll_io(&session, Instant::now() + Duration::from_secs(5), || {
+                    channel.read(&mut buf)
+                }) {
                     Ok(0) if channel.eof() => {
                         *guard = None;
                         (connection.events)(TransportEvent::Terminal(
@@ -291,6 +386,7 @@ impl Transport for SshTransport {
                         break;
                     }
                 }
+                drop(io);
                 drop(guard);
                 thread::sleep(Duration::from_millis(8));
             }
@@ -303,13 +399,17 @@ impl Transport for SshTransport {
         while offset < value.len() {
             let mut guard = self.terminal.lock().map_err(|_| "終端機鎖錯誤")?;
             let channel = guard.as_mut().ok_or("Shell 尚未開啟")?;
-            match channel.write(&value.as_bytes()[offset..]) {
+            let io = self.io_gate.lock().map_err(|_| "SSH I/O lock failed")?;
+            match self.connection.poll_io(&self.session, deadline, || {
+                channel.write(&value.as_bytes()[offset..])
+            }) {
                 Ok(0) => return Err("Shell 寫入失敗".into()),
                 Ok(n) => offset += n,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {}
                 Err(e) => return Err(self.connection.io_error(&self.session, e)),
             }
+            drop(io);
             drop(guard);
             if offset < value.len() {
                 thread::sleep(Duration::from_millis(3));
@@ -320,6 +420,7 @@ impl Transport for SshTransport {
     fn terminal_resize(&self, cols: u32, rows: u32) -> Result<()> {
         let mut guard = self.terminal.lock().map_err(|_| "終端機鎖錯誤")?;
         if let Some(channel) = guard.as_mut() {
+            let _io = self.io_gate.lock().map_err(|_| "SSH I/O lock failed")?;
             self.connection
                 .retry(Instant::now() + Duration::from_secs(2), || {
                     channel.request_pty_size(cols, rows, None, None)

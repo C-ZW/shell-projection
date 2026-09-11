@@ -55,6 +55,11 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             return Ok(json!(
                 app.dialog()
                     .file()
+                    .set_title(crate::locale::tr(
+                        app,
+                        "選擇要上傳的檔案",
+                        "Choose files to upload"
+                    ))
                     .blocking_pick_files()
                     .unwrap_or_default()
                     .into_iter()
@@ -66,14 +71,21 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             ));
         }
         "device-pick-folder" => {
-            return Ok(match app.dialog().file().blocking_pick_folder() {
-                Some(path) => json!(
-                    path.into_path()
-                        .map_err(|e| e.to_string())?
-                        .to_string_lossy()
-                ),
-                None => Value::Null,
-            });
+            return Ok(
+                match app
+                    .dialog()
+                    .file()
+                    .set_title(crate::locale::tr(app, "選擇資料夾", "Choose folder"))
+                    .blocking_pick_folder()
+                {
+                    Some(path) => json!(
+                        path.into_path()
+                            .map_err(|e| e.to_string())?
+                            .to_string_lossy()
+                    ),
+                    None => Value::Null,
+                },
+            );
         }
         "device-job-list" => {
             return Ok(json!(

@@ -5,14 +5,22 @@ const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:pa
  if(!process.env.PROJECTION_MCP_BINARY)execFileSync('cargo',['build','--locked','-p','shell-projection-mcp'],{stdio:'inherit'});
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'projection-mcp-'));
  await fs.mkdir(path.join(root,'folder'));await fs.writeFile(path.join(root,'folder','test.txt'),'mcp original\n');await fs.writeFile(path.join(root,'outside.txt'),'mcp original\n');
- const child=spawn(path.resolve(process.env.PROJECTION_MCP_BINARY||'target/debug/shell-projection-mcp'),[],{stdio:['pipe','pipe','inherit']});const pending=new Map();let id=0;
+ const child=spawn(path.resolve(process.env.PROJECTION_MCP_BINARY||'target/debug/shell-projection-mcp'),[],{env:{...process.env,SHELL_PROJECTION_APP_DIR:path.join(root,'apps')},stdio:['pipe','pipe','inherit']});const pending=new Map();let id=0;
  const lines=readline.createInterface({input:child.stdout});lines.on('line',line=>{const message=JSON.parse(line);const request=pending.get(message.id);if(request){pending.delete(message.id);clearTimeout(request.timer);request.resolve(message);}});
  const call=(method,params)=>new Promise((resolve,reject)=>{const next=++id;const timer=setTimeout(()=>reject(new Error(`MCP timeout: ${method}`)),45000);pending.set(next,{resolve,timer});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:next,method,params})+'\n');});
  const tool=async(name,args)=>{const response=await call('tools/call',{name,arguments:args});if(response.error)throw new Error(JSON.stringify(response.error));return response.result;};
  const check=(ok,msg)=>{if(!ok)throw new Error(msg);};
  try{
   const init=await call('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'test',version:'1'}});check(init.result.protocolVersion==='2025-11-25','protocol negotiation');child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
-  const tools=(await call('tools/list')).result.tools;check(tools.length===8,'tool discovery');check(tools.find(t=>t.name==='device_read').inputSchema.oneOf.length>0,'operation-specific request schemas');
+  const tools=(await call('tools/list')).result.tools;check(tools.length===15,'tool discovery');check(tools.find(t=>t.name==='device_read').inputSchema.oneOf.length>0,'operation-specific request schemas');
+  check((await tool('app_schema',{})).structuredContent.data.runtime.includes('shellProjection'),'HTML App SDK discovery');
+  const htmlDefinition={name:'MCP HTML',html:'<h1>Test</h1>',targets:{device:'Device'}};
+  const installed=(await tool('app_install',{definition:htmlDefinition})).structuredContent.data;
+  check(installed.revision===1&&Object.keys(installed.bindings).length===0,'install without initial device');
+  check((await tool('app_get',{id:installed.id})).structuredContent.data.definition.html===htmlDefinition.html,'read App source');
+  check((await tool('app_list',{})).structuredContent.data.length===1,'shared App catalog');
+  check((await tool('app_update',{id:installed.id,revision:99,definition:htmlDefinition})).isError,'stale App update');
+  check(!(await tool('app_remove',{id:installed.id,revision:1})).isError,'remove HTML App');
   const local=(await tool('session_connect',{type:'local'})).structuredContent.data;check(local.capabilities.operations['files.search'].supported,'search capability');
   const catalog=(await tool('operations_list',{session:local.session})).structuredContent.data;
   check(catalog.operations.every(op=>op.capability.supported),'supported operations only');

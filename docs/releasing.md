@@ -19,7 +19,7 @@ Runner choices follow [GitHub's hosted-runner reference](https://docs.github.com
 
 1. Update the shared version in `Cargo.toml`, `package.json`, `package-lock.json`, and `src-tauri/tauri.conf.json`; update the workspace packages in `Cargo.lock` through Cargo. `node scripts/check-version.cjs` checks all package/config versions, including the workspace entries in Cargo.lock.
 2. Update [release-notes.md](release-notes.md), including behavior changes, migrations and known limitations. Do not claim untested platform support.
-3. Commit the intended source and obtain passing CI. The current metadata has no open-source license grant; these workflows do not change it.
+3. Commit the intended source and obtain passing CI. Confirm that the MIT LICENSE is included in both archives.
 4. To create a release candidate, push a matching version tag such as `v0.2.0`. The release workflow independently reruns CI on that revision before packaging. Tag and source versions must match.
 
 Do not place signing certificates, device credentials, or personal settings in the repository. Current releases are unsigned by Developer ID and not notarized. Signing and automatic updates are not implemented.

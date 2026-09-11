@@ -3,7 +3,7 @@
 const desktopPrefs = { value: { version: 1, windows: {}, associations: {} }, ready: false, chain: Promise.resolve(), timer: null };
 const fileClipboard = { value: null };
 const fileJobs = { entries: new Map(), watchers: new Map() };
-window.addEventListener('projection-unsupported', event => { ask('此裝置不支援此操作', event.detail, { confirm: '知道了', scope: '功能未實作' }); });
+window.addEventListener('projection-unsupported', event => { ask(t("此裝置不支援此操作","This device does not support this operation"), event.detail, { confirm: t("知道了","OK"), scope: t("功能未實作","Unsupported Operation") }); });
 function storeDesktopSettings() {
   if (!desktopPrefs.ready) return;
   clearTimeout(desktopPrefs.timer);
@@ -29,24 +29,24 @@ api['preferences-load']().then(value => {
   }
 }).catch(error=>toast(error.message,true));
 function sessionReference(runtime) { return { id:runtime.id,generation:runtime.entry.generation }; }
-function fileNameValid(name) { if (!name || name.includes('/') || name.includes('\0') || ['.','..'].includes(name)) throw new Error('名稱不可包含斜線或使用 . / ..'); return name; }
+function fileNameValid(name) { if (!name || name.includes('/') || name.includes('\0') || ['.','..'].includes(name)) throw new Error(t("名稱不可包含斜線或使用 . / ..","Names cannot contain / or be . or ..")); return name; }
 function selectField(options,label) { const input=element('select');input.setAttribute('aria-label',label);for (const [value,text] of options) input.append(new Option(text,value));return input; }
 function jobWindow() {
   if (windows.windows.has('transfers')) {windows.open('transfers');return $('#file-jobs');}
-  const node=element('section',undefined,'app-window');node.id='view-transfers';node.hidden=true;node.setAttribute('role','dialog');node.setAttribute('aria-label','檔案工作');
-  const body=element('div',undefined,'window-content');const list=element('div',undefined,'webapp-list');list.id='file-jobs';body.append(element('div','傳輸與搜尋 · 關閉此視窗不會取消工作','app-toolbar'),list);node.append(body);$('#window-layer').append(node);windows.register('transfers','檔案工作','folder',node);windows.open('transfers');return list;
+  const node=element('section',undefined,'app-window');node.id='view-transfers';node.hidden=true;node.setAttribute('role','dialog');node.setAttribute('aria-label',t("檔案工作","File Jobs"));
+  const body=element('div',undefined,'window-content');const list=element('div',undefined,'webapp-list');list.id='file-jobs';body.append(element('div',t("傳輸與搜尋 · 關閉此視窗不會取消工作","Transfers and searches · Closing this window does not cancel jobs"),'app-toolbar'),list);node.append(body);$('#window-layer').append(node);windows.register('transfers',t("檔案工作","File Jobs"),'folder',node);windows.open('transfers');return list;
 }
 function renderJobs() {
   const list=$('#file-jobs');if(!list)return;list.replaceChildren();
   for(const job of [...fileJobs.entries.values()].reverse()) {
     const row=element('article',undefined,'webapp-row');const info=element('div',undefined,'webapp-info');
-    const title=job.kind==='search'?`搜尋 ${job.input.root}`:`${job.input.cut?'移動':'複製'} ${job.input.paths.length} 個項目 → ${job.input.directory}`;
-    info.append(element('strong',title),element('small',`${({running:'執行中',completed:'完成',failed:'失敗',cancelled:'已取消'})[job.state]} · ${job.phase||''}`));
-    if(job.kind==='transfer') {const progress=element('progress');progress.max=job.total||1;progress.value=job.bytes||0;info.append(progress,element('small',`${bytes(job.bytes||0)} / ${bytes(job.total||0)} · ${job.completedPaths.length} 完成，${job.skippedPaths.length} 略過`));}
-    if(job.error)info.append(element('small',job.error));
+    const title=job.kind==='search'?t("搜尋 {path}","Search {path}",{path:job.input.root}):t("{action} {count} 個項目 → {path}","{action} {count} items → {path}",{action:job.input.cut?t("移動","Move"):t("複製","Copy"),count:job.input.paths.length,path:job.input.directory});
+    info.append(element('strong',title),element('small',`${({running:t("執行中","Running"),completed:t("完成","Completed"),failed:t("失敗","Failed"),cancelled:t("已取消","Cancelled")})[job.state]} · ${({copying:t('複製中','Copying'),verifying:t('驗證中','Verifying'),committed:t('已寫入','Written')})[job.phase]||job.phase||''}`));
+    if(job.kind==='transfer') {const progress=element('progress');progress.max=job.total||1;progress.value=job.bytes||0;info.append(progress,element('small',t("{bytes} / {total} · {completed} 完成，{skipped} 略過","{bytes} / {total} · {completed} completed, {skipped} skipped",{bytes:bytes(job.bytes||0),total:bytes(job.total||0),completed:job.completedPaths.length,skipped:job.skippedPaths.length})));}
+    if(job.error)info.append(element('small',localizeError(job.error,job.code)));
     const actions=element('div',undefined,'webapp-actions');
-    if(job.state==='running')actions.append(button('取消',()=>work('取消工作…',()=>api['device-job-cancel']({id:job.id}))));
-    if(['failed','cancelled'].includes(job.state))actions.append(button('重試',()=>work('重試工作…',async()=>{
+    if(job.state==='running')actions.append(button(t("取消","Cancel"),()=>work(t("取消工作…","Cancelling job…"),()=>api['device-job-cancel']({id:job.id}))));
+    if(['failed','cancelled'].includes(job.state))actions.append(button(t("重試","Retry"),()=>work(t("重試工作…","Retrying job…"),async()=>{
       const input=structuredClone(job.input);if(job.kind==='transfer')input.paths=input.paths.filter(path=>!job.completedPaths.includes(path));
       if(job.kind==='transfer'&&!input.paths.length)return;
       await startFileJob({kind:job.kind,source:job.source,destination:job.destination,input});
@@ -66,47 +66,51 @@ async function startFileJob(request,callback) {
   if(request.kind==='transfer')jobWindow();renderJobs();return result.id;
 }
 api.subscribe('device-job',updateFileJob);
-const jobsButton=button('檔案工作',()=>{jobWindow();api['device-job-list']().then(jobs=>jobs.forEach(updateFileJob));},'profile');$('#profiles').parentElement.append(jobsButton);
+const jobsButton=button(t("檔案工作","File Jobs"),()=>{jobWindow();api['device-job-list']().then(jobs=>jobs.forEach(updateFileJob));},'profile');$('#profiles').parentElement.append(jobsButton);
 DeviceApp.prototype.buildFiles=function(body) {
-  this.selection=new Set();this.selectionAnchor=null;this.searchJob=null;this.searchEpoch=0;
-  const bar=element('form',undefined,'pathbar');this.path=element('input');this.path.setAttribute('aria-label','裝置目錄');this.path.value=this.entry.info?.home||'/';
-  bar.append(button('↑',()=>this.loadFiles(parent(this.path.value))),this.path,button('前往',()=>this.loadFiles(this.path.value)),button('↻',()=>this.loadFiles(this.path.value)));
+  this.selection=new Set();this.selectionAnchor=null;this.searchJob=null;this.searchSequence=null;
+  const bar=element('form',undefined,'pathbar');this.path=element('input');this.path.setAttribute('aria-label',t("裝置目錄","Device folder"));this.path.value=this.entry.info?.home||'/';
+  bar.append(button('↑',()=>this.loadFiles(parent(this.path.value))),this.path,button(t("前往","Go"),()=>this.loadFiles(this.path.value)),button('↻',()=>this.loadFiles(this.path.value)));
   bar.onsubmit=event=>{event.preventDefault();this.loadFiles(this.path.value);};
   const actions=element('div',undefined,'app-toolbar file-tools');
   const local=this.entry.profile.type==='local';
-  actions.append(button('家目錄',()=>this.loadFiles(this.entry.info?.home||'/')),button('桌面',()=>this.loadFiles(join(this.entry.info?.home||'/','Desktop'))));
-  actions.append(button('新增 ▾',event=>deviceMenu(event,[['新增檔案…',()=>this.newItem(false)],['新增資料夾…',()=>this.newItem(true)]])));
-  actions.append(button(local?'從本機其他位置加入 ▾':'從 PC 傳入此裝置 ▾',event=>deviceMenu(event,[['選擇檔案…',()=>this.uploadFiles()],['選擇資料夾…',()=>this.uploadFolder()]])));
-  actions.append(button('檔案工作',()=>jobWindow()));
-  const filters=element('div',undefined,'list-toolbar');this.filter=element('input');this.filter.placeholder='篩選目前列表…';this.filter.setAttribute('aria-label','篩選檔名');
-  this.hiddenFiles=element('input');this.hiddenFiles.type='checkbox';const hidden=element('label');hidden.append(this.hiddenFiles,document.createTextNode(' 顯示隱藏檔'));
-  this.sortFiles=selectField([['name','名稱'],['type','類型'],['size','大小'],['modified','修改時間']],'排序');this.selectionCount=element('span','','muted');
-  filters.append(this.filter,hidden,this.sortFiles,button('全選',()=>{this.visibleEntries.forEach(entry=>this.selection.add(entry.path));this.renderFiles();}),this.selectionCount);
+  actions.append(button(t("家目錄","Home"),()=>this.loadFiles(this.entry.info?.home||'/')),button(t("桌面","Desktop"),()=>this.loadFiles(join(this.entry.info?.home||'/','Desktop'))));
+  actions.append(button(t("新增 ▾","New ▾"),event=>deviceMenu(event,[[t("新增檔案…","New File…"),()=>this.newItem(false)],[t("新增資料夾…","New Folder…"),()=>this.newItem(true)]])));
+  actions.append(button(local?t("從本機其他位置加入 ▾","Add from This Mac ▾"):t("從 PC 傳入此裝置 ▾","Upload from This Computer ▾"),event=>deviceMenu(event,[[t("選擇檔案…","Choose Files…"),()=>this.uploadFiles()],[t("選擇資料夾…","Choose Folder…"),()=>this.uploadFolder()]])));
+  actions.append(button(t("檔案工作","File Jobs"),()=>jobWindow()),button(t("外部編輯副本","External Editing Copies"),()=>openExternalCopies()));
+  const filters=element('div',undefined,'list-toolbar');this.filter=element('input');this.filter.placeholder=t("篩選目前列表…","Filter this list…");this.filter.setAttribute('aria-label',t("篩選檔名","Filter filenames"));
+  this.hiddenFiles=element('input');this.hiddenFiles.type='checkbox';const hidden=element('label');hidden.append(this.hiddenFiles,document.createTextNode(t(" 顯示隱藏檔"," Show hidden files")));
+  this.sortFiles=selectField([['name',t("名稱","Name")],['type',t("類型","Type")],['size',t("大小","Size")],['modified',t("修改時間","Modified")]],t("排序","Sort"));this.selectionCount=element('span','','muted');
+  filters.append(this.filter,hidden,this.sortFiles,button(t("全選","Select All"),()=>{this.visibleEntries.forEach(entry=>this.selection.add(entry.path));this.renderFiles();}),this.selectionCount);
   this.filter.oninput=()=>this.renderFiles();this.hiddenFiles.onchange=()=>this.renderFiles();this.sortFiles.onchange=()=>this.enrichAndRender();
-  const search=element('form',undefined,'pathbar');this.searchQuery=element('input');this.searchQuery.placeholder='在此資料夾搜尋…';this.searchQuery.setAttribute('aria-label','搜尋文字');
-  this.searchMode=selectField([['name','檔名'],['content','檔案內容']],'搜尋模式');this.recursive=element('input');this.recursive.type='checkbox';this.recursive.checked=true;const recursiveLabel=element('label');recursiveLabel.append(this.recursive,document.createTextNode(' 含子資料夾'));
-  const searchButton=element('button','搜尋');searchButton.type='submit';search.append(this.searchQuery,this.searchMode,recursiveLabel,searchButton,button('取消搜尋',()=>{if(this.searchJob)api['device-job-cancel']({id:this.searchJob});}));
+  const search=element('form',undefined,'pathbar');this.searchQuery=element('input');this.searchQuery.placeholder=t("在此資料夾搜尋…","Search this folder…");this.searchQuery.setAttribute('aria-label',t("搜尋文字","Find text"));
+  this.searchMode=selectField([['name',t("檔名","Filename")],['content',t("檔案內容","File contents")]],t("搜尋模式","Search mode"));this.recursive=element('input');this.recursive.type='checkbox';this.recursive.checked=true;const recursiveLabel=element('label');recursiveLabel.append(this.recursive,document.createTextNode(t(" 含子資料夾"," Include subfolders")));
+  const searchButton=element('button',t("搜尋","Search"));searchButton.type='submit';search.append(this.searchQuery,this.searchMode,recursiveLabel,searchButton,button(t("取消搜尋","Cancel Search"),()=>{if(this.searchSequence!==this.listSequence)return;this.listSequence++;this.cancelSearch();this.searchScope.textContent=t("搜尋已取消","Search cancelled");}));
   search.onsubmit=event=>{event.preventDefault();this.searchFiles();};
-  this.searchScope=element('div','搜尋僅限這個 session 的目前資料夾。','fetch-time');
-  this.files=element('div','連線後即可瀏覽檔案。','file-list device-files');this.files.tabIndex=0;this.files.setAttribute('role','listbox');this.files.setAttribute('aria-multiselectable','true');
+  this.searchScope=element('div',t("搜尋僅限這個 session 的目前資料夾。","Search is limited to this connection’s current folder."),'fetch-time');
+  this.files=element('div',t("連線後即可瀏覽檔案。","Connect to browse files."),'file-list device-files');this.files.tabIndex=0;this.files.setAttribute('role','listbox');this.files.setAttribute('aria-multiselectable','true');
   this.files.onkeydown=event=>{if(event.target.matches('input,textarea,select'))return;const key=event.key.toLowerCase();if(event.metaKey||event.ctrlKey){if(['a','c','x','v'].includes(key)){event.preventDefault();event.stopPropagation();if(key==='a'){this.visibleEntries.forEach(entry=>this.selection.add(entry.path));this.renderFiles();}else if(key==='v')this.pasteFiles();else this.copyFiles(key==='x');}}else if(key==='delete'||key==='backspace'){event.preventDefault();this.deleteFiles();}};
   filters.hidden=true;search.hidden=true;
-  const searchToggle=button('搜尋與篩選',()=>{filters.hidden=!filters.hidden;search.hidden=filters.hidden;searchToggle.setAttribute('aria-expanded',String(!search.hidden));if(!search.hidden)this.searchQuery.focus();});searchToggle.setAttribute('aria-expanded','false');actions.append(searchToggle);
+  const searchToggle=button(t("搜尋與篩選","Search and Filter"),()=>{filters.hidden=!filters.hidden;search.hidden=filters.hidden;searchToggle.setAttribute('aria-expanded',String(!search.hidden));if(!search.hidden)this.searchQuery.focus();});searchToggle.setAttribute('aria-expanded','false');actions.append(searchToggle);
   body.append(bar,actions,filters,search,this.searchScope,this.files);
+};
+DeviceApp.prototype.cancelSearch=function(){
+  const id=this.searchJob;this.searchJob=null;this.searchSequence=null;
+  if(id)api['device-job-cancel']({id}).catch(()=>{});
 };
 DeviceApp.prototype.loadFiles=async function(path) {
   if(!this.online||!this.files)return;
-  if(this.searchJob)api['device-job-cancel']({id:this.searchJob}).catch(()=>{});this.searchJob=null;this.searchEpoch++;
   const generation=this.entry.generation,sequence=++this.listSequence;
-  this.tools.get('files').status.textContent='正在讀取…';
+  this.cancelSearch();
+  this.tools.get('files').status.textContent=t("正在讀取…","Loading…");
   try{const listing=await this.rpc('list',path,generation);if(generation!==this.entry.generation||sequence!==this.listSequence)return;
-    this.listing=listing;this.path.value=listing.path;this.selection.clear();this.searchScope.textContent=`${deviceLocation(this.entry.profile).kind} · ${listing.path}`;await this.enrichAndRender();
+    this.listing=listing;this.path.value=listing.path;this.selection.clear();this.selectionAnchor=null;this.searchScope.textContent=`${deviceLocation(this.entry.profile).kind} · ${listing.path}`;await this.enrichAndRender();
   }catch(error){if(sequence===this.listSequence)this.tools.get('files').status.textContent=error.message;}
 };
 DeviceApp.prototype.enrichAndRender=async function(){
   const listing=this.listing,generation=this.entry.generation;if(!listing)return;
   if(['size','modified'].includes(this.sortFiles.value)) {
-    this.tools.get('files').status.textContent='讀取檔案資訊…';
+    this.tools.get('files').status.textContent=t("讀取檔案資訊…","Loading file information…");
     for(const entry of listing.entries){if(this.listing!==listing||this.entry.generation!==generation)return;if(entry.size===undefined){try{Object.assign(entry,await this.rpc('stat',entry.path,generation));}catch(error){this.tools.get('files').status.textContent=error.message;break;}}}
   }if(this.listing===listing)this.renderFiles();
 };
@@ -115,7 +119,8 @@ DeviceApp.prototype.renderFiles=function(){
   this.visibleEntries=this.listing.entries.filter(entry=>(this.hiddenFiles.checked||!entry.hidden)&&`${entry.name} ${entry.relative||''}`.toLocaleLowerCase().includes(query)).sort((a,b)=>sort==='size'||sort==='modified'?Number(b[sort]||0)-Number(a[sort]||0):(sort==='type'?a.type.localeCompare(b.type):0)||a.name.localeCompare(b.name));
   for(const [index,entry] of this.visibleEntries.entries()){
     const row=element('div',undefined,'device-file-row');row.dataset.path=entry.path;row.setAttribute('role','option');row.setAttribute('aria-selected',String(this.selection.has(entry.path)));row.classList.toggle('selected',this.selection.has(entry.path));
-    const label=button('',event=>{if(event.shiftKey&&this.selectionAnchor!==null){const start=Math.min(index,this.selectionAnchor),end=Math.max(index,this.selectionAnchor);for(let i=start;i<=end;i++)this.selection.add(this.visibleEntries[i].path);}else if(event.metaKey||event.ctrlKey){this.selection.has(entry.path)?this.selection.delete(entry.path):this.selection.add(entry.path);}else{this.selection.clear();this.selection.add(entry.path);}this.selectionAnchor=index;this.updateSelection();},'device-file-name');
+    // Keep the range anchor tied to a file, even when filtering or sorting changes row indices.
+    const label=button('',event=>{const anchor=this.visibleEntries.findIndex(item=>item.path===this.selectionAnchor);if(event.shiftKey&&anchor!==-1){const start=Math.min(index,anchor),end=Math.max(index,anchor);for(let i=start;i<=end;i++)this.selection.add(this.visibleEntries[i].path);}else if(event.metaKey||event.ctrlKey){this.selection.has(entry.path)?this.selection.delete(entry.path):this.selection.add(entry.path);}else{this.selection.clear();this.selection.add(entry.path);}this.selectionAnchor=entry.path;this.updateSelection();},'device-file-name');
     const artwork=element('i');drawFileIcon(artwork,entry);label.append(artwork,element('span',entry.relative||entry.name,'file-label-text'));
     label.ondblclick=()=>this.openEntry(entry);label.onkeydown=event=>{if(event.key==='Enter')this.openEntry(entry);};
     // Preserve native double-click: selection updates classes, not the click target.
@@ -123,46 +128,54 @@ DeviceApp.prototype.renderFiles=function(){
     row.append(label);if(entry.size!==undefined)row.append(element('small',bytes(entry.size)));
     this.files.append(row);
   }
-  if(!this.visibleEntries.length)this.files.append(element('p','沒有符合的項目。'));
-  this.selectionCount.textContent=`${this.selection.size} 已選取`;
-  this.tools.get('files').status.textContent=`${this.visibleEntries.length} 個項目 · ${date(this.listing.fetchedAt)}${this.listing.truncated?' · 結果達上限':''}${this.listing.warning?` · ${this.listing.warning}`:''}`;
+  if(!this.visibleEntries.length)this.files.append(element('p',t("沒有符合的項目。","No matching items.")));
+  this.selectionCount.textContent=t("{count} 已選取","{count} selected",{count:this.selection.size});
+  this.tools.get('files').status.textContent=t("{count} 個項目 · {time}{limit}{warning}","{count} items · {time}{limit}{warning}",{count:this.visibleEntries.length,time:date(this.listing.fetchedAt),limit:this.listing.truncated?t(' · 結果達上限',' · Result limit reached'):'',warning:this.listing.warning?` · ${this.listing.warning}`:''});
 };
 // Only a successfully loaded listing commits an operation's directory.
 DeviceApp.prototype.currentDirectory=function(){
-  if(!this.listing?.path)throw new Error('請先開啟目的資料夾，再執行檔案操作。');
+  if(!this.listing?.path)throw new Error(t("請先開啟目的資料夾，再執行檔案操作。","Open the destination folder before performing file operations."));
   return this.listing.path;
 };
-DeviceApp.prototype.newItem=function(directory){return this.task('files',async rpc=>{const root=this.currentDirectory();const name=await ask(directory?'新增資料夾':'新增檔案',`${this.entry.profile.label} · ${root}`,{input:'',confirm:'建立'});if(name===null)return;const path=join(root,fileNameValid(name));await rpc(directory?'mkdir':'create',directory?path:{path,content:''});await this.loadFiles(root);if(!directory)await this.openEntry({path,name,type:'file'},'editor');});};
-DeviceApp.prototype.copyFiles=function(cut){if(!this.selection.size)return toast('先選取檔案或資料夾');fileClipboard.value={source:sessionReference(this),paths:[...this.selection],cut};toast(`${cut?'已剪下':'已複製'} ${this.selection.size} 個項目`);};
-DeviceApp.prototype.pasteFiles=function(){return work('貼上檔案…',async()=>{const clip=fileClipboard.value;if(!clip)return toast('檔案剪貼簿是空的');await this.transferFiles(clip.source,clip.paths,clip.cut);});};
+DeviceApp.prototype.newItem=function(directory){return this.task('files',async rpc=>{const root=this.currentDirectory();const name=await ask(directory?t("新增資料夾","New Folder"):t("新增檔案","New File"),`${this.entry.profile.label} · ${root}`,{input:'',confirm:t("建立","Create")});if(name===null)return;const path=join(root,fileNameValid(name));await rpc(directory?'mkdir':'create',directory?path:{path,content:''});await this.loadFiles(root);if(!directory)await this.openEntry({path,name,type:'file'},'editor');});};
+DeviceApp.prototype.copyFiles=function(cut){if(!this.selection.size)return toast(t("先選取檔案或資料夾","Select files or folders first."));fileClipboard.value={source:sessionReference(this),paths:[...this.selection],cut};toast(t("{action} {count} 個項目","{action} {count} items",{action:cut?t("已剪下","Cut"):t("已複製","Copied"),count:this.selection.size}));};
+DeviceApp.prototype.pasteFiles=function(){return work(t("貼上檔案…","Pasting files…"),async()=>{const clip=fileClipboard.value;if(!clip)return toast(t("檔案剪貼簿是空的","The file clipboard is empty."));await this.transferFiles(clip.source,clip.paths,clip.cut);});};
 DeviceApp.prototype.transferFiles=async function(source,paths,cut=false,destination=sessionReference(this),directory=this.currentDirectory()){
-  const conflict=await chooseFileOption('同名項目的處理方式',[['rename','保留兩份（自動改名）'],['skip','略過同名項目'],['overwrite','覆寫同名一般檔案']], `目的地：${deviceApps.entries.find(entry=>entry.profile.id===destination.id)?.profile.label||destination.id} · ${directory}\n資料夾不會被覆寫；取消或失敗時，已完成的檔案會保留。`);if(!conflict)return;
+  const conflict=await chooseFileOption(t("同名項目的處理方式","Handle items with the same name"),[['rename',t("保留兩份（自動改名）","Keep Both (Rename Automatically)")],['skip',t("略過同名項目","Skip Existing Items")],['overwrite',t("覆寫同名一般檔案","Overwrite Existing Regular Files")]], t("目的地：{device} · {path}\n資料夾不會被覆寫；取消或失敗時，已完成的檔案會保留。","Destination: {device} · {path}\nFolders will not be overwritten. Completed files are kept if the job fails or is cancelled.",{device:deviceApps.entries.find(entry=>entry.profile.id===destination.id)?.profile.label||destination.id,path:directory}));if(!conflict)return;
   await startFileJob({kind:'transfer',source,destination,input:{paths,directory,conflict,cut}},job=>{this.loadFiles(this.currentDirectory());if(cut&&job.state==='completed')fileClipboard.value=null;});
 };
-DeviceApp.prototype.uploadFiles=function(){return work('選擇上傳檔案…',async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const paths=await api['device-pick-files']();if(!paths.length)return;const local=await api['device-connect']({type:'local'});await this.transferFiles({id:local.profile.id,generation:local.generation},paths,false,destination,directory);});};
-DeviceApp.prototype.downloadFiles=function(){return work('下載檔案…',async()=>{if(!this.selection.size)return toast('先選取檔案或資料夾');const source=sessionReference(this),paths=[...this.selection];const directory=await api['device-pick-folder']();if(!directory)return;const local=await api['device-connect']({type:'local'});await this.transferFiles(source,paths,false,{id:local.profile.id,generation:local.generation},directory);});};
-DeviceApp.prototype.deleteFiles=function(){return this.task('files',async rpc=>{const entries=this.listing.entries.filter(entry=>this.selection.has(entry.path));if(!entries.length)return;if(!await ask(`刪除 ${entries.length} 個項目？`,`${this.entry.profile.label}\n${entries.map(e=>e.path).join('\n')}\n資料夾只刪除空目錄。`,{danger:true,confirm:'刪除'}))return;let removed=0;try{for(const entry of entries){const info=await rpc('stat',entry.path);await rpc('remove',{path:entry.path,directory:info.type==='directory'});removed++;}}finally{await this.loadFiles(this.currentDirectory());toast(`已刪除 ${removed} 個項目`);}});};
-DeviceApp.prototype.renameFile=function(entry){return this.task('files',async rpc=>{const name=await ask('重新命名',`${this.entry.profile.label} · ${entry.path}`,{input:entry.name});if(!name||name===entry.name)return;await rpc('rename',{from:entry.path,to:join(parent(entry.path),fileNameValid(name))});await this.loadFiles(this.currentDirectory());});};
-DeviceApp.prototype.searchFiles=function(){return work('搜尋目前資料夾…',async()=>{
-  const source=sessionReference(this),root=this.currentDirectory(),epoch=++this.searchEpoch;if(this.searchJob)await api['device-job-cancel']({id:this.searchJob});
-  this.searchScope.textContent=`搜尋中：${this.entry.profile.label} · ${root}`;
-  this.searchJob=await startFileJob({kind:'search',source,input:{root,query:this.searchQuery.value,mode:this.searchMode.value,recursive:this.recursive.checked}},job=>{
-    if(this.searchEpoch!==epoch||this.entry.generation!==source.generation)return;this.searchJob=null;
-    if(job.state==='completed'){this.listing=job.result;this.selection.clear();this.searchScope.textContent=`搜尋結果資料夾：${this.entry.profile.label} · ${root}`;this.renderFiles();}else this.tools.get('files').status.textContent=job.error;
+DeviceApp.prototype.uploadFiles=function(){return work(t("選擇上傳檔案…","Choose files to upload…"),async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const paths=await api['device-pick-files']();if(!paths.length)return;const local=await api['device-connect']({type:'local'});await this.transferFiles({id:local.profile.id,generation:local.generation},paths,false,destination,directory);});};
+DeviceApp.prototype.downloadFiles=function(){return work(t("下載檔案…","Downloading files…"),async()=>{if(!this.selection.size)return toast(t("先選取檔案或資料夾","Select files or folders first."));const source=sessionReference(this),paths=[...this.selection];const directory=await api['device-pick-folder']();if(!directory)return;const local=await api['device-connect']({type:'local'});await this.transferFiles(source,paths,false,{id:local.profile.id,generation:local.generation},directory);});};
+DeviceApp.prototype.deleteFiles=function(){return this.task('files',async rpc=>{const entries=this.listing.entries.filter(entry=>this.selection.has(entry.path));if(!entries.length)return;if(!await ask(t("刪除 {count} 個項目？","Delete {count} items?",{count:entries.length}),t("{device}\n{paths}\n資料夾只刪除空目錄。","{device}\n{paths}\nOnly empty folders can be deleted.",{device:this.entry.profile.label,paths:entries.map(e=>e.path).join('\n')}),{danger:true,confirm:t("刪除","Delete")}))return;let removed=0;try{for(const entry of entries){const info=await rpc('stat',entry.path);await rpc('remove',{path:entry.path,directory:info.type==='directory'});removed++;}}finally{await this.loadFiles(this.currentDirectory());toast(t("已刪除 {count} 個項目","Deleted {count} items",{count:removed}));}});};
+DeviceApp.prototype.renameFile=function(entry){return this.task('files',async rpc=>{const name=await ask(t("重新命名","Rename"),`${this.entry.profile.label} · ${entry.path}`,{input:entry.name});if(!name||name===entry.name)return;await rpc('rename',{from:entry.path,to:join(parent(entry.path),fileNameValid(name))});await this.loadFiles(this.currentDirectory());});};
+DeviceApp.prototype.searchFiles=function(){return work(t("搜尋目前資料夾…","Searching the current folder…"),async()=>{
+  const source=sessionReference(this),root=this.currentDirectory(),sequence=++this.listSequence;
+  const input={root,query:this.searchQuery.value,mode:this.searchMode.value,recursive:this.recursive.checked};
+  const current=()=>this.listSequence===sequence&&this.entry.generation===source.generation;
+  this.cancelSearch();this.searchSequence=sequence;
+  this.searchScope.textContent=t("搜尋中：{device} · {path}","Searching: {device} · {path}",{device:this.entry.profile.label,path:root});
+  let finished=false;
+  const id=await startFileJob({kind:'search',source,input},job=>{
+    finished=true;
+    if(!current())return;this.searchJob=null;this.searchSequence=null;
+    if(job.state==='completed'){this.listing=job.result;this.path.value=job.result.path;this.selection.clear();this.selectionAnchor=null;this.searchScope.textContent=t("搜尋結果資料夾：{device} · {path}","Search results: {device} · {path}",{device:this.entry.profile.label,path:root});this.renderFiles();}else this.tools.get('files').status.textContent=localizeError(job.error,job.code);
   });
+  // Starting a job may finish after a newer navigation, search, or cancellation.
+  if(!current()){if(!finished)await api['device-job-cancel']({id}).catch(()=>{});return;}
+  if(!finished)this.searchJob=id;
 });};
 async function chooseFileOption(title,options,detail=''){
-  const dialog=element('dialog');const form=element('form');const select=selectField(options,title);const confirm=element('button','確認','primary');confirm.type='submit';form.append(element('h2',title),element('p',detail,'muted'),select,button('取消',()=>{dialog.close();}),confirm);dialog.append(form);document.body.append(dialog);
+  const dialog=element('dialog');const form=element('form');const select=selectField(options,title);const confirm=element('button',t("確認","Confirm"),'primary');confirm.type='submit';form.append(element('h2',title),element('p',detail,'muted'),select,button(t("取消","Cancel"),()=>{dialog.close();}),confirm);dialog.append(form);document.body.append(dialog);
   return new Promise(resolve=>{let value=null;form.onsubmit=event=>{event.preventDefault();value=select.value;dialog.close();};dialog.onclose=()=>{dialog.remove();resolve(value);};dialog.showModal();});
 }
 DeviceApp.prototype.fileInfo=function(entry){return this.task('files',async rpc=>{
-  const info=await rpc('stat',entry.path);const mode=await ask('檔案資訊與權限',`${entry.path}\n類型：${info.type} · ${bytes(info.size)}\n修改：${new Date(Number(info.modified)*1000).toLocaleString()}\nUID：${info.uid} · GID：${info.gid}${info.link?`\n連結：${info.link}`:''}\n權限（八進位，例如 644 / 755）：`,{input:info.mode,confirm:'套用權限'});
-  if(mode===null||mode===info.mode)return;await rpc('chmod',{path:entry.path,mode,signature:info.signature});toast('權限已更新');
+  const info=await rpc('stat',entry.path);const mode=await ask(t("檔案資訊與權限","File Information and Permissions"),t("{path}\n類型：{type} · {size}\n修改：{modified}\nUID：{uid} · GID：{gid}{link}\n權限（八進位，例如 644 / 755）：","{path}\nType: {type} · {size}\nModified: {modified}\nUID: {uid} · GID: {gid}{link}\nPermissions (octal, e.g. 644 / 755):",{path:entry.path,type:displayFileType(info.type),size:bytes(info.size),modified:new Date(Number(info.modified)*1000).toLocaleString(uiLocale()),uid:info.uid,gid:info.gid,link:info.link?t('\n連結：{path}','\nLink: {path}',{path:info.link}):''}),{input:info.mode,confirm:t("套用權限","Apply Permissions")});
+  if(mode===null||mode===info.mode)return;await rpc('chmod',{path:entry.path,mode,signature:info.signature});toast(t("權限已更新","Permissions updated"));
 });};
 DeviceApp.prototype.openWith=async function(entry){
-  const choice=await chooseFileOption('開啟方式',[['editor','文字編輯器'],['download','下載至 PC'],['launcher','程式啟動器（先檢查再執行）'],['terminal','終端機（帶入指令，按 Enter 執行）']],entry.path);if(!choice)return;
+  const choice=await chooseFileOption(t("開啟方式","Open With"),[['editor',t("內建文字編輯器","Built-in Text Editor")],['external',t("本機預設編輯器（遠端檔案先建立副本）","Default Local Editor (Copy Remote Files First)")],['download',t("下載至 PC","Download to This Computer")],['launcher',t("程式啟動器（先檢查再執行）","Run Command (Review Before Running)")],['terminal',t("終端機（帶入指令，按 Enter 執行）","Terminal (Press Enter to Run)")]],entry.path);if(!choice)return;
   const ext=entry.name.includes('.')?entry.name.split('.').pop().toLowerCase():'(none)';
-  if(await ask('設為預設開啟方式？',`副檔名：${ext}`,{confirm:'設為預設'})){desktopPrefs.value.associations[ext]=choice;storeDesktopSettings();}
+  if(await ask(t("設為預設開啟方式？","Use as the default app?"),t("副檔名：{extension}","File extension: {extension}",{extension:ext}),{confirm:t("設為預設","Set as Default")})){desktopPrefs.value.associations[ext]=choice;storeDesktopSettings();}
   return this.openEntry(entry,choice);
 };
 
@@ -173,9 +186,9 @@ DeviceApp.prototype.buildEditor=function(body){
   baseBuildEditor.call(this,body);
   this.tabs=element('div',undefined,'app-toolbar editor-tabs');body.insertBefore(this.tabs,this.editorPath);
   const actions=element('div',undefined,'app-toolbar file-tools');
-  actions.append(button('另存新檔',()=>this.saveAs()),button('復原',()=>this.undoEdit(-1)),button('重做',()=>this.undoEdit(1)),button('關閉此檔',()=>this.closeDocument()));
-  const find=element('input');find.placeholder='搜尋文字';find.setAttribute('aria-label','搜尋編輯內容');const replacement=element('input');replacement.placeholder='取代文字';replacement.setAttribute('aria-label','取代文字');
-  actions.append(find,replacement,button('下一個',()=>this.findText(find.value)),button('取代',()=>this.replaceText(find.value,replacement.value,false)),button('全部取代',()=>this.replaceText(find.value,replacement.value,true)));
+  actions.append(button(t("另存新檔","Save As"),()=>this.saveAs()),button(t("復原","Undo"),()=>this.undoEdit(-1)),button(t("重做","Redo"),()=>this.undoEdit(1)),button(t("關閉此檔","Close File"),()=>this.closeDocument()));
+  const find=element('input');find.placeholder=t("搜尋文字","Find text");find.setAttribute('aria-label',t("搜尋編輯內容","Search editor contents"));const replacement=element('input');replacement.placeholder=t("取代文字","Replace with");replacement.setAttribute('aria-label',t("取代文字","Replace with"));
+  actions.append(find,replacement,button(t("下一個","Find Next"),()=>this.findText(find.value)),button(t("取代","Replace"),()=>this.replaceText(find.value,replacement.value,false)),button(t("全部取代","Replace All"),()=>this.replaceText(find.value,replacement.value,true)));
   body.insertBefore(actions,this.editorText);
   this.editorText.addEventListener('input',()=>{if(this.restoringDocument||!this.currentDocument)return;this.recordDocument();});
   this.editorText.addEventListener('keydown',event=>{
@@ -190,7 +203,7 @@ DeviceApp.prototype.recordDocument=function(){
   this.renderTabs();this.updateEditor();
 };
 DeviceApp.prototype.switchDocument=function(path){
-  if(this.pending.has('editor'))return toast('正在處理編輯器操作');this.captureDocument();const doc=this.documents.get(path);if(!doc)return;
+  if(this.pending.has('editor'))return toast(t("正在處理編輯器操作","An editor operation is running."));this.captureDocument();const doc=this.documents.get(path);if(!doc)return;
   this.currentDocument=path;this.file=doc.file;this.editorText.value=doc.value;this.editorText.disabled=false;this.renderTabs();this.updateEditor();
 };
 DeviceApp.prototype.renderTabs=function(){if(!this.tabs)return;this.tabs.replaceChildren();for(const [path,doc] of this.documents){const title=`${path.split('/').pop()}${doc.value!==doc.file.content?' •':''}`;const b=button(title,()=>this.switchDocument(path),path===this.currentDocument?'primary':'');b.title=path;this.tabs.append(b);}};
@@ -209,6 +222,7 @@ DeviceApp.prototype.openEntry=function(entry,override){
   if(entry.type==='directory')return this.loadFiles(entry.path);
   const ext=(entry.name||entry.path.split('/').pop()).includes('.')?(entry.name||entry.path).split('.').pop().toLowerCase():'(none)';
   const choice=override||desktopPrefs.value.associations[ext]||'editor';
+  if(choice==='external')return openExternalEditor(this,entry);
   if(choice==='download'){this.selection=new Set([entry.path]);return this.downloadFiles();}
   if(choice==='terminal'){this.open('terminal');return this.task('terminal',async rpc=>{await rpc('terminal-open');await rpc('terminal-write',`'${entry.path.replaceAll("'","'\\''")}'`);this.term.focus();});}
   if(choice==='launcher'){this.open('launcher');this.commandCwd.value=parent(entry.path);this.commandInput.value=`'${entry.path.replaceAll("'","'\\''")}'`;return;}
@@ -217,33 +231,33 @@ DeviceApp.prototype.openEntry=function(entry,override){
   return this.task('editor',async(rpc,generation)=>{
     if(entry.type==='unknown'){const info=await rpc('stat',entry.path);if(info.type==='directory'){await this.loadFiles(entry.path);this.open('files');return;}}
     const file=await rpc('read',entry.path);if(generation!==this.entry.generation)return;
-    this.captureDocument();this.documents.set(file.path,{file,value:file.content,history:[file.content],index:0});this.currentDocument=file.path;this.file=file;this.editorText.value=file.content;this.editorText.disabled=false;this.updateEditor();this.tools.get('editor').status.textContent='已讀取裝置內容';
+    this.captureDocument();this.documents.set(file.path,{file,value:file.content,history:[file.content],index:0});this.currentDocument=file.path;this.file=file;this.editorText.value=file.content;this.editorText.disabled=false;this.updateEditor();this.tools.get('editor').status.textContent=t("已讀取裝置內容","Device content loaded");
   });
 };
 DeviceApp.prototype.closeDocument=async function(){
   if(!this.currentDocument||this.pending.has('editor'))return;const path=this.currentDocument;
-  if(this.file.content!==this.editorText.value&&!await ask('放棄這個檔案的變更？',path,{danger:true,confirm:'放棄變更'}))return;
+  if(this.file.content!==this.editorText.value&&!await ask(t("放棄這個檔案的變更？","Discard changes to this file?"),path,{danger:true,confirm:t("放棄變更","Discard Changes")}))return;
   this.documents.delete(path);this.currentDocument=null;this.file=null;this.editorText.value='';this.editorText.disabled=true;
   const next=this.documents.keys().next().value;if(next)this.switchDocument(next);this.renderTabs();this.updateEditor();
 };
 DeviceApp.prototype.undoEdit=function(delta){const doc=this.documents?.get(this.currentDocument);if(!doc||this.pending.has('editor'))return;const index=doc.index+delta;if(index<0||index>=doc.history.length)return;doc.index=index;this.editorText.value=doc.history[index];doc.value=this.editorText.value;this.updateEditor();};
-DeviceApp.prototype.findText=function(query){if(!query||!this.file)return false;const text=this.editorText.value;let index=text.indexOf(query,this.editorText.selectionEnd);if(index<0)index=text.indexOf(query);if(index<0){toast('沒有符合的文字');return false;}this.editorText.focus();this.editorText.setSelectionRange(index,index+query.length);return true;};
+DeviceApp.prototype.findText=function(query){if(!query||!this.file)return false;const text=this.editorText.value;let index=text.indexOf(query,this.editorText.selectionEnd);if(index<0)index=text.indexOf(query);if(index<0){toast(t("沒有符合的文字","No matching text"));return false;}this.editorText.focus();this.editorText.setSelectionRange(index,index+query.length);return true;};
 DeviceApp.prototype.replaceText=function(query,replacement,all){if(!query||!this.file||this.pending.has('editor'))return;if(all){this.editorText.value=this.editorText.value.split(query).join(replacement);}else{if(this.editorText.value.slice(this.editorText.selectionStart,this.editorText.selectionEnd)!==query&&!this.findText(query))return;this.editorText.setRangeText(replacement,this.editorText.selectionStart,this.editorText.selectionEnd,'end');}this.recordDocument();};
 DeviceApp.prototype.saveAs=function(){return this.task('editor',async(rpc,generation)=>{
-  if(!this.file)return;const content=this.editorText.value;const path=await ask('另存新檔',this.entry.profile.label,{input:this.file.path,confirm:'儲存'});if(!path)return;
+  if(!this.file)return false;const content=this.editorText.value;const path=await ask(t("另存新檔","Save As"),this.entry.profile.label,{input:this.file.path,confirm:t("儲存","Save")});if(!path)return false;
   let result;const existing=await rpc('stat',path);
-  if(existing.exists){if(!await ask('覆寫既有檔案？',path,{danger:true,confirm:'覆寫'}))return;const original=await rpc('read',path);result=await rpc('save',{path,version:original.version,content});}
+  if(existing.exists){if(!await ask(t("覆寫既有檔案？","Overwrite the existing file?"),path,{danger:true,confirm:t("覆寫","Overwrite")}))return false;const original=await rpc('read',path);result=await rpc('save',{path,version:original.version,content});}
   else result=await rpc('create',{path,content});
-  if(generation!==this.entry.generation)return;this.captureDocument();this.documents.set(result.path,{file:result,value:content,history:[content],index:0});this.currentDocument=result.path;this.file=result;this.editorText.value=content;this.updateEditor();this.tools.get('editor').status.textContent='已另存新檔';
+  if(generation!==this.entry.generation)return;this.captureDocument();this.documents.set(result.path,{file:result,value:content,history:[content],index:0});this.currentDocument=result.path;this.file=result;this.editorText.value=content;this.updateEditor();this.tools.get('editor').status.textContent=t("已另存新檔","Saved as a new file");
 });};
 // Refresh really rereads the current file instead of selecting its existing tab.
 const buildEditorWithTabs=DeviceApp.prototype.buildEditor;
-DeviceApp.prototype.buildEditor=function(body){buildEditorWithTabs.call(this,body);const reload=[...body.querySelectorAll('button')].find(b=>b.textContent==='重新讀取');reload.replaceWith(button('重新讀取',()=>this.task('editor',async(rpc,generation)=>{
-  if(!this.file)return;const path=this.file.path;if(this.file.content!==this.editorText.value&&!await ask('放棄目前檔案的變更？',path,{danger:true,confirm:'重新讀取'}))return;
-  const file=await rpc('read',path);if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,{file,value:file.content,history:[file.content],index:0});this.updateEditor();
+DeviceApp.prototype.buildEditor=function(body){buildEditorWithTabs.call(this,body);const reload=[...body.querySelectorAll('button')].find(b=>b.textContent===t("重新讀取","Reload"));reload.replaceWith(button(t("重新讀取","Reload"),()=>this.task('editor',async(rpc,generation)=>{
+  if(!this.file)return false;const path=this.file.path;if(this.file.content!==this.editorText.value&&!await ask(t("放棄目前檔案的變更？","Discard changes to the current file?"),path,{danger:true,confirm:t("重新讀取","Reload")}))return false;
+  const file=await rpc('read',path);if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,{file,value:file.content,history:[file.content],index:0});this.updateEditor();this.tools.get('editor').status.textContent=t("已重新讀取裝置內容","Device content reloaded");
 })));};
 
-DeviceApp.prototype.updateSelection=function(){for(const row of this.files.children){const selected=this.selection.has(row.dataset.path);row.classList.toggle('selected',selected);row.setAttribute('aria-selected',String(selected));}this.selectionCount.textContent=`${this.selection.size} 已選取`;};
+DeviceApp.prototype.updateSelection=function(){for(const row of this.files.children){const selected=this.selection.has(row.dataset.path);row.classList.toggle('selected',selected);row.setAttribute('aria-selected',String(selected));}this.selectionCount.textContent=t("{count} 已選取","{count} selected",{count:this.selection.size});};
 const buildFilesWithTools=DeviceApp.prototype.buildFiles;
 DeviceApp.prototype.buildFiles=function(body){
   buildFilesWithTools.call(this,body);
@@ -252,8 +266,8 @@ DeviceApp.prototype.buildFiles=function(body){
     if(entry&&!this.selection.has(entry.path)){this.selection.clear();this.selection.add(entry.path);this.updateSelection();}
     const menu=$('#context-menu');menu.replaceChildren();
     const action=(label,fn)=>menu.append(button(label,()=>{closeMenus();fn();}));
-    if(entry){action('開啟',()=>this.openEntry(entry));action('開啟方式…',()=>this.openWith(entry));action('複製',()=>this.copyFiles(false));action('剪下',()=>this.copyFiles(true));action(this.entry.profile.type==='local'?'複製到本機其他位置…':'下載至 PC…',()=>this.downloadFiles());action('重新命名…',()=>this.renameFile(entry));action('資訊與權限…',()=>this.fileInfo(entry));action('刪除…',()=>this.deleteFiles());}
-    action('貼上',()=>this.pasteFiles());action('新增檔案…',()=>this.newItem(false));action('新增資料夾…',()=>this.newItem(true));showMenu(menu,event.clientX,event.clientY);
+    if(entry){action(t("開啟","Open"),()=>this.openEntry(entry));action(t("開啟方式…","Open With…"),()=>this.openWith(entry));action(t("複製","Copy"),()=>this.copyFiles(false));action(t("剪下","Cut"),()=>this.copyFiles(true));action(this.entry.profile.type==='local'?t("複製到本機其他位置…","Copy to Another Location on This Mac…"):t("下載至 PC…","Download to This Computer…"),()=>this.downloadFiles());action(t("重新命名…","Rename…"),()=>this.renameFile(entry));action(t("資訊與權限…","Information and Permissions…"),()=>this.fileInfo(entry));action(t("刪除…","Delete…"),()=>this.deleteFiles());}
+    action(t("貼上","Paste"),()=>this.pasteFiles());action(t("新增檔案…","New File…"),()=>this.newItem(false));action(t("新增資料夾…","New Folder…"),()=>this.newItem(true));showMenu(menu,event.clientX,event.clientY);
   };
 };
-DeviceApp.prototype.uploadFolder=function(){return work('選擇上傳資料夾…',async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const folder=await api['device-pick-folder']();if(!folder)return;const local=await api['device-connect']({type:'local'});await this.transferFiles({id:local.profile.id,generation:local.generation},[folder],false,destination,directory);});};
+DeviceApp.prototype.uploadFolder=function(){return work(t("選擇上傳資料夾…","Choose a folder to upload…"),async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const folder=await api['device-pick-folder']();if(!folder)return;const local=await api['device-connect']({type:'local'});await this.transferFiles({id:local.profile.id,generation:local.generation},[folder],false,destination,directory);});};

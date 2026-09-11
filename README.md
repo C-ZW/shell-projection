@@ -1,5 +1,7 @@
 # Shell Projection
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A desktop interface for headless devices, powered by their command line.
 
 Shell Projection renders a desktop on your computer and uses local shell commands, SSH, or serial connections to read device state and perform operations. The target does not need a graphical environment, a remote desktop server, or a Shell Projection daemon.
@@ -10,54 +12,87 @@ Built with **Rust and Tauri**, it provides a desktop, file manager, text editor,
 
 Shell Projection is under active development. The desktop application is currently developed and tested on macOS. Local macOS operations and SSH operations against an Alpine Linux/OpenSSH container have automated coverage. Physical embedded Linux devices and serial hardware have not yet been validated. Windows and Linux desktop builds are not currently verified.
 
-The current scope is a single-user application with declarative custom apps and integrated web apps. A local stdio MCP server exposes the same device API for a single agent client. An agent runtime and multi-user accounts are outside the current scope. The application interface is currently primarily in Traditional Chinese; English names below describe the corresponding controls.
+The current scope is a single-user application with declarative custom apps and integrated web apps. A local stdio MCP server exposes the same device API for a single agent client. An agent runtime and multi-user accounts are outside the current scope. The application supports **English and Traditional Chinese**. Change **Settings → Interface language**; the choice is remembered on this Mac. See [interface languages](docs/localization.md) for switching behavior and translated content.
 
 ## Features
 
-- **Desktop workspace:** device-backed desktop icons, a Dock, movable and resizable tool windows, minimize/maximize controls, and keyboard navigation.
+- **Languages:** English and Traditional Chinese for built-in controls, native menus, dialogs, and common errors; device content and user-defined apps keep their original language.
+- **Desktop workspace:** device-backed desktop icons, a compact switcher for open windows, movable and resizable tool windows, minimize/maximize controls, and keyboard navigation.
 - **File management:** browse, sort, filter, multi-select, create files/folders, copy/cut/paste, rename, inspect metadata, change permissions, and transfer files between the PC and devices.
 - **Text editing:** multiple document tabs, search/replace, undo/redo, save-as, content-version checks, and verification after saving.
 - **Program and process tools:** execute commands in a selected directory, inspect output and exit status, list processes, and send SIGTERM.
-- **Device apps:** saved SSH/serial devices appear on the desktop and Dock; local Mac tools are available under Advanced settings. Multiple local, SSH, and serial sessions can coexist; each tool window is bound to one device. SSH supports password, private-key, and agent authentication.
+- **Device apps:** saved SSH/serial devices appear on the desktop; local Mac tools are available under Advanced settings. Multiple local, SSH, and serial sessions can coexist; each tool window is bound to one device. SSH supports password, private-key, and agent authentication.
 - **Web apps:** turn a URL into a desktop entry that opens in a native WebView window.
 - **Custom apps:** define forms, tables, lists, buttons, and command-backed views in JSON, with separate targets for read and write operations.
 - **Session-folder search:** target-side `find` and `grep`, scoped to one session and the selected folder.
 - **Shared API and MCP:** explicit operation capabilities, versioned session requests, structured unsupported-operation errors, and a standalone local stdio MCP adapter.
 
+## Demo videos
+
+Ten freshly recorded walkthroughs from the current macOS app using disposable SSH devices. Built-in controls use English; the language demo shows switching between English and Traditional Chinese. [Recording notes and reproduction](docs/demos/README.md).
+
+[![Device dashboard](docs/demos/07-html-dashboard.png)](docs/demos/07-html-dashboard.mp4)
+
+| Feature | Recording |
+| --- | --- |
+| Compact Dock | [Open, minimize, restore, and close windows](docs/demos/01-workspace.mp4) |
+| Files and editor | [Edit, verify a save, and switch document tabs](docs/demos/02-files-editor.mp4) |
+| Search and transfer | [Find a file and copy it to another device](docs/demos/03-search-transfer.mp4) |
+| Commands | [Device output and exit status](docs/demos/04-device-tools.mp4) |
+| Terminal and processes | [Interactive SSH and process inspection](docs/demos/05-terminal-processes.mp4) |
+| Custom apps | [Read and append device notes](docs/demos/06-custom-app.mp4) |
+| HTML apps | [Refresh a dashboard backed by two devices](docs/demos/07-html-dashboard.mp4) |
+| Web apps | [Open a website in its own native window](docs/demos/08-web-app.mp4) |
+| External editor | [Edit with TextEdit, explicitly write back, then verify](docs/demos/09-external-editor.mp4) |
+| Languages | [Switch between English and Traditional Chinese](docs/demos/10-language.mp4) |
+
+For MCP, see the [actual protocol walkthrough](docs/demos/mcp-transcript.txt) and [rerunnable demo script](scripts/demo-mcp.cjs).
+
 ## Getting started
 
-For packaged installation, standalone MCP setup, SSH fingerprints, and upgrades, see [Install and upgrade](docs/install.md). Maintainers can use the [GitHub CI and release procedure](docs/releasing.md).
+Start from this project's GitHub repository. Choose one of these paths:
 
-### Requirements
+| Get the project | What you need | Next step |
+| --- | --- | --- |
+| **Releases → desktop ZIP** (when published) | Apple Silicon Mac; no Rust, Node.js, or Docker | Extract and move `Shell Projection.app` into Applications |
+| **Code → Download ZIP** | macOS build prerequisites below | Extract the source, open Terminal in that folder, then run the commands below |
+| **git clone** | Git and the macOS build prerequisites below | Clone the repository, then run the commands below |
 
-For development on macOS:
+GitHub's **Download ZIP** and **Source code** archives contain source files, not an installable application. If there is no published release yet, use the source ZIP or clone path. See [Install and upgrade](docs/install.md) for the complete guide, standalone MCP setup, and SSH fingerprints.
 
-- Rust 1.95, selected by rustup through [`rust-toolchain.toml`](rust-toolchain.toml).
+### Source prerequisites
+
+For the desktop on macOS:
+
+- Xcode Command Line Tools (`xcode-select --install`), which also provide Git.
+- Rust installed through rustup; [`rust-toolchain.toml`](rust-toolchain.toml) selects Rust 1.95.
 - Node.js 22 or later and npm.
-- Xcode Command Line Tools.
-- Docker Desktop, only for the Docker SSH integration test.
 
-Packaged applications do not require Node.js or Rust on the user's computer.
+Docker is only needed for Docker integration tests. Ordinary desktop usage needs no `.env`, database, AI API key, or target-side Shell Projection service. MCP use requires a separate MCP-capable client configuration.
 
-### Run locally
+### Clone or download, then run
 
-From the repository root:
+Clone the repository (access to this private repository is currently required):
 
 ```sh
+git clone https://github.com/C-ZW/shell-projection.git shell-projection
+cd shell-projection
 npm ci
 npm start
 ```
 
-Open **System Settings → Advanced → Open local Mac tools** to try the application without enabling SSH. Operations run on your Mac with your current user's permissions. Choose a test directory for initial exploration.
+For **Download ZIP**, extract the archive and open Terminal in the extracted folder containing `package.json`; run only `npm ci` and `npm start` there. Keep that terminal open while using this development launch. To create a standalone `.app`, use the build command below.
+
+Open **Settings → Advanced → Open local Mac tools** to try the application without enabling SSH. Operations run on your Mac with your current user's permissions. Choose a test directory for initial exploration.
 
 For a remote Linux device, select SSH and provide the host, port, username, and authentication method. Verify the host fingerprint before accepting the first connection. A changed fingerprint is rejected on subsequent connections.
 
-A new serial connection opens the terminal with login instructions. Sign in to the device's shell, then select **Logged in, enable Serial GUI** to probe the device and open its file manager. Serial GUI operations require an authenticated POSIX shell with `base64` and `base64 -d`.
+A new serial connection opens the terminal with login instructions. Sign in to the device's shell, then select **Logged In — Enable Serial GUI** to probe the device and open its file manager. Serial GUI operations require an authenticated POSIX shell with `base64` and `base64 -d`.
 
 ### Build the application
 
 ```sh
-npm run package
+npm run package -- -- --locked
 ```
 
 The macOS bundle is written to:
@@ -70,9 +105,9 @@ Run `npm run package:release` to produce separate desktop and MCP archives, a bu
 
 ## Using the desktop
 
-Saved SSH and serial devices appear as app entries on the desktop and Dock. Local Mac tools live under **System Settings → Advanced** and do not appear as device shortcuts, including when a transfer opens a local session in the background. The normal connection dialog starts without a selected device or connection type and offers SSH/serial only. Open an entry to connect or focus its file manager. Password-based SSH connections prompt for credentials when offline; opening an already connected device reuses its session. Connections are established on demand after restarting the application.
+Saved SSH and serial devices appear as app entries on the desktop. Local Mac tools live under **Settings → Advanced** and do not appear as device shortcuts, including when a transfer opens a local session in the background. The normal connection dialog starts without a selected device or connection type and offers SSH/serial only. Open an entry to connect or focus its file manager. Password-based SSH connections prompt for credentials when offline; opening an already connected device reuses its session. Connections are established on demand after restarting the application.
 
-Each device has its own file-manager, editor, command, process, and terminal windows on the shared desktop. Window titles identify the device; SSH titles include the port. Use the tool buttons inside a device window to open another tool for that same device. The shared tool shortcuts use the most recently focused device. Changing focus never redirects a request already issued by another window.
+Each device has its own file-manager, editor, command, process, and terminal windows on the shared desktop. Window titles identify the device; SSH titles include the port. Use **Device Menu** inside a device window to open another tool for that same device. The bottom switcher shows only open windows, including minimized windows, with device labels; it is hidden when no windows are open. Open settings and app managers from the top-left system menu. Changing focus never redirects a request already issued by another window.
 
 | Action | Behavior |
 | --- | --- |
@@ -82,6 +117,8 @@ Each device has its own file-manager, editor, command, process, and terminal win
 | Disconnect from a device window | Disconnect only that device; retain editor text and mark snapshots offline |
 | Reconnect | Keep windows bound to the same profile and reject requests from the previous session |
 | Quit the main desktop | Close every device connection after the exit confirmation and settings flush |
+
+Choose **Settings → Interface language** for English or 繁體中文. Switching closes tool windows and reloads the desktop while device connections and background file jobs continue. Save open edits first; switching is blocked while edits are unsaved or an interactive operation is pending. Language is remembered in the desktop WebView’s local storage. User-authored app content, file contents, device names, and command output are not translated. See [language behavior](docs/localization.md).
 
 Tool windows can be dragged, resized, minimized, maximized, and closed. Double-click a title bar to toggle maximization. Each device currently supports one window per tool, with multiple document tabs in its editor. Web apps and custom apps share the same desktop.
 
@@ -106,7 +143,9 @@ Use Upload or Upload Folder to select PC content, Download to choose a PC destin
 
 Search starts from the file manager's current folder in its own session and displays a folder-like result list. Choose filename or literal content search, with optional subfolders. The target executes `find`/`grep`; no global index, cross-device search, or extra target service is used. Searching and browsing never follow symlink directories. The current search timeout is 30 seconds; cancellation discards a pending command's result when it returns. See [API limits and semantics](docs/api.md).
 
-Each device editor has independent document tabs. Search/replace and undo/redo operate on the current document; unsaved buffers remain when switching tabs. Save As creates another file or asks before overwriting an existing text file. The editor becomes read-only during pending editor operations, including Reload and Save As, and restores editing after completion, cancellation, or failure. Open With offers the text editor, download, program launcher, or terminal; an extension association can be saved as the default. The program launcher prepares a command for review. Terminal opening prepares a quoted executable path and waits for Enter; it does not translate arbitrary GUI programs into a local GUI.
+Each device editor has independent document tabs. Search/replace and undo/redo operate on the current document; unsaved buffers remain when switching tabs. Save As creates another file or asks before overwriting an existing text file. The editor becomes read-only during pending editor operations, including Reload and Save As, and restores editing after completion, cancellation, or failure. Open With offers the built-in text editor, the Mac’s default text editor, download, program launcher, or terminal; an extension association can be saved as the default. The program launcher prepares a command for review. Terminal opening prepares a quoted executable path and waits for Enter; it does not translate arbitrary GUI programs into a local GUI.
+
+Use **Open With → Default Local Editor (Copy Remote Files First)** to edit with a native Mac app (`open -t`; no additional configuration). Local files open directly. Remote text files are copied into a private folder on the Mac. Save in the external editor, then select **Write back to device** in **External editing copies**. Writes check the original content version and verify the result. Conflicts retain the local copy for manual merging; there is no automatic synchronization. Copies remain available after restarting, but an old session cannot write back: open a new copy from the reconnected device and merge your changes. Removing a record keeps its local file. The external-editor flow accepts UTF-8 text up to 1 MiB and is currently macOS-only. The built-in editor remains available without external apps.
 
 Window positions/sizes and file associations are saved on the PC. Unsupported operations display a feature-unavailable prompt using the session's capability declaration, with a backend check as well.
 
@@ -127,9 +166,9 @@ It creates its own sessions and requires an explicitly verified SSH fingerprint.
 
 ## Web apps
 
-1. Open the web-app library from the Dock and select the add action.
+1. Open the web-app library from the top-left system menu and select the add action.
 2. Enter a URL and an optional name. The hostname is used when the name is empty; URLs without a scheme default to HTTPS.
-3. Launch the entry from the Dock or desktop to open it in a native WebView window. Launching it again restores the existing window.
+3. Launch the entry from the desktop or web-app library to open it in a native WebView window. Launching it again restores the existing window.
 
 The library supports search, editing, removal, navigation to the app's home URL, and closing windows. Close an app's window before editing or removing its entry. The native web menu provides back, forward, reload, and home actions. Links that request a new tab navigate within the existing app window.
 
@@ -141,7 +180,9 @@ Sites that require additional login popups, custom URL schemes, browser extensio
 
 ## Custom apps
 
-Open the custom-app library and create an app from the log viewer, test notes, or blank template. Edit its name, icon, and JSON definition, apply the preview, select targets and parameters, and try its operations before saving. Saved apps appear on the desktop and Dock.
+Agents can also create personal **HTML Apps** through MCP, using ordinary HTML/CSS/JavaScript for arbitrary layouts and an explicit device bridge for local and remote information. Installed Apps appear on the desktop and in the app library; sources and bindings survive restart. See [HTML App authoring and runtime API](docs/html-apps.md).
+
+Open the custom-app library and create an app from the log viewer, test notes, or blank template. Edit its name, icon, and JSON definition, apply the preview, select targets and parameters, and try its operations before saving. Saved apps appear on the desktop; open apps appear in the bottom window switcher.
 
 Custom apps support text, forms, lists, tables, buttons, and output views. Each read or write operation selects its own target alias. The library supports editing, duplication, removal, import, and export. Advanced editing currently uses JSON; a drag-and-drop layout editor is not available.
 
@@ -242,8 +283,11 @@ Run commands from the repository root after `npm ci`:
 | --- | --- |
 | `npm start` | Start the Tauri development application |
 | `npm run check` | Check JavaScript syntax, Rust formatting, and strict Clippy diagnostics |
-| `npm test` | Build frontend assets and run the Rust workspace tests |
+| `npm test` | Build frontend assets and run frontend regressions and Rust workspace tests |
 | `npm run test:ui` | Run native Tauri/WebView integration tests on macOS |
+| `npm run test:terminal` | Verify ordered terminal input, failure handling, and session isolation |
+| `npm run test:i18n` | Verify translation coverage, data preservation, and language-switch guards |
+| `npm run test:i18n:ui` | Switch languages and verify persistence in the native macOS app |
 | `npm run test:ssh` | Test the Rust SSH transport and Linux driver against Docker OpenSSH |
 | `npm run test:devices` | Test multiple device windows in the native macOS app against two Docker SSH targets |
 | `npm run package` | Build the release application bundle |
@@ -304,7 +348,7 @@ This starts two independent OpenSSH containers and the native Tauri application 
 crates/core/           Rust API, sources, targets, transports, transfers, and stores
 crates/mcp/            Standalone stdio MCP adapter
 src-tauri/             Native application, device sessions, IPC, and dialogs
-src/renderer/          Desktop UI, window management, Dock, and app views
+src/renderer/          Desktop UI, window management, window switcher, and app views
 scripts/               Frontend build and integration-test runners
 tests/ssh/             Docker OpenSSH fixture
 examples/custom-apps/  Importable custom-app definitions
@@ -315,10 +359,12 @@ docs/                  Architecture, driver, and custom-app references
 
 ## Contributing
 
+See [Contributing](CONTRIBUTING.md) for setup and pull requests, and [Security](SECURITY.md) for vulnerability reporting. Use [GitHub Issues](https://github.com/C-ZW/shell-projection/issues) for bugs and feature requests.
+
 For bug reports, include the host OS, connection type, target OS and shell, steps to reproduce, and expected versus actual behavior. Remove credentials and private device data from logs before sharing them.
 
 Keep changes focused and preserve the separation between operations, sources, targets, and transports. Add relevant coverage when changing behavior, run `npm run check` and `npm test`, and run the native UI or Docker SSH tests when those paths are affected. Describe the change and validation results in the pull request.
 
 ## License
 
-An open-source license has not been selected. The current package metadata declares `UNLICENSED` for npm and `LicenseRef-Proprietary` for Rust, and the repository does not contain a `LICENSE` file. This README does not grant an open-source license.
+Licensed under the [MIT License](LICENSE). Copyright © 2026 C-ZW and Shell Projection contributors. Third-party dependencies retain their own licenses.

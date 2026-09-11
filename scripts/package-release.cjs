@@ -33,7 +33,7 @@ const run = (command, args, options = {}) => execFileSync(command, args, { stdio
       await fs.copyFile('README.md', path.join(folder, 'README.md'));
       await fs.cp('docs', path.join(folder, 'docs'), { recursive: true });
       await fs.cp('examples', path.join(folder, 'examples'), { recursive: true });
-      await fs.writeFile(path.join(folder, 'LICENSE-NOTICE.txt'), 'No open-source license has been selected. Current source metadata is UNLICENSED / LicenseRef-Proprietary. Distribution of this archive does not grant an open-source license.\n');
+      for (const file of ['LICENSE', 'CONTRIBUTING.md', 'SECURITY.md']) await fs.copyFile(file, path.join(folder, file));
     }
     run('ditto', [app, path.join(staging, names[0], 'Shell Projection.app')]);
     await fs.copyFile(binary, path.join(staging, names[1], 'shell-projection-mcp'));

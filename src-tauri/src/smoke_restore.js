@@ -1,12 +1,14 @@
 (async () => {
   const wait = async (predicate, label) => { const end = Date.now() + 20000; while (Date.now() < end) { if (await predicate()) return; await new Promise(r => setTimeout(r, 40)); } throw new Error(`Timed out: ${label}`); };
   const check = (condition, message) => { if (!condition) throw new Error(message); };
-  const click = selector => document.querySelector(selector).click();
+  const shortcut = selector => document.querySelector(selector).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
   try {
     const api = window.projection;
-    await wait(() => document.querySelectorAll('#custom-dock button').length === 2, 'persisted app entries after process restart');
+    await wait(() => typeof window.htmlSmoke === 'function', 'HTML runtime restoration');
+    await window.htmlSmoke(true);
+    await wait(() => document.querySelectorAll('#custom-shortcuts button').length === 2, 'persisted app entries after process restart');
     const entries = await api['custom-list'](), log = entries.find(app => app.definition.name === '原生日誌測試'), notes = entries.find(app => app.definition.name === '筆記測試');
-    click(`#custom-dock [data-view="custom-${log.id}"]`);
+    shortcut(`#custom-shortcuts [data-view="custom-${log.id}"]`);
     const selector = `#view-custom-${log.id}`;
     await wait(() => document.querySelector(`${selector} [data-field="path"]`)?.value === `${window.__smokeRoot}/persist.log`, 'form value restored');
     await wait(() => !document.querySelector(`${selector} [data-custom-read]`).disabled, 'restoration ready');
@@ -16,7 +18,7 @@
     check(document.querySelector(`${selector} [data-custom-interval]`).value === '11', 'interval restored');
     check(document.querySelector(`${selector} [data-custom-auto]`).checked, 'auto preference restored');
     await wait(() => document.querySelector(`${selector} .custom-output`)?.textContent === 'fresh after restart\n', 'fresh state read after restart');
-    click(`#custom-dock [data-view="custom-${notes.id}"]`);
+    shortcut(`#custom-shortcuts [data-view="custom-${notes.id}"]`);
     const ns = `#view-custom-${notes.id}`;
     await wait(() => { const node = document.querySelector(`${ns} [data-custom-read]`); return node && !node.disabled; }, 'offline app restoration');
     const before = await api['custom-state-load']({ id: notes.id, revision: notes.revision });
@@ -36,7 +38,7 @@
     check(document.querySelector(`${selector} [data-field="path"]`).value === log.definition.inputs[0].default, 'reset restores definition defaults');
     check(!document.querySelector(`${selector} [data-custom-auto]`).checked, 'reset stops auto refresh');
     await api['custom-remove']({ id: log.id, revision: log.revision }); await api['custom-remove']({ id: notes.id, revision: notes.revision });
-    await wait(() => !document.querySelector('#custom-dock button'), 'remove app and state');
+    await wait(() => !document.querySelector('#custom-shortcuts button'), 'remove app and state');
     await window.__TAURI__.core.invoke('smoke_report', { result: { ok: true, tests: ['process restart restores preferences', 'sensitive values excluded', 'fresh read after restart', 'offline binding preserved', 'stable profile reconnect', 'wrong profile rejected', 'reset user preferences', 'exit flushes pending saves'] } });
   } catch (error) { await window.__TAURI__.core.invoke('smoke_report', { result: { ok: false, error: error.stack || String(error) } }); }
 })();

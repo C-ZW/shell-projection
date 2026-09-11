@@ -56,6 +56,15 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
     tests.push('stdio initialization and discovery without GUI');
     const config = { type: 'ssh', host: '127.0.0.1', port: proxy.address().port, username: 'fixture', auth: 'password', password: 'test-only', fingerprint };
     const session = data(await tool('session_connect', config)).session;
+    for (const fingerprint of ['SHA256:INCORRECT', undefined]) {
+      const rejected = await tool('session_connect', { ...config, fingerprint });
+      check(rejected.isError && rejected.structuredContent.error.code === 'INVALID_REQUEST', 'Reusing SSH requires the matching verified fingerprint');
+    }
+    const malformedPort = await tool('session_connect', { ...config, port: String(config.port) });
+    check(malformedPort.isError && malformedPort.structuredContent.error.code === 'INVALID_REQUEST', 'String port cannot reuse a session or select a default endpoint');
+    const reused = data(await tool('session_connect', config)).session;
+    check(reused.id === session.id && reused.generation === session.generation, 'Matching fingerprint preserves the existing connection');
+    tests.push('SSH fingerprint and numeric input validation before session reuse');
     const catalog = data(await tool('operations_list', { session }));
     check(catalog.operations.some(op => op.descriptor.operation === 'files.write' && op.capability.supported), 'Discover writable files');
     check(catalog.operations.find(op => op.descriptor.operation === 'files.read').descriptor.inputSchema.type === 'string', 'Discover read input shape');

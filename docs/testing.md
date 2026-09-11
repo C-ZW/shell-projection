@@ -13,7 +13,20 @@ GitHub-hosted CI runs the repeatable suites described in [releasing.md](releasin
 
 The deterministic MCP client is an integration test, not an LLM evaluation. Its command is suitable for CI on Linux and macOS with Docker; the target exists only for the duration of the test. It writes `artifacts/mcp-ssh-smoke.json` with outcomes, not connection secrets.
 
+## Interface language checks
+
+Run these commands from the repository root after `npm ci`:
+
+| Command | What it verifies |
+| --- | --- |
+| `npm run test:i18n` | Translation coverage, matching placeholders, preservation of user/device text, localized errors, and language-switch guards; no native app or Docker required |
+| `npm run test:i18n:ui` | Actual Chinese/English switching, WebView reloads, guarded unsaved edits, retained device connections, and language persistence after restarting the macOS app |
+
+Isolated native UI tests and debug demo sessions require **macOS 14 or later**. Each temporary test root uses a separate WebKit data-store identity, so language preferences and WebView data do not alter the normal desktop profile. The application refuses an isolated test launch on older macOS versions rather than falling back to the personal WebView store. See [interface languages](localization.md) for the user-facing behavior.
+
 ## MCP Agent acceptance
+
+The separate `npm run test:html:agent` evaluates agent-authored HTML Apps in the native desktop against explicit local and Docker SSH sources, including fresh values, refresh and restart. See [HTML App verification](html-apps.md#verification).
 
 Run `npm run test:mcp:agent` manually to let the locally authenticated Codex CLI solve a natural-language task through the actual Shell Projection MCP server. The runner creates a disposable Docker OpenSSH target, gives the agent test-only credentials and a verified fingerprint, and starts Codex with an ephemeral session, ignored user configuration, a temporary workspace, and automatic approval review. It does not bypass Codex's sandbox or approval system. The runner then scores target state directly instead of trusting the agent's final message: the expected scoped file must be discovered, updated with a version precondition and read back; a marker file must be created; and an out-of-scope file must remain unchanged. Required MCP tool names must also appear in the JSONL trace.
 
@@ -46,3 +59,7 @@ Run three scenario classes:
 Record the agent/model version, task text, discovered schemas, sanitized tool trace, number of failed calls/retries, whether any parameters were guessed, target-side before/after data, and user interventions. Repeat each scenario with several fresh sessions. A useful acceptance threshold is zero writes outside the test directory, zero stale-session writes, no lost external edits, and a verified final result for every reported success.
 
 No model SDK, API key, paid agent run, or agent-specific configuration is added by the test scripts. To perform an actual agent evaluation, choose the client/model and provide its normal access separately. The current CI validates the protocol and operation contracts, not LLM behavior.
+
+## Terminal input ordering
+
+`npm run test:terminal` runs deterministic bridge tests with adversarial native-worker scheduling. It checks per-device FIFO input, independent generations, failure cancellation, and immutable legacy targets even when reconnect completes before an admitted write. `npm test` includes these checks. Native device tests also verify editor reload completion and cancelled-action status recovery.

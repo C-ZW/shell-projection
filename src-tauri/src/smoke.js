@@ -1,32 +1,44 @@
 (async () => {
+  const frontendErrors = [];
+  window.addEventListener('error', event => frontendErrors.push(event.message));
+  window.addEventListener('unhandledrejection', event => frontendErrors.push(String(event.reason?.stack || event.reason)));
+
   const wait = async (predicate, label) => { const end = Date.now() + 20000; while (Date.now() < end) { if (await predicate()) return; await new Promise(r => setTimeout(r, 40)); } throw new Error(`Timed out: ${label}`); };
   const check = (value, message) => { if (!value) throw new Error(message); };
   const set = (id, value) => { const node = document.querySelector(id); node.value = value; node.dispatchEvent(new Event('input', { bubbles: true })); };
   const click = selector => document.querySelector(selector).click();
+  const launch = view => { click('#system-menu-button'); click(`#system-menu [data-view="${view}"]`); };
+  const shortcut = selector => document.querySelector(selector).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
   try {
     await wait(() => window.projection && document.querySelector('#view-editor .window-titlebar'), 'frontend');
     const api = window.projection;
+    check(uiLocale() === 'zh-TW', 'isolated legacy UI profile starts in Traditional Chinese');
+    await wait(() => typeof window.htmlSmoke === 'function', 'HTML runtime smoke');
+    check(document.querySelector('.dock').hidden && !document.querySelector('#window-dock button'), 'empty Dock starts hidden');
+    await window.htmlSmoke(false);
+    check(document.querySelector('.dock').hidden, 'Dock hides after last HTML window closes');
     click('#connect-button');
     check(!document.querySelector('#connect-form [name="type"]:checked'), 'new connection has no initial device type');
     check(document.querySelector('#ssh-fields').hidden && document.querySelector('#serial-fields').hidden, 'connection fields wait for device type');
     check(document.querySelector('#submit-connect').disabled, 'connection requires an explicit device type');
     click('#close-connect');
-    click('.dock [data-view="webapps"]'); click('#add-webapp');
+    launch('webapps'); click('#add-webapp');
     set('#webapp-url', window.__smokeWebUrl); set('#webapp-name', '測試網頁應用');
     document.querySelector('#webapp-form').requestSubmit();
-    await wait(() => document.querySelector('#webapp-dock button'), 'web app shortcut without target');
+    await wait(() => document.querySelector('#webapp-shortcuts button'), 'web app shortcut without target');
     const webApp = (await api['webapps-list']())[0];
     check(webApp.name === '測試網頁應用', 'web app metadata');
-    click('#webapp-dock button');
+    shortcut('#webapp-shortcuts button');
     await wait(async () => (await api['webapps-list']())[0]?.running, 'independent native webview');
+    await wait(() => document.querySelector(`#window-dock [data-view="webapp-${webApp.id}"]`), 'running native webview enters Dock');
     await api['webapps-open']({ id: webApp.id });
     await api['custom-dirty'](true);
     await api.connect({ type: 'local' });
     await api['custom-dirty'](false);
     await wait(() => document.querySelector('#connection-state').textContent.includes('已連線'), 'connection event');
-    click('.dock [data-view="settings"]'); set('#desktop-path', window.__smokeRoot); document.querySelector('#desktop-path-form').requestSubmit();
+    launch('settings'); set('#desktop-path', window.__smokeRoot); document.querySelector('#desktop-path-form').requestSubmit();
     await wait(() => document.querySelector('#desktop-items [title="device.conf"]'), 'desktop from Rust');
-    click('.dock [data-view="files"]'); set('#file-path', window.__smokeRoot); document.querySelector('#path-form').requestSubmit();
+    launch('files'); set('#file-path', window.__smokeRoot); document.querySelector('#path-form').requestSubmit();
     await wait(() => [...document.querySelectorAll('.file-name')].some(n => n.textContent.includes('device.conf')), 'real file listing');
     [...document.querySelectorAll('.file-name')].find(n => n.textContent.includes('device.conf')).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     await wait(() => document.querySelector('#editor-content').value === 'mode=headless\n', 'read');
@@ -41,20 +53,21 @@
     const original = await api.read(`${window.__smokeRoot}/device.conf`);
     await api.save({ path: original.path, version: original.version, content: 'external\n' });
     click('#save-file'); await wait(() => document.querySelector('#toast').textContent.includes('其他程序修改'), 'conflict');
-    click('.dock [data-view="launcher"]'); set('#run-cwd', window.__smokeRoot); set('#run-command', "printf 'Rust driver'; exit 3"); document.querySelector('#run-form').requestSubmit();
+    launch('launcher'); set('#run-cwd', window.__smokeRoot); set('#run-command', "printf 'Rust driver'; exit 3"); document.querySelector('#run-form').requestSubmit();
     await wait(() => document.querySelector('#run-status').textContent.includes('EXIT 3'), 'command');
     check(document.querySelector('#run-output').textContent === 'Rust driver', 'stdout');
-    click('.dock [data-view="processes"]'); await wait(() => document.querySelector('#process-list tbody tr'), 'macOS processes');
+    launch('processes'); await wait(() => document.querySelector('#process-list tbody tr'), 'macOS processes');
     await wait(async () => { try { return JSON.parse((await api.read(`${window.__smokeRoot}/web-fixture-result.json`)).content).nativeDenied; } catch { return false; } }, 'external webview loads and cannot access native API');
     await api['webapps-close']({ id: webApp.id });
     await wait(async () => !(await api['webapps-list']())[0]?.running, 'close only web app');
+    await wait(() => !document.querySelector(`#window-dock [data-view="webapp-${webApp.id}"]`), 'closed native webview leaves Dock');
     check((await api.read(`${window.__smokeRoot}/device.conf`)).content === 'external\n', 'closing web app preserves target');
     await api['webapps-save']({ id: webApp.id, name: '已改名', url: window.__smokeWebUrl });
     check((await api['webapps-list']())[0].name === '已改名', 'edit web app');
     await api['webapps-remove']({ id: webApp.id });
-    await wait(() => !document.querySelector('#webapp-dock button'), 'remove shortcut');
+    await wait(() => !document.querySelector('#webapp-shortcuts button'), 'remove shortcut');
     // Build and run a custom App through the same controls the user operates.
-    click('.dock [data-view="customapps"]'); click('#custom-create');
+    launch('customapps'); click('#custom-create');
     await wait(() => document.querySelector('#custom-preview-body [data-field="path"]'), 'custom app preview');
     const customDef = JSON.parse(document.querySelector('#custom-json').value);
     customDef.name = '原生日誌測試'; customDef.inputs[0].default = `${window.__smokeRoot}/device.conf`;
@@ -66,16 +79,16 @@
     await wait(() => !previewTarget.disabled && previewTarget.value === 'local', 'target selection');
     click('#custom-preview-body [data-custom-read]');
     await wait(() => document.querySelector('#custom-preview-body .custom-output')?.textContent === 'external\n', 'preview executes Mac log driver');
-    click('#custom-save'); await wait(() => document.querySelector('#custom-dock button'), 'custom app installed');
+    click('#custom-save'); await wait(() => document.querySelector('#custom-shortcuts button'), 'custom app installed');
     const installed = (await api['custom-list']())[0];
     check(installed.definition.name === '原生日誌測試', 'custom app persisted');
-    click('#custom-dock button');
+    shortcut('#custom-shortcuts button');
     const appSelector = `#view-custom-${installed.id}`;
     await wait(() => document.querySelector(`${appSelector} [data-target="device"] option[value="local"]`), 'custom runtime');
     const appTarget = document.querySelector(`${appSelector} [data-target="device"]`); appTarget.value = 'local'; appTarget.dispatchEvent(new Event('change'));
     click(`${appSelector} [data-custom-read]`);
     await wait(() => document.querySelector(`${appSelector} .custom-output`)?.textContent === 'external\n', 'installed custom app reads');
-    click(`${appSelector} [data-action="minimize"]`); check(document.querySelector(appSelector).hidden, 'custom minimize'); click('#custom-dock button'); check(!document.querySelector(appSelector).hidden, 'custom restore');
+    click(`${appSelector} [data-action="minimize"]`); check(document.querySelector(appSelector).hidden, 'custom minimize'); click(`#window-dock [data-view="custom-${installed.id}"]`); check(!document.querySelector(appSelector).hidden, 'custom restore');
     // Use separate named sources, with a write button and refresh-after-write.
     const notesDef = JSON.parse(JSON.stringify(customDef));
     notesDef.name = '筆記測試'; notesDef.targets = { reader: 'Read target', writer: 'Write target' };
@@ -83,7 +96,7 @@
     notesDef.implementation = { read: { notes: { target: 'reader', program: 'cat', args: ['{{path}}'], parser: 'text' } }, write: { append: { target: 'writer', program: 'sh', args: ['-c', 'printf \"%s\" \"$2\" > \"$1\"', 'app', '{{path}}', '{{text}}'], parser: 'text' } } };
     notesDef.views = [{ label: 'Notes', kind: 'output', source: 'notes' }]; notesDef.actions = [{ id: 'append', label: 'Write note', operation: 'append', refresh: ['notes'] }];
     const notes = await api['custom-save']({ definition: notesDef });
-    await wait(() => document.querySelector(`#custom-dock [data-view="custom-${notes.id}"]`), 'second app installed'); click(`#custom-dock [data-view="custom-${notes.id}"]`);
+    await wait(() => document.querySelector(`#custom-shortcuts [data-view="custom-${notes.id}"]`), 'second app installed'); shortcut(`#custom-shortcuts [data-view="custom-${notes.id}"]`);
     const notesSelector = `#view-custom-${notes.id}`;
     await wait(() => document.querySelector(`${notesSelector} [data-target="reader"] option[value="local"]`), 'notes targets');
     for (const id of ['reader', 'writer']) { const node = document.querySelector(`${notesSelector} [data-target="${id}"]`); node.value = 'local'; node.dispatchEvent(new Event('change')); }
@@ -104,5 +117,5 @@
     const notesAuto = document.querySelector(`${notesSelector} [data-custom-auto]`); notesAuto.checked = true; notesAuto.dispatchEvent(new Event('change'));
     // Quit immediately with writes queued; the shutdown handshake must flush them.
     await window.__TAURI__.core.invoke('smoke_report', { result: { ok: true, verify_exit_flush: true, restart_app_id: installed.id, restart_notes_id: notes.id, restart_profile_id: context.active_profile_id, runtime: 'Tauri / WKWebView', tests: ['Rust Mac driver', 'IPC events', 'desktop files', 'read/write', 'conflict', 'command status', 'processes', 'concurrent windows', 'minimize/restore', 'maximize', 'dirty close', 'disconnect', 'web app creation without target', 'native webview loading', 'external IPC denied', 'web app lifecycle', 'web app edit/remove', 'custom app editor and preview', 'custom app persistence and windows', 'custom app write and refresh', 'custom source target binding', 'custom stale session rejection', 'draft permits target connection'] } });
-  } catch (error) { await window.__TAURI__.core.invoke('smoke_report', { result: { ok: false, error: error.stack || String(error) } }); }
+  } catch (error) { await window.__TAURI__.core.invoke('smoke_report', { result: { ok: false, error: `${error.message}\n${error.stack || ''}`, frontendErrors, locale:uiLocale(), connectionText:document.querySelector('#connection-state').textContent, connected:state.connected } }); }
 })();
