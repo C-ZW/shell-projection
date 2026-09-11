@@ -69,13 +69,13 @@ fn tools() -> Value {
         ),
         (
             "device_read",
-            "Invoke a read operation discovered through operations_list. Input shape depends on operation: files.read/list/stat take a path string, files.search takes an object, system.info/processes.list take null.",
+            "Invoke a read operation discovered through operations_list. Every call requires the complete envelope {apiVersion: 1, session: {id, generation}, operation, input}; do not omit apiVersion or session. The input shape depends on operation: files.read/list/stat take a path string, files.search takes an object, system.info/processes.list take null.",
             catalog::request_schema(SourceKind::Read),
             true,
         ),
         (
             "device_write",
-            "Invoke a write operation discovered through operations_list. Obtain version/signature/startTime preconditions from reads. Never automatically replay a failed write; use error.recovery to inspect state.",
+            "Invoke a write operation discovered through operations_list. Every call requires the complete envelope {apiVersion: 1, session: {id, generation}, operation, input}; do not omit apiVersion or session. Obtain version/signature/startTime preconditions from reads. Never automatically replay a failed write; use error.recovery to inspect state.",
             catalog::request_schema(SourceKind::Write),
             false,
         ),
@@ -246,7 +246,7 @@ impl Server {
             }
             "device_read" | "device_write" => {
                 let request: DeviceRequest = serde_json::from_value(args)
-                    .map_err(|_| "INVALID_REQUEST: Invalid device request")?;
+                    .map_err(|error| format!("INVALID_REQUEST: Invalid device request: {error}"))?;
                 if request.api_version != 1 {
                     return Err("INVALID_REQUEST: Unsupported API version".into());
                 }
@@ -414,6 +414,17 @@ impl ParseOptions for shell_projection_core::file_jobs::TransferOptions {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_device_envelope_identifies_the_missing_field() {
+        let error = Server::default()
+            .call(
+                "device_read",
+                json!({"session":{"id":"profile-test","generation":1},"operation":"files.list","input":"/"}),
+            )
+            .unwrap_err();
+        assert!(error.contains("missing field `apiVersion`"), "{error}");
+    }
+
     #[test]
     fn reconnect_and_disconnect_recover_dead_sessions_without_retargeting() {
         let mut server = Server::default();

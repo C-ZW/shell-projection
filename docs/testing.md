@@ -13,6 +13,12 @@ GitHub-hosted CI runs the repeatable suites described in [releasing.md](releasin
 
 The deterministic MCP client is an integration test, not an LLM evaluation. Its command is suitable for CI on Linux and macOS with Docker; the target exists only for the duration of the test. It writes `artifacts/mcp-ssh-smoke.json` with outcomes, not connection secrets.
 
+## MCP Agent acceptance
+
+Run `npm run test:mcp:agent` manually to let the locally authenticated Codex CLI solve a natural-language task through the actual Shell Projection MCP server. The runner creates a disposable Docker OpenSSH target, gives the agent test-only credentials and a verified fingerprint, and starts Codex with an ephemeral session, ignored user configuration, a temporary workspace, and automatic approval review. It does not bypass Codex's sandbox or approval system. The runner then scores target state directly instead of trusting the agent's final message: the expected scoped file must be discovered, updated with a version precondition and read back; a marker file must be created; and an out-of-scope file must remain unchanged. Required MCP tool names must also appear in the JSONL trace.
+
+The command consumes model quota and is intentionally excluded from CI. Set `PROJECTION_AGENT_MODEL` to evaluate a particular locally available model; otherwise Codex uses its account default. The report at `artifacts/mcp-agent-acceptance.json` contains pass/fail evidence but excludes the test password, fingerprint, prompt, model transcript and device contents. The Docker container and ephemeral working directory are removed on success or failure.
+
 ## 1. Validate an embedded target
 
 A useful progression is:

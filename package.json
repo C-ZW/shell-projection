@@ -15,6 +15,7 @@
     "test:ssh": "node scripts/test-ssh-docker.cjs",
     "test:devices": "node scripts/test-devices.cjs",
     "test:mcp": "node scripts/test-mcp.cjs",
+    "test:mcp:agent": "node scripts/test-mcp-agent.cjs",
     "build:mcp": "cargo build --locked --release -p shell-projection-mcp",
     "package:release": "node scripts/package-release.cjs",
     "test:mcp:ssh": "node scripts/test-mcp-ssh.cjs"

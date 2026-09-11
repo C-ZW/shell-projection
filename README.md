@@ -250,6 +250,7 @@ Run commands from the repository root after `npm ci`:
 | `npm run build:mcp` | Build the standalone release MCP executable |
 | `npm run test:mcp` | Exercise the stdio MCP protocol and device API on macOS |
 | `npm run test:mcp:ssh` | Run a GUI-free MCP task and reconnect test against disposable Docker SSH |
+| `npm run test:mcp:agent` | Let a real Codex agent complete and verify an isolated MCP device task (manual; consumes model quota) |
 | `npm run package:release` | Build separate macOS arm64 archives and checksums |
 
 Rust tests cover source routing, real macOS file and process operations, content conflicts, SSH loopback transport, serial framing, configuration persistence, and custom-app validation and execution.
