@@ -72,7 +72,7 @@ Docker is only needed for Docker integration tests. Ordinary desktop usage needs
 
 ### Clone or download, then run
 
-Clone the repository (access to this private repository is currently required):
+Clone the repository:
 
 ```sh
 git clone https://github.com/C-ZW/shell-projection.git shell-projection

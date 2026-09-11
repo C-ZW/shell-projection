@@ -97,7 +97,7 @@ For the desktop, use macOS. Install these prerequisites first:
 - Rust through rustup; the repository's `rust-toolchain.toml` selects Rust 1.95.
 - Node.js 22 or later with npm.
 
-Clone the repository (access to this private repository is currently required):
+Clone the repository:
 
 ```sh
 git clone https://github.com/C-ZW/shell-projection.git shell-projection

@@ -1,6 +1,6 @@
 # Contributing
 
-Shell Projection is maintained by [C-ZW](https://github.com/C-ZW). The repository is currently private; collaborators need access before cloning or opening issues and pull requests.
+Shell Projection is maintained by [C-ZW](https://github.com/C-ZW).
 
 ## Development
 
