@@ -1,0 +1,460 @@
+use crate::{Result, now, operations::*, transport::*};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+pub const MAX_FILE: usize = 1024 * 1024;
+pub fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+pub fn absolute_path(value: &str) -> Result<String> {
+    if !value.starts_with('/') || value.contains('\0') || value.len() > 4096 {
+        return Err("INVALID_REQUEST: 需要有效的絕對路徑".into());
+    }
+    let mut parts = Vec::new();
+    for part in value.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+pub fn string_input(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .ok_or_else(|| "INVALID_REQUEST: 需要字串參數".into())
+}
+fn utf8(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|_| "資料不是有效 UTF-8，無法安全操作".into())
+}
+fn version(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn parent(value: &str) -> &str {
+    value
+        .rsplit_once('/')
+        .map(|(p, _)| if p.is_empty() { "/" } else { p })
+        .unwrap_or("/")
+}
+fn join(dir: &str, name: &str) -> String {
+    format!("{}/{}", dir.trim_end_matches('/'), name)
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Platform {
+    Mac,
+    Linux,
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub home: String,
+    pub os: String,
+    pub kernel: String,
+    pub arch: String,
+    pub user: String,
+    pub hostname: String,
+    pub tools: Vec<String>,
+    pub processes: bool,
+    pub writable: bool,
+    pub terminal: bool,
+    pub driver: String,
+    pub process_memory: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+pub struct ShellTarget {
+    pub transport: Arc<dyn Transport>,
+    pub(crate) platform: Platform,
+    pub(crate) kind: String,
+    pub(crate) info: RwLock<Option<DeviceInfo>>,
+}
+impl ShellTarget {
+    pub fn new(transport: Arc<dyn Transport>, platform: Platform, kind: &str) -> Self {
+        Self {
+            transport,
+            platform,
+            kind: kind.into(),
+            info: RwLock::new(None),
+        }
+    }
+    pub(crate) fn checked(&self, command: &str, options: ExecOptions) -> Result<Vec<u8>> {
+        let result = self.transport.exec(command, options)?;
+        if result.code != 0 {
+            let message = if result.stderr.is_empty() {
+                String::from_utf8_lossy(&result.stdout)
+            } else {
+                String::from_utf8_lossy(&result.stderr)
+            };
+            return Err(if message.trim().is_empty() {
+                format!("命令失敗 ({})", result.code)
+            } else {
+                message.trim().into()
+            });
+        }
+        Ok(result.stdout)
+    }
+    pub fn probe(&self) -> Result<DeviceInfo> {
+        let raw = self.checked("printf '%s\\000' \"$HOME\"; uname -s; uname -r; uname -m; id -un; hostname; for c in cat head wc cp mv rm mkdir rmdir stat chmod dd find grep; do command -v \"$c\" >/dev/null 2>&1 && printf 'tool:%s\\n' \"$c\"; done; if [ -r /proc/self/stat ]; then printf 'cap:proc\\n'; fi; :", ExecOptions::default())?;
+        let zero = raw.iter().position(|b| *b == 0).ok_or("裝置資訊格式無效")?;
+        let home = absolute_path(&utf8(raw[..zero].to_vec())?)?;
+        let text = utf8(raw[zero + 1..].to_vec())?;
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() < 5 {
+            return Err("裝置資訊不完整".into());
+        }
+        if self.platform == Platform::Mac && lines[0] != "Darwin" {
+            return Err("MacOSDriver 需要 macOS Target".into());
+        }
+        let tools: Vec<String> = lines
+            .iter()
+            .filter_map(|s| s.strip_prefix("tool:").map(str::to_string))
+            .collect();
+        let info = DeviceInfo {
+            home,
+            os: if self.platform == Platform::Mac {
+                "macOS".into()
+            } else {
+                lines[0].into()
+            },
+            kernel: lines[1].into(),
+            arch: lines[2].into(),
+            user: lines[3].into(),
+            hostname: lines[4].into(),
+            processes: self.platform == Platform::Mac || lines.contains(&"cap:proc"),
+            writable: self.kind != "serial"
+                && ["cat", "head", "wc", "cp", "mv", "rm"]
+                    .iter()
+                    .all(|c| tools.iter().any(|s| s == c)),
+            terminal: self.kind != "local",
+            driver: if self.platform == Platform::Mac {
+                "macos".into()
+            } else {
+                "linux".into()
+            },
+            process_memory: if self.platform == Platform::Mac {
+                "rss".into()
+            } else {
+                "vm".into()
+            },
+            kind: self.kind.clone(),
+            tools,
+        };
+        *self.info.write().map_err(|_| "裝置資訊鎖錯誤")? = Some(info.clone());
+        Ok(info)
+    }
+    fn list(&self, value: &str) -> Result<Value> {
+        let path = absolute_path(value)?;
+        let script = format!(
+            r#"cd {} || exit; [ -r . ] && [ -x . ] || {{ printf '無權讀取目錄' >&2; exit 1; }}; for f in ./* ./.[!.]* ./..?*; do [ -e "$f" ] || [ -L "$f" ] || continue; t=file; if [ -L "$f" ]; then t=link; elif [ -d "$f" ]; then t=directory; elif [ ! -f "$f" ]; then t=special; fi; printf '%s\000%s\000' "$t" "${{f#./}}"; done"#,
+            quote(&path)
+        );
+        let text = utf8(self.checked(&script, ExecOptions::default())?)?;
+        let mut entries = Vec::new();
+        if !text.is_empty() {
+            if !text.ends_with('\0') {
+                return Err("目錄格式無效".into());
+            }
+            let fields: Vec<&str> = text[..text.len() - 1].split('\0').collect();
+            if !fields.len().is_multiple_of(2) {
+                return Err("目錄格式無效".into());
+            }
+            for item in fields.chunks(2) {
+                if !["file", "directory", "link", "special"].contains(&item[0])
+                    || item[1].is_empty()
+                    || item[1].contains('/')
+                {
+                    return Err("目錄格式無效".into());
+                }
+                entries.push(json!({"name":item[1], "type":item[0], "path":join(&path,item[1]), "hidden":item[1].starts_with('.')}));
+            }
+        }
+        entries.sort_by(|a, b| {
+            (b["type"] == "directory")
+                .cmp(&(a["type"] == "directory"))
+                .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        });
+        Ok(json!({"path":path,"entries":entries,"fetchedAt":now()}))
+    }
+    pub(crate) fn read_file(&self, value: &str) -> Result<Value> {
+        let path = absolute_path(value)?;
+        let p = quote(&path);
+        let data = self.checked(&format!("[ -f {p} ] && [ ! -L {p} ] || {{ printf '僅支援一般檔案，不直接編輯符號連結' >&2; exit 1; }}; head -c {} {p}", MAX_FILE+1), ExecOptions { max_bytes: MAX_FILE+8192, ..Default::default() })?;
+        if data.len() > MAX_FILE {
+            return Err("文字編輯器上限為 1 MiB".into());
+        }
+        if data.contains(&0) {
+            return Err("二進位檔案無法編輯，請下載".into());
+        }
+        let bytes = data.len();
+        let v = version(&data);
+        let content = utf8(data)?;
+        Ok(json!({"path":path,"content":content,"version":v,"bytes":bytes}))
+    }
+    fn save(&self, input: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Save {
+            path: String,
+            content: String,
+            version: String,
+        }
+        let save: Save =
+            serde_json::from_value(input).map_err(|_| "INVALID_REQUEST: 儲存參數無效")?;
+        let writable = self
+            .info
+            .read()
+            .map_err(|_| "裝置鎖錯誤")?
+            .as_ref()
+            .is_some_and(|i| i.writable);
+        if !writable {
+            return Err("此連線不支援文字儲存".into());
+        }
+        if save.content.len() > MAX_FILE
+            || save.content.contains('\0')
+            || save.version.len() != 64
+            || !save.version.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("INVALID_REQUEST: 文字內容或版本無效".into());
+        }
+        let path = absolute_path(&save.path)?;
+        if self.read_file(&path)?["version"] != save.version {
+            return Err("CONFLICT: 檔案已被其他程序修改。請重新開啟並合併变更後再儲存。".into());
+        }
+        let temp = join(
+            parent(&path),
+            &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
+        );
+        let p = quote(&path);
+        let t = quote(&temp);
+        let cleanup = quote(&format!("rm -f {t}"));
+        let script = format!(
+            "set -e; [ -f {p} ] && [ ! -L {p} ]; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; cp -p {p} {t}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; mv -f {t} {p}; trap - 0",
+            save.content.len()
+        );
+        self.checked(
+            &script,
+            ExecOptions {
+                input: save.content.as_bytes().to_vec(),
+                timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
+        )?;
+        let result = self.read_file(&path)?;
+        if result["version"] != version(save.content.as_bytes()) {
+            return Err("寫入後驗證不一致，請重新讀取".into());
+        }
+        Ok(result)
+    }
+    fn processes(&self) -> Result<Value> {
+        let script = if self.platform == Platform::Mac {
+            "LC_ALL=C /bin/ps -axww -o pid= -o ppid= -o stat= -o rss= -o lstart= -o comm="
+        } else {
+            "[ -r /proc/self/stat ] || { printf 'Target 未提供 /proc' >&2; exit 1; }; for d in /proc/[0-9]*; do [ -r \"$d/stat\" ] || continue; cat \"$d/stat\" 2>/dev/null && printf '\\000'; done; :"
+        };
+        let output = utf8(self.checked(script, ExecOptions::default())?)?;
+        let rows = if self.platform == Platform::Mac {
+            parse_macos_processes(&output)
+        } else {
+            parse_linux_processes(&output)
+        };
+        Ok(
+            json!({"rows":rows,"fetchedAt":now(),"memory":if self.platform == Platform::Mac { "rss" } else { "vm" }}),
+        )
+    }
+    fn terminate(&self, input: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Proc {
+            pid: u32,
+            start_time: String,
+        }
+        let proc: Proc = serde_json::from_value(input).map_err(|_| "程序識別資訊無效")?;
+        if proc.pid < 2
+            || proc.start_time.is_empty()
+            || proc.start_time.len() > 8192
+            || proc.start_time.contains('\0')
+        {
+            return Err("程序識別資訊無效".into());
+        }
+        if self.kind == "local" && proc.pid == std::process::id() {
+            return Err("不能終止桌面主程序".into());
+        }
+        #[cfg(unix)]
+        if self.kind == "local" && proc.pid == unsafe { libc::getppid() } as u32 {
+            return Err("不能終止桌面父程序".into());
+        }
+        let pid = proc.pid;
+        let stamp = quote(&proc.start_time);
+        let script = if self.platform == Platform::Mac {
+            format!(
+                "s=$(LC_ALL=C /bin/ps -ww -p {pid} -o lstart= -o comm=) || exit; s=$(printf '%s' \"$s\" | /usr/bin/awk '{{$1=$1; print}}'); [ \"$s\" = {stamp} ] || {{ printf '程序已變更，請刷新清單' >&2; exit 1; }}; /bin/kill -TERM {pid}"
+            )
+        } else {
+            if !proc.start_time.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("程序識別資訊無效".into());
+            }
+            format!(
+                "s=$(cat /proc/{pid}/stat) || exit; s=${{s##*) }}; set -- $s; shift 19; [ \"$1\" = {stamp} ] || {{ printf '程序已變更，請刷新清單' >&2; exit 1; }}; kill -TERM {pid}"
+            )
+        };
+        self.checked(&script, ExecOptions::default())?;
+        Ok(Value::Null)
+    }
+}
+impl ReadTarget for ShellTarget {
+    fn read(&self, operation: ReadOperation, input: Value) -> Result<ReadOutput> {
+        let result = match operation {
+            ReadOperation::Info => {
+                serde_json::to_value(self.probe()?).map_err(|e| e.to_string())?
+            }
+            ReadOperation::Search => self.search_files(input)?,
+            ReadOperation::Stat => self.stat_file(&input)?,
+            ReadOperation::Chunk => return Ok(ReadOutput::Bytes(self.read_chunk(input)?)),
+            ReadOperation::List => self.list(string_input(&input)?)?,
+            ReadOperation::Read => self.read_file(string_input(&input)?)?,
+            ReadOperation::Processes => self.processes()?,
+            ReadOperation::Download => {
+                let path = quote(&absolute_path(string_input(&input)?)?);
+                let bytes = self.checked(
+                    &format!("[ -f {path} ] || exit 1; head -c 16777217 {path}"),
+                    ExecOptions {
+                        max_bytes: 16777216,
+                        timeout: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                )?;
+                return Ok(ReadOutput::Bytes(bytes));
+            }
+        };
+        Ok(ReadOutput::Json(result))
+    }
+}
+impl WriteTarget for ShellTarget {
+    fn write(&self, operation: WriteOperation, input: Value) -> Result<Value> {
+        match operation {
+            WriteOperation::Create => self.create_file(input),
+            WriteOperation::Chmod => self.chmod_file(input),
+            WriteOperation::Append => self.append_chunk(input),
+            WriteOperation::Install => self.install_file(input),
+            WriteOperation::Save => self.save(input),
+            WriteOperation::Terminate => self.terminate(input),
+            WriteOperation::Mkdir => {
+                let path = quote(&absolute_path(string_input(&input)?)?);
+                self.checked(&format!("mkdir {path}"), ExecOptions::default())?;
+                Ok(Value::Null)
+            }
+            WriteOperation::Rename => {
+                let from = absolute_path(string_input(&input["from"])?)?;
+                let to = absolute_path(string_input(&input["to"])?)?;
+                if from == "/" || to == "/" || from == to {
+                    return Err("無效的重新命名".into());
+                }
+                let f = quote(&from);
+                let t = quote(&to);
+                self.checked(&format!("[ ! -e {t} ] && [ ! -L {t} ] || {{ printf '目的路徑已存在' >&2; exit 1; }}; mv {f} {t}"),ExecOptions::default())?;
+                Ok(Value::Null)
+            }
+            WriteOperation::Remove => {
+                let path = absolute_path(string_input(&input["path"])?)?;
+                let home = self
+                    .info
+                    .read()
+                    .map_err(|_| "裝置鎖錯誤")?
+                    .as_ref()
+                    .map(|i| i.home.clone());
+                if path == "/" || Some(&path) == home.as_ref() {
+                    return Err("不能刪除根目錄或家目錄".into());
+                }
+                let command = if input["directory"].as_bool().unwrap_or(false) {
+                    "rmdir"
+                } else {
+                    "rm"
+                };
+                self.checked(
+                    &format!("{command} {}", quote(&path)),
+                    ExecOptions::default(),
+                )?;
+                Ok(Value::Null)
+            }
+            WriteOperation::Run => {
+                let command = string_input(&input["command"])?;
+                if command.trim().is_empty() || command.len() > 16000 || command.contains('\0') {
+                    return Err("命令無效".into());
+                }
+                let cwd = quote(&absolute_path(string_input(&input["cwd"])?)?);
+                let result = self.transport.exec(
+                    &format!("cd {cwd} && (\n{command}\n)"),
+                    ExecOptions {
+                        timeout: Duration::from_secs(60),
+                        max_bytes: 2 * 1024 * 1024,
+                        ..Default::default()
+                    },
+                )?;
+                Ok(
+                    json!({"stdout":String::from_utf8_lossy(&result.stdout),"stderr":String::from_utf8_lossy(&result.stderr),"code":result.code,"finishedAt":now()}),
+                )
+            }
+        }
+    }
+}
+pub fn parse_macos_processes(text: &str) -> Vec<Value> {
+    text.lines().filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 { return None; }
+        Some(json!({"pid":fields[0].parse::<u32>().ok()?,"ppid":fields[1].parse::<u32>().ok()?,"state":fields[2],"residentBytes":fields[3].parse::<u64>().ok()?.saturating_mul(1024),"startTime":fields[4..].join(" "),"name":fields[9..].join(" ")}))
+    }).collect()
+}
+pub fn parse_linux_processes(text: &str) -> Vec<Value> {
+    text.split('\0').filter_map(|line| {
+        let (pid, rest) = line.split_once(" (")?; let (name, rest) = rest.rsplit_once(") ")?;
+        let f:Vec<&str> = rest.split_whitespace().collect(); if f.len() < 22 {return None;}
+        Some(json!({"pid":pid.trim().parse::<u32>().ok()?,"name":name,"state":f[0],"ppid":f[1].parse::<u32>().ok()?,"startTime":f[19],"virtualBytes":f[20].parse::<u64>().ok()?}))
+    }).collect()
+}
+pub struct Driver {
+    pub transport: Arc<dyn Transport>,
+    pub read: ReadSource,
+    pub write: WriteSource,
+}
+impl Driver {
+    pub fn new(transport: Arc<dyn Transport>, platform: Platform, kind: &str) -> Result<Self> {
+        let name = if platform == Platform::Mac {
+            "macos"
+        } else {
+            "linux"
+        };
+        let target = Arc::new(ShellTarget::new(transport.clone(), platform, kind));
+        let implementation = Implementation::posix(name, name);
+        let read_targets: HashMap<String, Arc<dyn ReadTarget>> =
+            HashMap::from([(name.into(), target.clone() as Arc<dyn ReadTarget>)]);
+        let write_targets: HashMap<String, Arc<dyn WriteTarget>> =
+            HashMap::from([(name.into(), target as Arc<dyn WriteTarget>)]);
+        Ok(Self {
+            transport,
+            read: ReadSource::new(implementation.read, read_targets)?,
+            write: WriteSource::new(implementation.write, write_targets)?,
+        })
+    }
+    pub fn macos() -> Result<Self> {
+        Self::new(
+            Arc::new(LocalTransport::new(silent_events())),
+            Platform::Mac,
+            "local",
+        )
+    }
+    pub fn disconnect(&self) {
+        self.transport.disconnect();
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.transport.disconnect();
+    }
+}

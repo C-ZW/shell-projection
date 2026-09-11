@@ -1,0 +1,126 @@
+# Device API v1
+
+The desktop and stdio MCP adapters share the Rust contracts in `crates/core/src/api.rs` and the typed sources in `operations.rs`. Implementations map each operation independently to a named target and handler. A transport does not select the target.
+
+## Request envelope
+
+```json
+{
+  "apiVersion": 1,
+  "session": { "id": "profile-<stable endpoint hash>", "generation": 12 },
+  "operation": "files.list",
+  "input": "/home/device/project"
+}
+```
+
+Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection. Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. The desktop's older unversioned request shape remains available for compatibility, but new clients must use v1.
+
+A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the target's detected tools, and connection restrictions:
+
+```json
+{
+  "apiVersion": 1,
+  "operations": {
+    "files.list": { "supported": true, "reason": null },
+    "files.write": { "supported": false, "reason": "This connection does not provide file writes" }
+  },
+  "limits": {
+    "textBytes": 1048576,
+    "chunkBytes": 262144,
+    "searchResults": 2000,
+    "searchContent": true,
+    "searchScope": "session-folder",
+    "followSymlinks": false
+  }
+}
+```
+
+An absent operation is unsupported. Custom implementations should register only their implemented bindings. Missing read/write bindings return `UNSUPPORTED_OPERATION`; the desktop shows a feature-unavailable dialog. The backend checks capabilities as well, so hiding or disabling a control is not the enforcement mechanism. No fallback to another target occurs.
+
+## Operation discovery
+
+`device-operations` accepts `{session: {id, generation}, includeUnsupported?: boolean}`. It returns `{apiVersion, session, operations, limits}`. Each entry has a shared `descriptor` and a session/adapter-specific `capability`. The MCP equivalent is `operations_list`; its additional optional `operation` filter selects an exact operation ID. Default results contain supported operations only.
+
+Descriptors include source kind, description, JSON input/output schemas, result kind, examples and retry guidance. The same descriptor type also describes custom App operations. See [the operation interface](operation-interface.md) for current execution boundaries and extension design.
+
+## Public operations
+
+| Source | Operation | Input | Result |
+| --- | --- | --- | --- |
+| Read | `files.list` | Absolute folder path | `{path, entries, fetchedAt}` |
+| Read | `files.stat` | Absolute path | `{path, exists, type, size, modified, mode, uid, gid, signature, link}`; missing paths have `exists: false` |
+| Read | `files.read` | Absolute file path | `{path, content, version, bytes}` |
+| Read | `files.search` | `{root, query, mode, recursive}` | Folder-shaped result with `entries`, `root`, `query`, `mode`, `search`, `truncated`, `warning`, `fetchedAt` |
+| Write | `files.create` | `{path, content}` | New text file; fails if the path exists |
+| Write | `files.write` | `{path, content, version}` | Verified file with its new version |
+| Write | `files.mkdir` | Absolute path | `null` |
+| Write | `files.rename` | `{from, to}` | `null`; destination must not exist |
+| Write | `files.remove` | `{path, directory}` | `null`; directories must be empty |
+| Write | `files.chmod` | `{path, mode, signature}` | Updated file information; mode is three octal digits |
+| Read | `processes.list` | `null` | `{rows, fetchedAt, memory}` |
+| Write | `processes.terminate` | `{pid, startTime}` | `null` after SIGTERM |
+| Write | `programs.run` | `{cwd, command}` | `{stdout, stderr, code, finishedAt}` |
+| Session | `terminal.open` | `null` | `true` |
+| Session | `terminal.write` | Text | `null` |
+| Session | `terminal.resize` | `{cols, rows}` | `null` |
+| Session | `serial.probe` | `null` | Device information after switching to GUI mode |
+
+The transfer engine also uses typed `files.chunk`, `files.append`, and `files.install` primitives. The desktop does not expose those primitives as arbitrary device commands. Binary transfer uses the job API below rather than loading a whole file into a WebView.
+
+File content versions are SHA-256 hashes. Metadata signatures are opaque equality tokens, not content hashes. `modified` is Unix time in seconds; `mode` is octal text; UID/GID are numeric identifiers. Neither metadata checks nor shell replacement provide an atomic cross-process transaction.
+
+## Session-folder search
+
+`root` is an explicit absolute folder in exactly one session. The GUI captures the current folder when starting a search and renders results as that folder's search view. Navigating elsewhere cancels/discards its old search. There is no cross-session search or global index.
+
+`mode` is `name` (literal substring of a basename) or `content` (literal text using `grep -F`). `recursive` defaults to true. POSIX drivers use target-side `find` and NUL-delimited paths, and do not follow symbolic-link directories. Content search requires the additional `grep` capability. No target installation is performed. A different driver may implement the same operation without using shell commands.
+
+The current shell implementation has a 30-second timeout, a 2 MiB response limit, and a 2,000-result display limit. Permission failures may produce partial results and a warning. A cancelled search discards the result when the bounded remote command returns; cancellation does not disconnect other sessions. BusyBox builds differ in their included commands and options; unsupported configurations must be reported rather than silently treated as an empty result.
+
+## Background jobs
+
+`device-job-start` accepts one of:
+
+```json
+{
+  "apiVersion": 1,
+  "kind": "search",
+  "source": { "id": "profile-source", "generation": 12 },
+  "input": { "root": "/home/device/project", "query": "config", "mode": "name", "recursive": true }
+}
+```
+
+```json
+{
+  "apiVersion": 1,
+  "kind": "transfer",
+  "source": { "id": "profile-source", "generation": 12 },
+  "destination": { "id": "profile-destination", "generation": 7 },
+  "input": {
+    "paths": ["/home/device/project"],
+    "directory": "/home/other/incoming",
+    "conflict": "rename",
+    "cut": false
+  }
+}
+```
+
+The response is `{id}`. `device-job-list` returns snapshots. `device-job` events carry updates only to the trusted main desktop. `device-job-cancel` takes `{id}`. Jobs have `running`, `completed`, `failed`, or `cancelled` state; transfer snapshots include `bytes`, `total`, `completedPaths`, `skippedPaths`, and an error/code on failure. Totals refer to the current top-level item. At most four jobs run concurrently and the latest 64 are retained in memory.
+
+Transfers use 256 KiB chunks, verify destination SHA-256, and stage each top-level item beside its destination before committing it. Source and destination generations are checked throughout. Files and directories are supported; symbolic links and special files are rejected. Current limits are 256 selected roots, 10,000 entries per root, and 64 GiB per file. Local uploads/downloads use a local Mac session and the same engine.
+
+Conflict policies are `error`, `skip`, `rename` (generate a new name), and `overwrite` (ordinary files only). Existing directories are not merged or overwritten. Cut verifies originals again before deleting only the enumerated files and then empty directories. Partial jobs keep completed destinations; cancellation and failures are not rolled back as a transaction. A failed cut may leave both copies, or partially removed originals if deletion has already started. Do not blindly replay failed writes; refresh state and resolve conflicts before retrying. Retries retain the original session references and omit completed roots.
+
+## Error contract
+
+Desktop IPC rejects with a JSON object:
+
+```json
+{ "code": "UNSUPPORTED_OPERATION", "message": "This session has not implemented files.search", "recovery": "Discover operations for this session and choose a supported operation." }
+```
+
+Stable codes currently include `UNSUPPORTED_OPERATION`, `STALE_SESSION`, `INVALID_REQUEST`, `CANCELLED`, `CONFLICT`, `LIMIT_EXCEEDED`, and the fallback `OPERATION_FAILED`. Clients must branch on `code`, not localized messages. Some legacy driver errors still use the fallback code. A missing capability is always reported explicitly by the v1 adapter.
+
+## MCP adapter
+
+See [MCP](mcp.md). MCP uses the same versioned envelope for `device_read` and `device_write`, separates those sources, and includes the same capability descriptors and error codes. The MCP process owns its own sessions and does not reuse desktop credentials.

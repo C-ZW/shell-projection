@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "name": "我的 App",
+  "icon": "launcher",
+  "description": "",
+  "targets": {
+    "device": "操作裝置"
+  },
+  "inputs": [],
+  "implementation": {
+    "read": {
+      "info": {
+        "target": "device",
+        "program": "uname",
+        "args": [
+          "-a"
+        ],
+        "parser": "text",
+        "timeout_seconds": 10
+      }
+    },
+    "write": {}
+  },
+  "views": [
+    {
+      "label": "系統資訊",
+      "kind": "text",
+      "source": "info"
+    }
+  ],
+  "actions": [],
+  "refresh_seconds": 0,
+  "read_on_open": true
+}

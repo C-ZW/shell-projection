@@ -1,0 +1,124 @@
+(async () => {
+  const wait = async (predicate, label) => { const end = Date.now() + 20000; while (Date.now() < end) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 40)); } throw new Error(`Timed out: ${label}`); };
+  const check = (value, message) => { if (!value) throw new Error(message); };
+  const clickText = (node, text) => { const found = [...node.querySelectorAll('button')].find(node => node.textContent === text); check(found, `Button ${text}`); found.click(); };
+  try {
+    // The local driver reads test configuration only; it is not a remote GUI dependency.
+    const local = await api['device-connect']({ type: 'local' });
+    const configs = JSON.parse((await api['device-request']({ id: local.profile.id, generation: local.generation, command: 'read', payload: `${window.__smokeRoot}/devices.json` })).content);
+    const a = await api['device-connect'](configs[0]), b = await api['device-connect'](configs[1]);
+    check(a.profile.id !== b.profile.id, 'distinct device identities');
+    const described=await api['device-operations']({session:{id:a.profile.id,generation:a.generation},includeUnsupported:true});
+    check(described.operations.some(op=>op.descriptor.operation==='terminal.open'&&op.capability.supported),'desktop PTY catalog');
+    check(described.operations.some(op=>op.descriptor.operation==='files.chunk'&&!op.capability.supported),'desktop transfer adapter boundary');
+    const appDescription=await api['custom-operations'](structuredClone(customTemplates.blank));
+    check(appDescription.operations[0].descriptor.source==='read'&&appDescription.operations[0].targetAlias==='device','desktop custom App descriptor');
+    const rpc = (entry, command, payload) => api['device-request']({ id: entry.profile.id, generation: entry.generation, command, payload });
+    const path = '/home/fixture/Desktop/device.txt';
+    check((await rpc(a, 'read', path)).content === 'A original\n', 'A content');
+    check((await rpc(b, 'read', path)).content === 'B original\n', 'B content');
+    check((await api['device-list']()).filter(entry => entry.state === 'connected').length === 3, 'three concurrent sessions');
+    const again = await api['device-connect'](configs[0]); check(again.generation === a.generation, 'duplicate open reuses session');
+    await refreshDevices();
+    document.querySelector(`#device-dock [data-device="${a.profile.id}"]`).click();
+    document.querySelector(`#device-dock [data-device="${b.profile.id}"]`).click();
+    const ar = deviceApps.runtimes.get(a.profile.id), br = deviceApps.runtimes.get(b.profile.id);
+    await ar.loadFiles('/home/fixture/Desktop'); await br.loadFiles('/home/fixture/Desktop');
+    await ar.openEntry({ path, type: 'file' }); await br.openEntry({ path, type: 'file' });
+    check(ar.editorText.value === 'A original\n' && br.editorText.value === 'B original\n', `independent editors: ${JSON.stringify([ar.editorText.value,br.editorText.value,ar.tools.get('editor').status.textContent,br.tools.get('editor').status.textContent])}`);
+    ar.editorText.value = 'A edited\n'; ar.editorText.dispatchEvent(new Event('input'));
+    br.open('editor'); ar.save.click();
+    await wait(() => !ar.pending.has('editor') && !ar.dirty(), 'save A while B focused');
+    check((await rpc(a, 'read', path)).content === 'A edited\n', 'saved A');
+    check((await rpc(b, 'read', path)).content === 'B original\n', 'B unchanged');
+    ar.editorText.value = 'unsaved'; ar.editorText.dispatchEvent(new Event('input'));
+    const close = windows.close(ar.editorId);
+    await wait(() => document.querySelector('#action-dialog').open, 'dirty editor close'); document.querySelector('#action-cancel').click(); await close;
+    check(windows.windows.get(ar.editorId).open && ar.dirty(), 'cancel retains editor');
+    ar.editorText.value = ar.file.content; ar.editorText.dispatchEvent(new Event('input'));
+    windows.minimize(ar.tools.get('files').id); ar.open('files'); check(!ar.tools.get('files').node.hidden, 'restore device window');
+    await windows.close(ar.tools.get('files').id); check((await rpc(a, 'read', path)).content === 'A edited\n', 'close retains connection');
+    ar.open('terminal'); br.open('terminal');
+    clickText(ar.tools.get('terminal').body, '開啟 Shell'); clickText(br.tools.get('terminal').body, '開啟 Shell');
+    await wait(() => !ar.pending.has('terminal') && !br.pending.has('terminal'), 'PTY open');
+    await rpc(a, 'terminal-write', "printf '\\101\\137\\117\\116\\114\\131\\n'\n");
+    await rpc(b, 'terminal-write', "printf '\\102\\137\\117\\116\\114\\131\\n'\n");
+    const terminalText = runtime => { const buffer = runtime.term.buffer.active; return Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i)?.translateToString()).join('\n'); };
+    await wait(() => terminalText(ar).includes('A_ONLY') && terminalText(br).includes('B_ONLY'), 'PTY output');
+    check(!terminalText(ar).includes('B_ONLY') && !terminalText(br).includes('A_ONLY'), 'PTY isolation');
+    const context = await api['custom-context']();
+    check(context.sessions[a.profile.id] === a.generation && context.sessions[b.profile.id] === b.generation, 'custom apps see both targets');
+    const definition = structuredClone(customTemplates.log);
+    const customRead = entry => api['custom-preview-read']({ definition, operation: 'logs', parameters: { path, lines: '10' }, bindings: { device: entry.profile.id }, generations: context.sessions });
+    check((await customRead(a)).result.stdout === 'A edited\n', 'custom app routes A');
+    check((await customRead(b)).result.stdout === 'B original\n', 'custom app routes B');
+    const base='/home/fixture/Desktop/operations';
+    await rpc(a,'run',{cwd:'/home/fixture',command:`mkdir -p '${base}/nested'; printf 'needle A one\\n' > '${base}/one.txt'; printf 'needle A two\\n' > '${base}/two.txt'; printf outside > /home/fixture/needle-outside.txt`});
+    await rpc(b,'mkdir','/home/fixture/Desktop/incoming');
+    await ar.loadFiles(base); await br.loadFiles('/home/fixture/Desktop/incoming');
+    const labels=[...ar.files.querySelectorAll('.device-file-name')];labels.find(n=>n.textContent.includes('one.txt')).click();labels.find(n=>n.textContent.includes('two.txt')).dispatchEvent(new MouseEvent('click',{bubbles:true,metaKey:true}));
+    check(ar.selection.size===2,'multi-selection');ar.copyFiles(false);check(fileClipboard.value.source.id===a.profile.id,'clipboard pins source');
+    br.path.value='/home/fixture/Desktop'; // Typed but never navigated: paste must still target incoming.
+    const pasting=br.pasteFiles();await wait(()=>document.querySelector('dialog:not([id])[open]'),'conflict policy dialog');document.querySelector('dialog:not([id])[open] form').requestSubmit();await pasting;
+    await wait(()=>[...fileJobs.entries.values()].some(j=>j.kind==='transfer'&&j.state==='completed'),'cross-device paste');
+    check((await rpc(b,'read','/home/fixture/Desktop/incoming/one.txt')).content==='needle A one\n','pasted A to B');
+    check(!(await rpc(b,'stat','/home/fixture/Desktop/one.txt')).exists,'uncommitted address cannot redirect paste');
+    ar.searchQuery.value='needle';ar.searchMode.value='content';await ar.searchFiles();await wait(()=>ar.listing?.search,'folder search results');
+    check(ar.listing.entries.length===2&&ar.listing.root===base,'search stays in folder and session');
+    await ar.openEntry({path:`${base}/one.txt`,name:'one.txt',type:'file'},'editor');
+    ar.replaceText('needle','changed',true);check(ar.editorText.value.includes('changed'),'replace all');ar.undoEdit(-1);check(ar.editorText.value.includes('needle'),'undo replacement');ar.undoEdit(1);
+    await ar.openEntry({path:`${base}/two.txt`,name:'two.txt',type:'file'},'editor');ar.switchDocument(`${base}/one.txt`);check(ar.editorText.value.includes('changed'),'document tabs preserve unsaved text');
+    const savingAs=ar.saveAs();await wait(()=>document.querySelector('#action-dialog').open,'save as dialog');document.querySelector('#action-input').value=`${base}/saved.txt`;document.querySelector('#action-confirm').click();await savingAs;check((await rpc(a,'read',`${base}/saved.txt`)).content.includes('changed'),'save as creates file');
+    // Exercise the real editor with a deferred RPC, including cancel/error paths.
+    const savedRpc=ar.rpc;
+    let releaseRead;
+    ar.rpc=function(command,...args){if(command==='read')return new Promise(resolve=>{releaseRead=()=>resolve(savedRpc.call(this,command,...args));});return savedRpc.call(this,command,...args);};
+    clickText(ar.tools.get('editor').body,'重新讀取');
+    await wait(()=>releaseRead,'reload waiting for SSH');
+    check(ar.editorText.readOnly,'reload locks text before awaiting SSH');
+    const beforeReload=ar.editorText.value;ar.editorText.focus();document.execCommand('insertText',false,'must not replace text');
+    check(ar.editorText.value===beforeReload,'native input cannot mutate pending reload');
+    releaseRead();await wait(()=>!ar.pending.has('editor'),'reload completion');
+    check(!ar.editorText.readOnly,'reload restores editing');ar.rpc=savedRpc;
+    const samePath=ar.saveAs();await wait(()=>$('#action-dialog').open,'same-path save dialog');$('#action-confirm').click();
+    await wait(()=>$('#action-dialog').open && $('#action-confirm').textContent==='覆寫','same-path overwrite dialog');
+    check(ar.editorText.readOnly,'save as locks text through overwrite confirmation');$('#action-confirm').click();await samePath;
+    check(!ar.editorText.readOnly && ar.editorText.value===beforeReload,'same-path save retains content and unlocks');
+    const cancelled=ar.saveAs();await wait(()=>$('#action-dialog').open,'cancel save as');$('#action-cancel').click();await cancelled;
+    check(!ar.editorText.readOnly && ar.editorText.value===beforeReload,'cancel restores editable buffer');
+    ar.rpc=async()=>{throw new Error('simulated read failure');};clickText(ar.tools.get('editor').body,'重新讀取');
+    await wait(()=>!ar.pending.has('editor'),'failed reload');ar.rpc=savedRpc;
+    check(!ar.editorText.readOnly && ar.editorText.value===beforeReload,'failed reload retains content and unlocks');
+    // A serial-login session needs a terminal immediately, before any file reads.
+    const serialEntry={profile:{id:'smoke-serial',type:'serial',label:'Serial fixture',path:'/dev/test'},state:'serial-login',generation:1,info:null};
+    const serialRuntime=new DeviceApp(serialEntry);serialRuntime.rpc=async()=>{};deviceApps.runtimes.set(serialRuntime.id,serialRuntime);
+    openDevice(serialEntry);
+    check(serialRuntime.tools.has('terminal')&&!serialRuntime.tools.has('files'),'Serial login opens terminal first');
+    check(serialRuntime.tools.get('terminal').connection.textContent==='等待登入'&&!serialRuntime.serialLoginHelp.hidden&&!serialRuntime.serialProbe.hidden,'Serial login guidance and state');
+    serialRuntime.update({...serialEntry,state:'connected',info:{home:'/tmp',writable:true}});
+    check(serialRuntime.serialLoginHelp.hidden&&serialRuntime.serialProbe.hidden,'Serial login guidance clears after probe');
+    serialRuntime.observer.disconnect();serialRuntime.term.dispose();await windows.close(serialRuntime.tools.get('terminal').id);deviceApps.runtimes.delete(serialRuntime.id);
+    const info=await rpc(a,'stat',`${base}/saved.txt`);await ar.rpc('chmod',{path:`${base}/saved.txt`,mode:'755',signature:info.signature});check((await rpc(a,'stat',`${base}/saved.txt`)).mode==='755','permissions');
+    const localRuntime=openDevice(local);let unavailable=false;try{await localRuntime.rpc('terminal-open');}catch(error){unavailable=error.code==='UNSUPPORTED_OPERATION';}
+    check(unavailable,'unsupported operation has stable code');await wait(()=>document.querySelector('#action-dialog').open,'unsupported feature prompt');document.querySelector('#action-confirm').click();
+    const editorWindow=windows.windows.get(ar.editorId);editorWindow.rect={x:30,y:40,width:700,height:440};editorWindow.node.dispatchEvent(new Event('pointerup'));await flushDesktopSettings();check((await api['preferences-load']()).windows[ar.editorId].width===700,'window geometry persisted');
+    ar.discardDocuments();ar.updateEditor();
+    const pending = rpc(a, 'run', { cwd: '/home/fixture', command: 'sleep 1; printf old' }).then(() => false, () => true);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await api['device-disconnect']({ id: a.profile.id, generation: a.generation });
+    check(await pending, 'in-flight disconnected result rejected');
+    check((await rpc(b, 'read', path)).content === 'B original\n', 'disconnect A preserves B');
+    let failed = false;
+    try { await api['device-connect']({ ...configs[0], password: 'wrong' }); } catch { failed = true; }
+    check(failed && (await rpc(b, 'read', path)).content === 'B original\n', 'failed connect preserves B');
+    const renewed = await api['device-connect'](configs[0]); check(renewed.generation !== a.generation, 'reconnect gets new generation');
+    let rejected = false; try { await rpc(a, 'save', { path, version: '', content: 'wrong device' }); } catch { rejected = true; }
+    check(rejected, 'old generation cannot write after reconnect');
+    rejected = false; try { await customRead(a); } catch { rejected = true; } check(rejected, 'custom stale generation rejected');
+    await refreshDevices(); check(ar.entry.generation === renewed.generation, 'window remains bound through reconnect');
+    await flushDevicePreferences();
+    await window.__TAURI__.core.invoke('smoke_report', { result: { ok: true, tests: ['shared operation discovery', 'three simultaneous devices', 'duplicate open reuses session', 'independent device editors', 'write target independent of focus', 'dirty close preserves text', 'minimize and restore', 'close keeps connection', 'PTY output isolation', 'custom apps route multiple sessions', 'in-flight disconnect rejection', 'disconnect isolates one device', 'failed connection preserves others', 'reconnect generation guard', 'bound windows survive reconnect', 'multi-selection and clipboard', 'cross-device paste with conflict policy', 'session-folder search', 'editor replace and undo', 'multiple document buffers', 'save as', 'editor pending operation locks and recovery', 'committed transfer destination', 'Serial login guidance', 'permissions', 'unsupported feature prompt', 'window position persistence'] } });
+  } catch (error) {
+    await window.__TAURI__.core.invoke('smoke_report', { result: { ok: false, error: `${error.message || error}\n${error.stack || ''}` } });
+  }
+})();

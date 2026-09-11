@@ -1,0 +1,6 @@
+{
+  "identifier": "main-window",
+  "description": "The desktop can receive Rust events. OS operations are validated by Rust commands.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

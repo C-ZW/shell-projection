@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "name": "測試筆記",
+  "icon": "editor",
+  "description": "在自行指定的檔案追加文字，完成後重新讀取。",
+  "targets": {
+    "reader": "讀取裝置",
+    "writer": "寫入裝置"
+  },
+  "inputs": [
+    {
+      "id": "path",
+      "label": "筆記絕對路徑",
+      "kind": "text",
+      "default": "",
+      "required": true
+    },
+    {
+      "id": "content",
+      "label": "追加內容",
+      "kind": "textarea",
+      "default": "",
+      "required": false
+    }
+  ],
+  "implementation": {
+    "read": {
+      "notes": {
+        "target": "reader",
+        "program": "sh",
+        "args": [
+          "-c",
+          "case \"$1\" in /*) ;; *) exit 2;; esac\nif [ -f \"$1\" ]; then tail -n 200 \"$1\"; else printf \"尚未建立筆記\\n\"; fi",
+          "notes",
+          "{{path}}"
+        ],
+        "parser": "text",
+        "timeout_seconds": 15
+      }
+    },
+    "write": {
+      "append": {
+        "target": "writer",
+        "program": "sh",
+        "args": [
+          "-c",
+          "case \"$1\" in /*) ;; *) exit 2;; esac\nprintf \"%s\\n\" \"$2\" >> \"$1\"",
+          "notes",
+          "{{path}}",
+          "{{content}}"
+        ],
+        "parser": "text",
+        "timeout_seconds": 15
+      }
+    }
+  },
+  "views": [
+    {
+      "label": "筆記內容",
+      "kind": "output",
+      "source": "notes"
+    }
+  ],
+  "actions": [
+    {
+      "id": "append",
+      "label": "追加筆記",
+      "operation": "append",
+      "refresh": [
+        "notes"
+      ]
+    }
+  ],
+  "refresh_seconds": 0,
+  "read_on_open": false
+}

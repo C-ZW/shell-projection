@@ -1,0 +1,311 @@
+//! Transfer orchestration over typed sources. No GUI or transport-specific routing.
+use crate::{
+    Result,
+    file_ops::CHUNK,
+    operations::{ReadOperation as R, WriteOperation as W},
+    target::{Driver, absolute_path},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransferOptions {
+    pub paths: Vec<String>,
+    pub directory: String,
+    pub conflict: String,
+    #[serde(default)]
+    pub cut: bool,
+}
+fn stat(driver: &Driver, path: &str) -> Result<Value> {
+    driver.read.invoke(R::Stat, json!(path))?.json()
+}
+fn list(driver: &Driver, path: &str) -> Result<Vec<Value>> {
+    Ok(driver.read.invoke(R::List, json!(path))?.json()?["entries"]
+        .as_array()
+        .ok_or("目錄格式無效")?
+        .clone())
+}
+fn path_join(a: &str, b: &str) -> String {
+    format!("{}/{}", a.trim_end_matches('/'), b)
+}
+fn hash(driver: &Driver, path: &str, size: u64, check: &dyn Fn() -> Result<()>) -> Result<String> {
+    let mut digest = Sha256::new();
+    let mut offset = 0;
+    while offset < size {
+        check()?;
+        let bytes = driver
+            .read
+            .invoke(R::Chunk, json!({"path":path,"index":offset / CHUNK as u64}))?
+            .bytes()?;
+        let expected = (size - offset).min(CHUNK as u64) as usize;
+        if bytes.len() != expected {
+            return Err("CONFLICT: 來源大小已變更".into());
+        }
+        digest.update(&bytes);
+        offset += bytes.len() as u64;
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+struct Item {
+    path: String,
+    relative: String,
+    metadata: Value,
+    digest: Option<String>,
+}
+fn enumerate(driver: &Driver, root: &str, check: &dyn Fn() -> Result<()>) -> Result<Vec<Item>> {
+    let mut pending = vec![(root.to_owned(), String::new())];
+    let mut items = Vec::new();
+    while let Some((path, relative)) = pending.pop() {
+        check()?;
+        if items.len() >= 10000 {
+            return Err("LIMIT_EXCEEDED: 每次傳輸最多 10000 個項目".into());
+        }
+        let metadata = stat(driver, &path)?;
+        if metadata["exists"] != true
+            || !matches!(metadata["type"].as_str(), Some("file" | "directory"))
+        {
+            return Err(format!(
+                "UNSUPPORTED_OPERATION: 無法傳輸符號連結或特殊檔案：{path}"
+            ));
+        }
+        if metadata["type"] == "directory" {
+            for entry in list(driver, &path)? {
+                let name = entry["name"].as_str().ok_or("檔名無效")?;
+                pending.push((
+                    entry["path"].as_str().ok_or("路徑無效")?.into(),
+                    if relative.is_empty() {
+                        name.into()
+                    } else {
+                        path_join(&relative, name)
+                    },
+                ));
+            }
+        }
+        if metadata["size"].as_u64().unwrap_or(0) > 64 * 1024 * 1024 * 1024 {
+            return Err("LIMIT_EXCEEDED: 單檔上限 64 GiB".into());
+        }
+        items.push(Item {
+            path,
+            relative,
+            metadata,
+            digest: None,
+        });
+    }
+    Ok(items)
+}
+pub fn transfer(
+    source: &Driver,
+    destination: &Driver,
+    options: &TransferOptions,
+    same_session: bool,
+    check: &dyn Fn() -> Result<()>,
+    progress: &dyn Fn(Value),
+) -> Result<()> {
+    if options.paths.is_empty()
+        || options.paths.len() > 256
+        || !matches!(
+            options.conflict.as_str(),
+            "skip" | "rename" | "overwrite" | "error"
+        )
+    {
+        return Err("INVALID_REQUEST: 傳輸參數無效".into());
+    }
+    let directory = absolute_path(&options.directory)?;
+    let dir = stat(destination, &directory)?;
+    if dir["type"] != "directory" {
+        return Err("目的位置必須是一般資料夾（不跟隨符號連結）".into());
+    }
+    let roots: Vec<_> = options
+        .paths
+        .iter()
+        .map(|p| absolute_path(p))
+        .collect::<Result<_>>()?;
+    for (i, path) in roots.iter().enumerate() {
+        if path == "/"
+            || roots
+                .iter()
+                .enumerate()
+                .any(|(j, p)| j != i && (path == p || path.starts_with(&format!("{p}/"))))
+        {
+            return Err("INVALID_REQUEST: 來源不能重複或包含彼此".into());
+        }
+    }
+    for root in roots {
+        check()?;
+        let name = root.rsplit('/').next().ok_or("無效的來源")?;
+        let mut target = path_join(&directory, name);
+        if same_session
+            && (target == root || directory == root || directory.starts_with(&format!("{root}/")))
+        {
+            return Err("INVALID_REQUEST: 不能貼到原位置或來源的子資料夾".into());
+        }
+        let mut existing = stat(destination, &target)?;
+        if existing["exists"] == true {
+            match options.conflict.as_str() {
+                "skip" => {
+                    progress(json!({"skipped":root}));
+                    continue;
+                }
+                "rename" => {
+                    let mut found = false;
+                    for index in 1..=1000 {
+                        let candidate = path_join(&directory, &format!("{name} (copy {index})"));
+                        let entry = stat(destination, &candidate)?;
+                        if entry["exists"] != true {
+                            target = candidate;
+                            existing = entry;
+                            found = true;
+                            break;
+                        }
+                        check()?;
+                    }
+                    if !found {
+                        return Err("無法找到可用名稱".into());
+                    }
+                }
+                "overwrite" if existing["type"] == "file" => {}
+                _ => return Err("CONFLICT: 目的項目已存在；資料夾請選擇重新命名或略過".into()),
+            }
+        }
+        let mut items = enumerate(source, &root, check)?;
+        if existing["exists"] == true && items[0].metadata["type"] != "file" {
+            return Err("CONFLICT: 不以資料夾覆寫檔案".into());
+        }
+        let total: u64 = items
+            .iter()
+            .filter(|i| i.metadata["type"] == "file")
+            .map(|i| i.metadata["size"].as_u64().unwrap_or(0))
+            .sum();
+        let stage = path_join(
+            &directory,
+            &format!(
+                ".shell-projection-transfer-{}",
+                uuid::Uuid::new_v4().simple()
+            ),
+        );
+        let mut cleanup = Vec::<(String, bool)>::new();
+        let mut bytes_done = 0u64;
+        let result: Result<()> = (|| {
+            for item in &mut items {
+                check()?;
+                let path = if item.relative.is_empty() {
+                    stage.clone()
+                } else {
+                    path_join(&stage, &item.relative)
+                };
+                let is_dir = item.metadata["type"] == "directory";
+                if is_dir {
+                    destination.write.invoke(W::Mkdir, json!(path))?;
+                } else {
+                    destination
+                        .write
+                        .invoke(W::Create, json!({"path":path,"content":""}))?;
+                }
+                cleanup.push((path.clone(), is_dir));
+                if is_dir {
+                    continue;
+                }
+                let size = item.metadata["size"].as_u64().ok_or("檔案大小無效")?;
+                let mut offset = 0;
+                let mut digest = Sha256::new();
+                while offset < size {
+                    check()?;
+                    let data = source
+                        .read
+                        .invoke(
+                            R::Chunk,
+                            json!({"path":item.path,"index":offset / CHUNK as u64}),
+                        )?
+                        .bytes()?;
+                    if data.len() != (size - offset).min(CHUNK as u64) as usize {
+                        return Err("CONFLICT: 來源內容已變更".into());
+                    }
+                    check()?;
+                    destination.write.invoke(
+                        W::Append,
+                        json!({"path":path,"offset":offset,"data":STANDARD.encode(&data)}),
+                    )?;
+                    digest.update(&data);
+                    offset += data.len() as u64;
+                    bytes_done += data.len() as u64;
+                    progress(
+                        json!({"path":item.path,"bytes":bytes_done,"total":total,"phase":"copying"}),
+                    );
+                }
+                let expected = format!("{:x}", digest.finalize());
+                progress(
+                    json!({"path":item.path,"bytes":bytes_done,"total":total,"phase":"verifying"}),
+                );
+                if stat(source, &item.path)?["signature"] != item.metadata["signature"]
+                    || hash(destination, &path, size, check)? != expected
+                {
+                    return Err("CONFLICT: 傳輸驗證失敗，來源保留".into());
+                }
+                item.digest = Some(expected);
+                let mode = item.metadata["mode"].as_str().unwrap_or("600");
+                let mode = &mode[mode.len().saturating_sub(3)..];
+                let metadata = stat(destination, &path)?;
+                destination.write.invoke(W::Chmod,json!({"path":path,"mode":format!("{mode:0>3}"),"signature":metadata["signature"]}))?;
+            }
+            check()?;
+            destination.write.invoke(
+                W::Install,
+                json!({"from":stage,"to":target,"expected":existing["signature"]}),
+            )?;
+            cleanup.clear();
+            progress(json!({"copied":root,"destination":target,"phase":"committed"}));
+            if options.cut {
+                // Validate every original before deleting anything. Remove only the enumerated files;
+                // rmdir refuses directories changed by another process. No recursive rm is used.
+                for item in &items {
+                    check()?;
+                    if stat(source, &item.path)?["signature"] != item.metadata["signature"] {
+                        return Err("CONFLICT: 複製成功，但來源已變更；未完成剪下".into());
+                    }
+                    if let Some(expected) = &item.digest
+                        && hash(
+                            source,
+                            &item.path,
+                            item.metadata["size"].as_u64().unwrap(),
+                            check,
+                        )? != *expected
+                    {
+                        return Err("CONFLICT: 複製成功，但來源內容已變更；保留來源".into());
+                    }
+                }
+                for item in items.iter().rev() {
+                    check()?;
+                    source.write.invoke(
+                        W::Remove,
+                        json!({"path":item.path,"directory":item.metadata["type"]=="directory"}),
+                    )?;
+                }
+            }
+            progress(
+                json!({"completed":root,"destination":target,"bytes":bytes_done,"total":total}),
+            );
+            Ok(())
+        })();
+        let mut remaining = Vec::new();
+        for (path, directory) in cleanup.into_iter().rev() {
+            if destination
+                .write
+                .invoke(W::Remove, json!({"path":path,"directory":directory}))
+                .is_err()
+            {
+                remaining.push(path);
+            }
+        }
+        if !remaining.is_empty() {
+            return Err(format!(
+                "{}；暫存項目未能清除：{}",
+                result.err().unwrap_or_else(|| "傳輸清理失敗".into()),
+                remaining.join(", ")
+            ));
+        }
+        result?;
+    }
+    Ok(())
+}

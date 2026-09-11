@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS desktop and MCP
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install locked dependencies and toolchain
+        run: |
+          npm ci
+          rustup show
+      - name: Version consistency
+        run: node scripts/check-version.cjs
+      - name: Formatting, syntax, and strict Clippy
+        run: npm run check
+      - name: Rust contracts and macOS integration
+        run: npm test
+      - name: Native desktop and preference restoration
+        run: npm run test:ui
+      - name: Standalone MCP protocol and file operations
+        run: npm run test:mcp
+      - name: Retain desktop test report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-test-reports
+          path: artifacts/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  linux:
+    name: Linux headless core and SSH
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install CLI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
+          npm ci
+          rustup show
+      - name: Check headless packages without Tauri
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p shell-projection-core -p shell-projection-mcp --all-targets -- -D warnings
+          cargo test --locked -p shell-projection-core -p shell-projection-mcp
+          cargo build --locked --release -p shell-projection-mcp
+      - name: Real OpenSSH and BusyBox driver
+        run: npm run test:ssh
+      - name: GUI-free MCP task and reconnect
+        run: npm run test:mcp:ssh
+      - name: Retain headless MCP report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-test-reports
+          path: artifacts/mcp-ssh-smoke.json
+          if-no-files-found: ignore
+          retention-days: 14

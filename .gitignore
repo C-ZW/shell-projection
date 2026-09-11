@@ -1,0 +1,24 @@
+# Dependencies and frontend output
+node_modules/
+/dist-web/
+/dist/
+
+# Rust / Tauri build output and generated schemas
+/target/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# Test reports, screenshots, and runtime diagnostics
+/artifacts/
+/test-results/
+/playwright-report/
+*.log
+*.dmp
+
+# Local environment and OS metadata
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Keep Cargo.lock and package-lock.json tracked for reproducible app builds.

@@ -1,0 +1,222 @@
+//! Bounded POSIX file primitives shared by local and SSH drivers.
+use crate::{
+    Result,
+    target::{Platform, ShellTarget, absolute_path, quote, string_input},
+    transport::ExecOptions,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+pub const CHUNK: usize = 256 * 1024;
+impl ShellTarget {
+    pub(crate) fn stat_file(&self, input: &Value) -> Result<Value> {
+        let path = absolute_path(string_input(input)?)?;
+        let p = quote(&path);
+        let format = if self.platform == Platform::Mac {
+            "stat -f '%z %m %c %i %Lp %u %g'"
+        } else {
+            "stat -c '%s %Y %Z %i %a %u %g'"
+        };
+        let output = self.checked(&format!("if [ ! -e {p} ] && [ ! -L {p} ]; then printf absent; exit; fi; t=special; if [ -L {p} ]; then t=link; elif [ -d {p} ]; then t=directory; elif [ -f {p} ]; then t=file; fi; printf '%s\\n' \"$t\"; {format} {p} || exit; if [ -L {p} ]; then readlink {p}; fi"), ExecOptions::default())?;
+        let text = String::from_utf8(output).map_err(|_| "檔案資訊不是 UTF-8")?;
+        if text == "absent" {
+            return Ok(json!({"path":path,"exists":false}));
+        }
+        let mut lines = text.splitn(3, '\n');
+        let kind = lines.next().ok_or("缺少檔案類型")?;
+        let signature = lines.next().ok_or("缺少檔案資訊")?;
+        let values: Vec<_> = signature.split_whitespace().collect();
+        if values.len() != 7 {
+            return Err("stat 格式不支援".into());
+        }
+        let size = values[0].parse::<u64>().map_err(|_| "檔案大小無效")?;
+        Ok(
+            json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":values[4],"uid":values[5],"gid":values[6],"signature":format!("{kind}:{signature}"),"link":lines.next().unwrap_or("").trim_end_matches('\n')}),
+        )
+    }
+    pub(crate) fn create_file(&self, input: Value) -> Result<Value> {
+        self.require_file_writes()?;
+        let path = absolute_path(string_input(&input["path"])?)?;
+        let content = input
+            .get("content")
+            .map(string_input)
+            .transpose()?
+            .unwrap_or("");
+        if content.len() > crate::target::MAX_FILE || content.contains('\0') {
+            return Err("文字內容無效或超過 1 MiB".into());
+        }
+        self.checked(
+            &format!("umask 077; set -C; cat > {}", quote(&path)),
+            ExecOptions {
+                input: content.as_bytes().to_vec(),
+                ..Default::default()
+            },
+        )?;
+        self.read_file(&path)
+    }
+    pub(crate) fn chmod_file(&self, input: Value) -> Result<Value> {
+        self.require_file_writes()?;
+        let path = absolute_path(string_input(&input["path"])?)?;
+        let mode = string_input(&input["mode"])?;
+        if mode.len() != 3 || !mode.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
+            return Err("INVALID_REQUEST: 請輸入三位八進位權限，例如 644 或 755".into());
+        }
+        let current = self.stat_file(&json!(path))?;
+        if current["signature"] != input["signature"]
+            || current["type"] == "link"
+            || current["exists"] != true
+        {
+            return Err("CONFLICT: 檔案已變更或是符號連結，請重新讀取資訊".into());
+        }
+        self.checked(
+            &format!("chmod {mode} {}", quote(&path)),
+            ExecOptions::default(),
+        )?;
+        self.stat_file(&json!(path))
+    }
+    pub(crate) fn read_chunk(&self, input: Value) -> Result<Vec<u8>> {
+        let path = quote(&absolute_path(string_input(&input["path"])?)?);
+        let index = input["index"]
+            .as_u64()
+            .filter(|n| *n <= 262144)
+            .ok_or("分段位置無效")?;
+        self.checked(&format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; dd if={path} bs={CHUNK} skip={index} count=1 2>/dev/null"), ExecOptions { max_bytes: CHUNK + 1024, ..Default::default() })
+    }
+    pub(crate) fn append_chunk(&self, input: Value) -> Result<Value> {
+        self.require_file_writes()?;
+        let path = quote(&absolute_path(string_input(&input["path"])?)?);
+        let offset = input["offset"].as_u64().ok_or("分段位置無效")?;
+        let data = string_input(&input["data"])?;
+        if data.len() > CHUNK * 2 {
+            return Err("分段過大".into());
+        }
+        let bytes = STANDARD.decode(data).map_err(|_| "分段資料無效")?;
+        if bytes.len() > CHUNK {
+            return Err("分段過大".into());
+        }
+        self.checked(&format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; n=$(wc -c < {path}) || exit; [ \"$n\" -eq {offset} ] || exit 1; cat >> {path}"), ExecOptions { input: bytes, ..Default::default() })?;
+        Ok(Value::Null)
+    }
+    pub(crate) fn install_file(&self, input: Value) -> Result<Value> {
+        self.require_file_writes()?;
+        let from = absolute_path(string_input(&input["from"])?)?;
+        let to = absolute_path(string_input(&input["to"])?)?;
+        if from == to || to == "/" {
+            return Err("目的路徑無效".into());
+        }
+        let target = self.stat_file(&json!(to))?;
+        if input["expected"].is_null() {
+            if target["exists"] == true {
+                return Err("CONFLICT: 目的項目已存在".into());
+            }
+        } else if target["type"] != "file" || target["signature"] != input["expected"] {
+            return Err("CONFLICT: 目的項目已變更或不是一般檔案".into());
+        }
+        let f = quote(&from);
+        let t = quote(&to);
+        self.checked(
+            &format!("[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || exit 1; mv -f {f} {t}"),
+            ExecOptions::default(),
+        )?;
+        Ok(Value::Null)
+    }
+    fn require_file_writes(&self) -> Result<()> {
+        if self.kind == "serial" {
+            return Err("此檔案寫入功能需要 Local 或 SSH 連線".into());
+        }
+        Ok(())
+    }
+}
+impl ShellTarget {
+    pub(crate) fn search_files(&self, input: Value) -> Result<Value> {
+        let root = absolute_path(string_input(&input["root"])?)?;
+        let query = string_input(&input["query"])?;
+        if query.is_empty() || query.len() > 512 || query.contains('\0') {
+            return Err("INVALID_REQUEST: 搜尋文字需為 1–512 bytes".into());
+        }
+        let mode = input
+            .get("mode")
+            .map(string_input)
+            .transpose()?
+            .unwrap_or("name");
+        let info = self.info.read().map_err(|_| "裝置資訊鎖錯誤")?;
+        if mode == "content"
+            && !info
+                .as_ref()
+                .is_some_and(|info| info.tools.iter().any(|tool| tool == "grep"))
+        {
+            return Err("UNSUPPORTED_OPERATION: 內容搜尋需要 grep".into());
+        }
+        drop(info);
+        let recursive = input
+            .get("recursive")
+            .map(|value| {
+                value
+                    .as_bool()
+                    .ok_or("INVALID_REQUEST: recursive must be a boolean")
+            })
+            .transpose()?
+            .unwrap_or(true);
+        let depth = if recursive { "" } else { "-maxdepth 1" };
+        let predicate = if mode == "name" {
+            let mut pattern = String::from("*");
+            for c in query.chars() {
+                if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                    pattern.push('\\');
+                }
+                pattern.push(c);
+            }
+            pattern.push('*');
+            format!("-name {} -print0", quote(&pattern))
+        } else if mode == "content" {
+            // NUL-delimited results even for names containing newlines; no symlink traversal.
+            format!(
+                "-type f -exec sh -c {} sh {} {{}} +",
+                quote(
+                    "q=$1; shift; for f do if grep -F -q -e \"$q\" \"$f\"; then printf '%s\\000' \"$f\"; fi; done"
+                ),
+                quote(query)
+            )
+        } else {
+            return Err("INVALID_REQUEST: 未知搜尋模式".into());
+        };
+        let r = quote(&root);
+        // Relative output avoids shell newline trimming of the root. No global index is used.
+        let command = format!(
+            "[ -d {r} ] && [ ! -L {r} ] || exit 1; cd {r} || exit; find . {depth} {predicate}"
+        );
+        let result = self.transport.exec(
+            &command,
+            ExecOptions {
+                timeout: std::time::Duration::from_secs(30),
+                max_bytes: 2 * 1024 * 1024,
+                ..Default::default()
+            },
+        )?;
+        let text = String::from_utf8(result.stdout).map_err(|_| "結果包含無法顯示的檔名")?;
+        if !text.is_empty() && !text.ends_with('\0') {
+            return Err("搜尋回傳格式不完整".into());
+        }
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for relative in text.split_terminator('\0') {
+            if relative == "." {
+                continue;
+            }
+            let relative = relative
+                .strip_prefix("./")
+                .ok_or("搜尋結果不在指定資料夾")?;
+            let path = absolute_path(&format!("{}/{}", root.trim_end_matches('/'), relative))?;
+            if root != "/" && !path.starts_with(&format!("{root}/")) {
+                return Err("搜尋結果超出指定資料夾".into());
+            }
+            if entries.len() == 2000 {
+                truncated = true;
+                break;
+            }
+            entries.push(json!({"path":path,"name":relative.rsplit('/').next().unwrap_or(relative),"relative":relative,"type":"unknown","hidden":relative.rsplit('/').next().unwrap_or(relative).starts_with('.')}));
+        }
+        Ok(
+            json!({"path":root,"root":root,"query":query,"mode":mode,"entries":entries,"truncated":truncated,"warning":if !result.stderr.is_empty() || result.code != 0 {String::from_utf8_lossy(&result.stderr).into_owned()} else {String::new()},"fetchedAt":crate::now(),"search":true}),
+        )
+    }
+}

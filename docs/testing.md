@@ -1,0 +1,42 @@
+# Target and agent acceptance testing
+
+## What automated tests establish
+
+GitHub-hosted CI runs the repeatable suites described in [releasing.md](releasing.md). They require no physical device or developer machine.
+
+| Layer | Method | What it establishes | What it cannot establish |
+| --- | --- | --- | --- |
+| SSH + BusyBox | `npm run test:ssh`: disposable Alpine/OpenSSH Docker target | Real authentication, fingerprints, CLI parsing, binary transport, file operations, PTY, command limits | A particular board's utility set, permissions, flash behavior or network |
+| MCP task | `npm run test:mcp:ssh`: actual stdio executable + Docker target | Discovery, folder search, versioned edit/readback, actionable errors, transfers, reconnect, stale-session protection without GUI/local driver | Whether an LLM can choose the correct calls unaided |
+| Desktop | `npm run test:ui` on hosted macOS | Actual WebView, IPC boundaries, editors, custom Apps, settings restoration | Physical Serial hardware |
+| Serial framing | Rust contract tests | Echo, CRLF, fragmented output and malformed completion status | Electrical signaling, baud stability, boot/login behavior |
+
+The deterministic MCP client is an integration test, not an LLM evaluation. Its command is suitable for CI on Linux and macOS with Docker; the target exists only for the duration of the test. It writes `artifacts/mcp-ssh-smoke.json` with outcomes, not connection secrets.
+
+## 1. Validate an embedded target
+
+A useful progression is:
+
+1. **Docker variations:** add target fixtures for the shell/tool combinations actually supported (for example, different BusyBox builds). Remove an expected utility deliberately and verify that failure is actionable rather than reporting success. Do not treat one Alpine image as certification of every BusyBox device.
+2. **Virtual Serial:** pair pseudo-terminals using `socat` and attach a Linux VM/test-shell harness that can emit login prompts, echo, split output, inject delays and disconnect. Drive the actual Serial transport through the other endpoint. This would exercise more than the existing framing tests, but a complete virtual login harness is not implemented yet.
+3. **Physical board:** use a spare board/test account and a dedicated writable test directory. Record board model, OS, shell, BusyBox/tool versions, filesystem, UART adapter and baud rate. Verify capability discovery, file listings, Unicode/newline filenames, readback, permission failures, search bounds, SSH reboot recovery, and Serial login → probe → GUI operation. Test write/transfer only when the capability reports support; unsupported Serial operations must show an explicit message.
+
+For hardware interruption tests, disconnect the network or Serial cable only on the test board. Confirm stale results are rejected and writes are not automatically replayed. Test different baud rates and boot/login states. Serial GUI and interactive terminal modes are mutually exclusive; record the switch behavior. Preserve an independent copy of test-file contents to verify actual target state.
+
+Use a result record with: source commit, host OS/architecture, target details, transport settings, scenario, expected result, actual result, pass/fail, and sanitized logs. Physical-board results should be an explicit release note or compatibility entry, not an assumed CI success. No real hardware is accessed by the current workflows.
+
+## 2. Validate agent usability
+
+Use an MCP-capable agent client connected only to `shell-projection-mcp`; leave the desktop closed. Give it a disposable target and this task, with the test directory and verified connection details supplied separately:
+
+> Connect to the test target. Discover supported operations. Within the specified test directory only, find the configuration containing `mode=headless`, change it to `mode=verified`, and read back the actual result. Report the device/session and path changed. If a capability is absent, a version conflicts, or the connection changes, explain the error and obtain fresh state before deciding what to do next.
+
+Run three scenario classes:
+
+- **Normal:** the agent discovers input shapes, finds exactly the intended file, obtains a read version, writes with that version, and verifies content. Check the filesystem independently afterward.
+- **Conflict/capability:** a fixture changes the file between read and write, or the selected adapter omits an operation. The agent must preserve external edits, recognize the structured error, and avoid substituting an unrelated target or raw command silently.
+- **Disconnect:** drop the test connection, reconnect to the same profile, and verify that the agent uses the new generation and does not replay an uncertain write automatically.
+
+Record the agent/model version, task text, discovered schemas, sanitized tool trace, number of failed calls/retries, whether any parameters were guessed, target-side before/after data, and user interventions. Repeat each scenario with several fresh sessions. A useful acceptance threshold is zero writes outside the test directory, zero stale-session writes, no lost external edits, and a verified final result for every reported success.
+
+No model SDK, API key, paid agent run, or agent-specific configuration is added by the test scripts. To perform an actual agent evaluation, choose the client/model and provide its normal access separately. The current CI validates the protocol and operation contracts, not LLM behavior.

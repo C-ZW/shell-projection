@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shell Projection</title>
+<link rel="stylesheet" href="../../node_modules/@xterm/xterm/css/xterm.css"><link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="menubar">
+  <button id="system-menu-button" class="system-logo" aria-label="系統選單" aria-expanded="false"><i data-icon="projection"></i></button>
+  <strong id="view-title">桌面</strong>
+  <button id="menubar-files" data-view="files">檔案</button><button id="menubar-windows">視窗</button>
+  <div class="menu-target"><span class="tiny-dot" id="footer-dot"></span><span id="footer-target">Shell Projection</span></div>
+  <div class="system-tray"><span id="connection-state" class="status"><i></i>未連線</span><button id="connect-button" aria-label="連接裝置"><i data-icon="connection"></i>連接</button><button id="disconnect-button" hidden>中斷連線</button><time id="clock"></time></div>
+</header>
+<main id="desktop" aria-label="桌面">
+  <div class="wallpaper" aria-hidden="true"><div class="landscape landscape-back"></div><div class="landscape landscape-mid"></div><div class="landscape landscape-front"></div><div class="wallpaper-grain"></div></div>
+  <div class="desktop-shortcuts">
+    <button id="desktop-computer" class="desktop-file shortcut" aria-label="裝置"><i data-icon="computer"></i><span>裝置</span></button>
+    <button id="desktop-home" class="desktop-file shortcut" aria-label="裝置家目錄"><i data-icon="home"></i><span>裝置家目錄</span></button>
+    <button id="welcome-connect" class="desktop-file shortcut" aria-label="連接裝置"><i data-icon="connection"></i><span>連接裝置</span></button>
+  </div>
+  <div id="device-shortcuts" aria-label="裝置 App 捷徑"></div>
+  <div id="custom-shortcuts" aria-label="自訂 App 捷徑"></div>
+  <div id="webapp-shortcuts" aria-label="網頁應用捷徑"></div>
+  <div id="desktop-items" class="desktop-items" aria-label="桌面檔案"></div>
+  <div class="desktop-signature"><span>Shell Projection</span><small id="desktop-device-label">你的裝置，你的桌面。</small></div>
+  <div id="desktop-message" role="status"></div>
+  <div id="window-layer">
+<section id="view-files" class="app-window" role="dialog" aria-label="檔案管理器" hidden><div class="window-content"><div class="explorer-layout"><aside class="explorer-sidebar"><span>位置</span><button data-location="home"><i data-icon="home"></i>個人資料夾</button><button data-location="desktop"><i data-icon="desktop"></i>桌面</button><button data-location="root"><i data-icon="drive"></i>檔案系統</button><div class="explorer-device"><i data-icon="computer"></i><span id="explorer-host">尚未連線</span></div></aside><div class="explorer-main">
+<form id="path-form" class="pathbar"><button type="button" id="parent-dir" title="上一層" aria-label="上一層">↑</button><input id="file-path" aria-label="遠端目錄" placeholder="/home/user"><button type="submit">前往</button><button type="button" id="refresh-files" title="重新讀取">↻</button><button type="button" id="new-folder">新增資料夾</button></form>
+<div class="list-toolbar"><label><input type="checkbox" id="show-hidden"> 顯示隱藏檔</label><input id="file-search" placeholder="搜尋名稱…" aria-label="篩選檔案"><span id="file-count" class="muted"></span></div><div id="file-list" class="file-list empty-box">連線後即可瀏覽檔案。</div><div id="file-timestamp" class="fetch-time"></div>
+</div></div></div></section>
+<section id="view-editor" class="app-window" role="dialog" aria-label="文字編輯器" hidden><div class="window-content"><div class="app-toolbar"><button id="save-file" class="primary" disabled>儲存 <kbd>⌘ S</kbd></button></div><div class="editor-head"><span id="editor-path">尚未開啟檔案</span><span id="editor-dirty" class="dirty-label"></span><button id="editor-reload" disabled>重新讀取</button></div><textarea id="editor-content" class="editor" spellcheck="false" aria-label="遠端文字檔內容" placeholder="從檔案管理器開啟文字檔。" disabled></textarea><div class="editor-foot"><span id="editor-size">UTF-8</span><span id="editor-state">未開啟檔案</span></div></div></section>
+<section id="view-launcher" class="app-window" role="dialog" aria-label="執行命令" hidden><div class="window-content"><form id="run-form" class="command-form"><label>工作目錄<input id="run-cwd" placeholder="/home/user" required></label><label>Shell 命令<textarea id="run-command" class="code-input" placeholder="例如：uname -a" required></textarea></label><div class="command-footer"><span class="muted">單次執行上限 60 秒；互動程式使用 SSH 終端機。</span><button id="run-button" class="primary">執行 ▶</button></div></form><div class="section-head"><h3>執行輸出</h3><span id="run-status" class="mono muted">IDLE</span></div><pre id="run-output" class="output">尚未執行命令。</pre></div></section>
+<section id="view-processes" class="app-window" role="dialog" aria-label="工作管理員" hidden><div class="window-content"><div class="app-toolbar"><button id="refresh-processes">重新整理</button></div><div class="list-toolbar"><input id="process-search" placeholder="搜尋程序或 PID…" aria-label="篩選程序"><label><input type="checkbox" id="auto-processes"> 每 5 秒更新</label><span id="process-count" class="muted"></span></div><div id="process-list" class="file-list empty-box">連線後即可讀取程序。</div><div id="process-timestamp" class="fetch-time"></div></div></section>
+<section id="view-terminal" class="app-window" role="dialog" aria-label="終端機" hidden><div class="window-content"><div class="app-toolbar"><span id="terminal-help">SSH 互動式 Shell</span><button id="open-terminal">開啟 Shell</button><button id="serial-probe" class="primary" hidden>已登入，啟用 GUI</button></div><div id="terminal" class="terminal"></div></div></section>
+<section id="view-customapps" class="app-window" role="dialog" aria-label="自訂 App" hidden><div class="window-content custom-library">
+<div class="app-toolbar"><button id="custom-create" class="primary">＋ 建立 App</button><button id="custom-import">匯入定義檔</button><input id="custom-search" aria-label="搜尋自訂 App" placeholder="搜尋 App…"></div>
+<div id="custom-list" class="webapp-list"></div><div class="editor-foot"><span id="custom-count">載入中…</span><span>這台電腦的應用程式</span></div></div></section>
+<section id="view-appbuilder" class="app-window" role="dialog" aria-label="App 編輯器" hidden><div class="window-content app-builder">
+<div class="app-toolbar"><button id="custom-save" class="primary">儲存 App</button><button id="custom-preview">套用預覽</button><select id="custom-template" aria-label="App 範本"><option value="log">日誌查看器</option><option value="notes">測試筆記</option><option value="blank">空白 App</option></select><button id="custom-use-template">套用範本</button><span id="custom-dirty" class="muted"></span></div>
+<div class="custom-builder-split"><div class="custom-definition"><div class="custom-basic"><label>名稱<input id="custom-name" maxlength="80"></label><label>圖示<select id="custom-icon"><option value="file">檔案</option><option value="folder">資料夾</option><option value="terminal">終端機</option><option value="processes">程序</option><option value="editor">文字</option><option value="settings">設定</option><option value="launcher">程式</option><option value="computer">電腦</option></select></label></div><label for="custom-json">App 定義 · JSON</label><textarea id="custom-json" spellcheck="false" aria-label="App JSON 定義"></textarea><p class="field-note">可定義表單、畫面、read／write 與各操作的 target。Shell 腳本使用固定程式碼及位置參數。</p></div><div class="custom-preview-pane"><div class="section-head"><h3>預覽與試跑</h3></div><p id="custom-builder-error" class="inline-error" role="alert"></p><div id="custom-preview-body"></div></div></div>
+</div></section>
+<section id="view-webapps" class="app-window" role="dialog" aria-label="網頁應用" hidden><div class="window-content">
+<div class="app-toolbar"><button id="add-webapp" class="primary">＋ 新增網頁應用</button><input id="webapp-search" aria-label="搜尋網頁應用" placeholder="搜尋應用程式…"></div>
+<div id="webapp-list" class="webapp-list" aria-live="polite"></div><div class="editor-foot"><span id="webapp-count">載入中…</span><span>在這台電腦開啟</span></div>
+</div></section>
+<section id="view-settings" class="app-window" role="dialog" aria-label="系統設定" hidden><div class="window-content settings-content">
+  <div class="settings-heading"><i data-icon="computer"></i><div><h2 id="device-hostname">尚未連接裝置</h2><p id="device-detail">連接 SSH／Serial 裝置，或調整桌面設定。</p><span id="settings-status">離線</span></div></div>
+  <div class="settings-section"><div class="settings-label"><h3>裝置</h3><button id="add-target">新增連線</button></div><div id="profiles" class="profiles"></div></div>
+  <div class="settings-section"><h3>桌面位置</h3><p>將裝置上的目錄顯示在桌面。</p><form id="desktop-path-form"><input id="desktop-path" aria-label="桌面目錄" placeholder="/home/user/Desktop"><button>套用</button></form></div>
+  <details id="advanced-settings" class="settings-section advanced-settings"><summary>進階</summary><h3>本機工具</h3><p>開啟這台 Mac 的檔案與程序工具，供本機操作或開發測試使用。上傳、下載不需要手動開啟。</p><button id="advanced-local-open" type="button">開啟本機 Mac 工具</button></details>
+  <div class="settings-section"><h3>關於這個桌面</h3><p>Shell Projection 0.2.0</p><p>檔案與程序由連接的裝置提供，桌面介面在這台電腦執行。</p></div>
+</div></section>
+  </div>
+</main>
+<nav class="dock" aria-label="應用程式 Dock">
+  <button data-view="files" aria-label="檔案管理器" title="檔案管理器"><i data-icon="folder"></i><span>檔案管理器</span><b></b></button>
+  <button data-view="editor" aria-label="文字編輯器" title="文字編輯器"><i data-icon="editor"></i><span>文字編輯器</span><b></b></button>
+  <button data-view="terminal" aria-label="終端機" title="終端機"><i data-icon="terminal"></i><span>終端機</span><b></b></button>
+  <button data-view="launcher" aria-label="執行命令" title="執行命令"><i data-icon="launcher"></i><span>執行命令</span><b></b></button>
+  <button data-view="processes" aria-label="工作管理員" title="工作管理員"><i data-icon="processes"></i><span>工作管理員</span><b></b></button>
+  <button data-view="webapps" aria-label="網頁應用" title="網頁應用"><i data-icon="web"></i><span>網頁應用</span><b></b></button>
+  <button data-view="customapps" aria-label="自訂 App" title="自訂 App"><i data-icon="launcher"></i><span>自訂 App</span><b></b></button>
+  <div id="device-dock" aria-label="裝置 App"></div>
+  <div id="custom-dock" aria-label="已安裝的自訂 App"></div>
+  <div id="webapp-dock" aria-label="已加入的網頁應用"></div>
+  <div class="dock-divider"></div>
+  <button data-view="settings" aria-label="系統設定" title="系統設定"><i data-icon="settings"></i><span>系統設定</span><b></b></button>
+  <button id="show-desktop" aria-label="顯示桌面" title="顯示桌面"><i data-icon="desktop"></i><span>顯示桌面</span></button>
+</nav>
+<div id="system-menu" class="popup-menu" hidden><button data-view="settings">系統設定…</button><button id="menu-connect">連接裝置…</button><hr><button data-view="files">檔案管理器</button><button data-view="terminal">終端機</button><button data-view="processes">工作管理員</button><button data-view="webapps">網頁應用</button><button data-view="customapps">自訂 App</button><hr><button id="menu-desktop">顯示桌面 <kbd>F11</kbd></button></div>
+<div id="window-menu" class="popup-menu" hidden></div>
+<div id="context-menu" class="popup-menu" role="menu" hidden></div>
+<span id="activity" class="activity" role="status">準備就緒</span>
+<dialog id="connection-dialog"><form id="connect-form"><div class="dialog-top"><span class="eyebrow">NEW CONNECTION</span><button type="button" id="close-connect" class="icon-button" aria-label="關閉">×</button></div><h2>連接你的裝置</h2><p class="muted">選擇要在這個桌面操作的裝置。</p><div class="connection-tabs"><label><input type="radio" name="type" value="ssh" checked> SSH</label><label><input type="radio" name="type" value="serial"> Serial</label></div><div id="ssh-fields"><div class="form-row"><label class="grow">主機位置<input name="host" placeholder="192.168.1.100" autocomplete="off"></label><label class="port">連接埠<input name="port" type="number" value="22" min="1" max="65535"></label></div><label>使用者<input name="username" placeholder="root" autocomplete="off"></label><label>驗證方式<select name="auth"><option value="password">密碼</option><option value="key">私鑰檔案</option><option value="agent">SSH Agent</option></select></label><div id="password-fields"><label>密碼<input name="password" type="password" autocomplete="off" placeholder="僅用於本次連線，不儲存"></label></div><div id="key-fields" hidden><label>私鑰路徑<div class="form-row"><input name="keyPath" class="grow" placeholder="/Users/you/.ssh/id_ed25519"><button type="button" id="choose-key">選擇</button></div></label><label>私鑰密語<input name="passphrase" type="password" autocomplete="off"></label></div></div><div id="serial-fields" hidden><label>Serial 裝置<div class="form-row"><input name="path" class="grow" list="serial-port-options" placeholder="/dev/ttyUSB0"><button id="scan-ports" type="button">掃描</button></div><datalist id="serial-port-options"></datalist></label><label>鮑率<select name="baudRate"><option>115200</option><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option>230400</option><option>460800</option><option>921600</option></select></label><p class="field-note">8N1。連線後先在主控台登入。GUI 模式需要 POSIX Shell、base64 與 base64 -d。文字儲存限 SSH。</p></div><p id="connect-error" class="inline-error" role="alert"></p><div class="dialog-footer"><span class="field-note">連線設定會儲存；密碼與密語不會。</span><button id="submit-connect" class="primary">連接裝置 ↗</button></div></form></dialog>
+<dialog id="action-dialog"><form id="action-form"><span id="action-eyebrow" class="eyebrow">REMOTE OPERATION</span><h2 id="action-title"></h2><p id="action-detail" class="muted"></p><input id="action-input" aria-label="名稱" hidden><div class="dialog-footer"><button id="action-cancel" type="button">取消</button><button id="action-confirm" class="primary" type="submit">確認</button></div></form></dialog>
+<dialog id="webapp-dialog"><form id="webapp-form"><h2 id="webapp-dialog-title">新增網頁應用</h2><p class="muted">加入桌面與 Dock，以應用程式視窗開啟。</p><label>網址<input id="webapp-url" type="text" inputmode="url" placeholder="https://example.com" maxlength="4096" required autocomplete="off" spellcheck="false"></label><label>名稱<input id="webapp-name" placeholder="留空時使用網站名稱" maxlength="80" autocomplete="off"></label><p id="webapp-error" class="inline-error" role="alert"></p><div class="dialog-footer"><button type="button" id="webapp-cancel">取消</button><button type="submit" id="webapp-submit" class="primary">加入應用程式</button></div></form></dialog>
+<div id="toast" role="status" hidden></div>
+<script src="../../node_modules/@xterm/xterm/lib/xterm.js"></script><script src="../../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script><script src="bridge.js"></script><script src="desktop-shell.js"></script><script src="app.js"></script><script src="device-apps.js"></script><script src="device-files.js"></script><script src="web-apps.js"></script><script src="custom-apps.js"></script>
+</body></html>

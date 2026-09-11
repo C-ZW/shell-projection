@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "name": "日誌查看器",
+  "icon": "terminal",
+  "description": "讀取指定日誌的最後幾行。",
+  "targets": {
+    "device": "日誌所在裝置"
+  },
+  "inputs": [
+    {
+      "id": "path",
+      "label": "日誌絕對路徑",
+      "kind": "text",
+      "default": "",
+      "required": true
+    },
+    {
+      "id": "lines",
+      "label": "最後幾行",
+      "kind": "number",
+      "default": "100",
+      "required": true,
+      "min": 1,
+      "max": 5000
+    }
+  ],
+  "implementation": {
+    "read": {
+      "logs": {
+        "target": "device",
+        "program": "sh",
+        "args": [
+          "-c",
+          "case \"$1\" in /*) ;; *) printf \"請使用絕對路徑\" >&2; exit 2;; esac\ntail -n \"$2\" \"$1\"",
+          "log-viewer",
+          "{{path}}",
+          "{{lines}}"
+        ],
+        "parser": "text",
+        "timeout_seconds": 15
+      }
+    },
+    "write": {}
+  },
+  "views": [
+    {
+      "label": "日誌",
+      "kind": "output",
+      "source": "logs"
+    }
+  ],
+  "actions": [],
+  "refresh_seconds": 5,
+  "read_on_open": true
+}

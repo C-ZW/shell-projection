@@ -1,0 +1,454 @@
+//! Single-user MCP stdio adapter. stdout contains JSON-RPC only.
+use serde_json::{Value, json};
+use shell_projection_core::{
+    Result,
+    api::{ApiError, DeviceRequest, SessionRef, require},
+    operation_catalog::{self as catalog, SourceKind, Surface},
+    operations::{ReadOperation, WriteOperation},
+    store::profile_id,
+    target::{Driver, Platform},
+    transport::{SerialTransport, SshConfig, SshTransport, silent_events},
+};
+use std::{
+    collections::BTreeMap,
+    io::{self, BufRead, Read, Write},
+    sync::Arc,
+};
+struct Session {
+    driver: Driver,
+    generation: u64,
+    info: Value,
+}
+#[derive(Default)]
+struct Server {
+    sessions: BTreeMap<String, Session>,
+    generation: u64,
+    initialized: bool,
+}
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+fn tools() -> Value {
+    let reference = catalog::session_schema();
+    let definitions = [
+        (
+            "operations_list",
+            "Discover operations on an exact session: descriptions, input/output JSON Schemas, examples, retry guidance and adapter availability. Call after session_connect. includeUnsupported reveals missing features and alternatives.",
+            schema(
+                json!({"session":reference,"includeUnsupported":{"type":"boolean","default":false},"operation":{"type":"string","description":"Optional exact operation ID to describe."}}),
+                &["session"],
+            ),
+            true,
+        ),
+        (
+            "app_describe",
+            "Validate a declarative custom App definition and describe its read/write operations using the same descriptor contract as device operations. Does not install, bind or execute the App. Parameters are strings; target aliases still require explicit session bindings.",
+            schema(json!({"definition":{"type":"object"}}), &["definition"]),
+            true,
+        ),
+        (
+            "session_connect",
+            "Connect a local Mac, SSH, or serial device. SSH requires a verified SHA256 host fingerprint. Secrets stay in process memory.",
+            schema(
+                json!({"type":{"enum":["local","ssh","serial"]},"host":{"type":"string"},"port":{"type":"integer"},"username":{"type":"string"},"auth":{"enum":["password","key","agent"]},"password":{"type":"string"},"keyPath":{"type":"string"},"passphrase":{"type":"string"},"fingerprint":{"type":"string"},"path":{"type":"string"},"baudRate":{"type":"integer"}}),
+                &["type"],
+            ),
+            false,
+        ),
+        (
+            "session_list",
+            "List this MCP process's sessions and capabilities. These are separate from desktop sessions.",
+            schema(json!({}), &[]),
+            true,
+        ),
+        (
+            "session_disconnect",
+            "Disconnect exactly the supplied session generation.",
+            schema(json!({"session":reference}), &["session"]),
+            false,
+        ),
+        (
+            "device_read",
+            "Invoke a read operation discovered through operations_list. Input shape depends on operation: files.read/list/stat take a path string, files.search takes an object, system.info/processes.list take null.",
+            catalog::request_schema(SourceKind::Read),
+            true,
+        ),
+        (
+            "device_write",
+            "Invoke a write operation discovered through operations_list. Obtain version/signature/startTime preconditions from reads. Never automatically replay a failed write; use error.recovery to inspect state.",
+            catalog::request_schema(SourceKind::Write),
+            false,
+        ),
+        (
+            "files_transfer",
+            "Copy or cut files/directories between explicit sessions. Verify destination bytes before removing cut sources. Conflict: error, skip, rename, overwrite (files only).",
+            schema(
+                json!({"source":reference,"destination":reference,"input":schema(json!({"paths":{"type":"array","items":{"type":"string"}},"directory":{"type":"string"},"conflict":{"enum":["error","skip","rename","overwrite"]},"cut":{"type":"boolean"}}),&["paths","directory","conflict"])}),
+                &["source", "destination", "input"],
+            ),
+            false,
+        ),
+    ];
+    json!({"tools":definitions.into_iter().map(|(name,description,input_schema,read_only)|json!({"name":name,"description":description,"inputSchema":input_schema,"outputSchema":schema(json!({"data":{}}), &["data"]),"annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":true}})).collect::<Vec<_>>()})
+}
+impl Server {
+    fn current(&self, reference: &SessionRef) -> Result<&Session> {
+        let session = self
+            .sessions
+            .get(&reference.id)
+            .ok_or("STALE_SESSION: Session is not connected")?;
+        if session.generation != reference.generation || !session.driver.transport.connected() {
+            return Err("STALE_SESSION: Reconnect and obtain a fresh session reference".into());
+        }
+        Ok(session)
+    }
+    fn list(&self) -> Value {
+        json!(self.sessions.iter().map(|(id,s)|json!({"session":{"id":id,"generation":s.generation},"info":s.info,"state":if s.driver.transport.connected(){"connected"}else{"disconnected"},"capabilities":catalog::capabilities(&s.driver, &s.info, Surface::Mcp)})).collect::<Vec<_>>())
+    }
+    fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        match name {
+            "operations_list" => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct Query {
+                    session: SessionRef,
+                    #[serde(default)]
+                    include_unsupported: bool,
+                    operation: Option<String>,
+                }
+                let query: Query =
+                    serde_json::from_value(args).map_err(|e| format!("INVALID_REQUEST: {e}"))?;
+                let session = self.current(&query.session)?;
+                let mut result = catalog::discover(
+                    &session.driver,
+                    &session.info,
+                    Surface::Mcp,
+                    query.include_unsupported,
+                );
+                if let Some(id) = query.operation {
+                    if !catalog::builtins().iter().any(|op| op.operation == id) {
+                        return Err("UNSUPPORTED_OPERATION: Unknown operation ID".into());
+                    }
+                    result["operations"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|op| op["descriptor"]["operation"] == id);
+                }
+                result["session"] = json!(query.session);
+                Ok(result)
+            }
+            "app_describe" => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Query {
+                    definition: Value,
+                }
+                let query: Query =
+                    serde_json::from_value(args).map_err(|e| format!("INVALID_REQUEST: {e}"))?;
+                let definition = shell_projection_core::custom_apps::parse_definition(
+                    &serde_json::to_vec(&query.definition)
+                        .map_err(|e| format!("INVALID_REQUEST: {e}"))?,
+                )
+                .map_err(|e| format!("INVALID_REQUEST: {e}"))?;
+                Ok(definition.describe_operations())
+            }
+            "session_list" => Ok(self.list()),
+            "session_connect" => {
+                let id = profile_id(&args)?;
+                if let Some(s) = self.sessions.get(&id)
+                    && s.driver.transport.connected()
+                {
+                    return Ok(
+                        json!({"session":{"id":id,"generation":s.generation},"info":s.info,"state":if s.driver.transport.connected(){"connected"}else{"disconnected"},"capabilities":catalog::capabilities(&s.driver, &s.info, Surface::Mcp)}),
+                    );
+                }
+                self.sessions.remove(&id);
+                if self.sessions.len() >= 16 {
+                    return Err("LIMIT_EXCEEDED: At most 16 sessions".into());
+                }
+                let text = |key: &str| args[key].as_str().unwrap_or("").to_owned();
+                let driver = match args["type"].as_str() {
+                    Some("local") => Driver::macos()?,
+                    Some("ssh") => {
+                        let fingerprint = text("fingerprint");
+                        if !fingerprint.starts_with("SHA256:") {
+                            return Err("INVALID_REQUEST: Supply the device's verified SHA256 host fingerprint".into());
+                        }
+                        let config = SshConfig {
+                            host: text("host"),
+                            port: u16::try_from(args["port"].as_u64().unwrap_or(22))
+                                .map_err(|_| "Invalid port")?,
+                            username: text("username"),
+                            auth: args["auth"].as_str().unwrap_or("agent").into(),
+                            password: text("password").into(),
+                            key_path: text("keyPath"),
+                            passphrase: text("passphrase").into(),
+                        };
+                        Driver::new(
+                            Arc::new(SshTransport::connect(
+                                config,
+                                |actual| Ok(actual == fingerprint),
+                                silent_events(),
+                            )?),
+                            Platform::Linux,
+                            "ssh",
+                        )?
+                    }
+                    Some("serial") => Driver::new(
+                        Arc::new(SerialTransport::connect(
+                            &text("path"),
+                            args["baudRate"]
+                                .as_u64()
+                                .unwrap_or(115200)
+                                .try_into()
+                                .map_err(|_| "Invalid baud rate")?,
+                            silent_events(),
+                        )?),
+                        Platform::Linux,
+                        "serial",
+                    )?,
+                    _ => return Err("INVALID_REQUEST: Unknown connection type".into()),
+                };
+                // Serial requires an already authenticated shell; MCP does not expose interactive PTY.
+                if args["type"] == "serial" {
+                    driver.transport.gui_mode(true)?;
+                }
+                let info = driver
+                    .read
+                    .invoke(ReadOperation::Info, Value::Null)?
+                    .json()?;
+                self.generation += 1;
+                let result = json!({"session":{"id":id,"generation":self.generation},"info":info,"capabilities":catalog::capabilities(&driver, &info, Surface::Mcp)});
+                self.sessions.insert(
+                    id,
+                    Session {
+                        driver,
+                        generation: self.generation,
+                        info,
+                    },
+                );
+                Ok(result)
+            }
+            "session_disconnect" => {
+                let reference: SessionRef = serde_json::from_value(args["session"].clone())
+                    .map_err(|_| "INVALID_REQUEST: Invalid session reference")?;
+                let session = self
+                    .sessions
+                    .get(&reference.id)
+                    .ok_or("STALE_SESSION: Session is not registered")?;
+                if session.generation != reference.generation {
+                    return Err(
+                        "STALE_SESSION: Cannot disconnect a different session generation".into(),
+                    );
+                }
+                self.sessions.remove(&reference.id);
+                Ok(Value::Null)
+            }
+            "device_read" | "device_write" => {
+                let request: DeviceRequest = serde_json::from_value(args)
+                    .map_err(|_| "INVALID_REQUEST: Invalid device request")?;
+                if request.api_version != 1 {
+                    return Err("INVALID_REQUEST: Unsupported API version".into());
+                }
+                let session = self.current(&request.session)?;
+                require(
+                    &catalog::capabilities(&session.driver, &session.info, Surface::Mcp),
+                    &request.operation,
+                )?;
+                if name == "device_read" {
+                    let operation:ReadOperation=serde_json::from_value(json!(request.operation)).map_err(|_|"UNSUPPORTED_OPERATION: Operation does not belong to the read source")?;
+                    if operation == ReadOperation::Search
+                        && request.input["mode"] == "content"
+                        && catalog::capabilities(&session.driver, &session.info, Surface::Mcp)["limits"]
+                            ["searchContent"]
+                            != true
+                    {
+                        return Err("UNSUPPORTED_OPERATION: Content search requires grep".into());
+                    }
+                    match session.driver.read.invoke(operation, request.input)? {
+                        shell_projection_core::operations::ReadOutput::Json(value) => Ok(value),
+                        shell_projection_core::operations::ReadOutput::Bytes(_) => {
+                            Err("UNSUPPORTED_OPERATION: Use files_transfer for binary data".into())
+                        }
+                    }
+                } else {
+                    let operation: WriteOperation = serde_json::from_value(json!(
+                        request.operation
+                    ))
+                    .map_err(
+                        |_| "UNSUPPORTED_OPERATION: Operation does not belong to the write source",
+                    )?;
+                    session.driver.write.invoke(operation, request.input)
+                }
+            }
+            "files_transfer" => {
+                let source: SessionRef = serde_json::from_value(args["source"].clone())
+                    .map_err(|_| "INVALID_REQUEST: Invalid source")?;
+                let destination: SessionRef =
+                    serde_json::from_value(args["destination"].clone())
+                        .map_err(|_| "INVALID_REQUEST: Invalid destination")?;
+                let s = self.current(&source)?;
+                let d = self.current(&destination)?;
+                for op in ["files.stat", "files.list", "files.chunk"] {
+                    require(&s.driver.capabilities(&s.info), op)?;
+                }
+                for op in [
+                    "files.stat",
+                    "files.chunk",
+                    "files.create",
+                    "files.append",
+                    "files.install",
+                    "files.chmod",
+                    "files.mkdir",
+                    "files.remove",
+                ] {
+                    require(&d.driver.capabilities(&d.info), op)?;
+                }
+                let options = shell_projection_core::file_jobs::TransferOptions::deserialize_value(
+                    args["input"].clone(),
+                )?;
+                if options.cut {
+                    require(&s.driver.capabilities(&s.info), "files.remove")?;
+                }
+                shell_projection_core::file_jobs::transfer(
+                    &s.driver,
+                    &d.driver,
+                    &options,
+                    source.id == destination.id,
+                    &|| Ok(()),
+                    &|_| {},
+                )?;
+                Ok(json!({"completed":true}))
+            }
+            _ => Err("UNSUPPORTED_OPERATION: Unknown tool".into()),
+        }
+    }
+    fn handle(&mut self, message: Value) -> Option<Value> {
+        let id = message.get("id")?.clone();
+        if message["jsonrpc"] != "2.0" {
+            return Some(
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid Request"}}),
+            );
+        }
+        let result = match message["method"].as_str() {
+            Some("initialize") => {
+                self.initialized = true;
+                Ok(
+                    json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"shell-projection","version":env!("CARGO_PKG_VERSION")},"instructions":"Single-user local stdio server. Sessions are independent from desktop sessions. After session_connect, call operations_list for schemas and examples. Pass input exactly as described (path string, object or null). Preserve session generations and precondition tokens. Inspect error.code and error.recovery; never automatically replay writes. Commands run with the connected account's permissions."}),
+                )
+            }
+            Some("ping") => Ok(json!({})),
+            _ if !self.initialized => Err((-32000, "Initialize first")),
+            Some("tools/list") => Ok(tools()),
+            Some("tools/call") => {
+                let name = message["params"]["name"].as_str().unwrap_or("");
+                let args = message["params"]
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(json!({}));
+                let result = self.call(name, args);
+                let (value, error) = match result {
+                    Ok(value) => (json!({"data":value}), false),
+                    Err(error) => (json!({"error":ApiError::from(error)}), true),
+                };
+                Ok(
+                    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":error}),
+                )
+            }
+            _ => Err((-32601, "Method not found")),
+        };
+        Some(match result {
+            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+            Err((code, message)) => {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+            }
+        })
+    }
+}
+fn main() {
+    let mut server = Server::default();
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    loop {
+        let mut line = String::new();
+        match input
+            .by_ref()
+            .take(4 * 1024 * 1024 + 1)
+            .read_line(&mut line)
+        {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if line.len() > 4 * 1024 * 1024 {
+            break;
+        }
+        let response = match serde_json::from_str(&line) {
+            Ok(value) => server.handle(value),
+            Err(_) => Some(
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+            ),
+        };
+        if let Some(response) = response
+            && writeln!(output, "{response}")
+                .and_then(|_| output.flush())
+                .is_err()
+        {
+            break;
+        }
+    }
+}
+trait ParseOptions {
+    fn deserialize_value(value: Value) -> Result<Self>
+    where
+        Self: Sized;
+}
+impl ParseOptions for shell_projection_core::file_jobs::TransferOptions {
+    fn deserialize_value(value: Value) -> Result<Self> {
+        serde_json::from_value(value)
+            .map_err(|_| "INVALID_REQUEST: Invalid transfer options".into())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn reconnect_and_disconnect_recover_dead_sessions_without_retargeting() {
+        let mut server = Server::default();
+        let first = server
+            .call("session_connect", json!({"type":"local"}))
+            .unwrap();
+        let old: SessionRef = serde_json::from_value(first["session"].clone()).unwrap();
+        server.sessions[&old.id].driver.disconnect();
+        let listed = server.call("session_list", json!({})).unwrap();
+        assert_eq!(listed[0]["state"], "disconnected");
+        assert_eq!(
+            listed[0]["capabilities"]["operations"]["files.read"]["supported"],
+            false
+        );
+        let second = server
+            .call("session_connect", json!({"type":"local"}))
+            .unwrap();
+        assert_ne!(
+            first["session"]["generation"],
+            second["session"]["generation"]
+        );
+        assert!(
+            server
+                .call("session_disconnect", json!({"session":old}))
+                .is_err()
+        );
+        assert!(
+            server
+                .current(&serde_json::from_value(second["session"].clone()).unwrap())
+                .is_ok()
+        );
+        server.sessions[&old.id].driver.disconnect();
+        server
+            .call("session_disconnect", json!({"session":second["session"]}))
+            .unwrap();
+        assert!(server.sessions.is_empty());
+    }
+}

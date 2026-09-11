@@ -1,0 +1,10 @@
+[package]
+name = "shell-projection-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+shell-projection-core = { path = "../core" }
