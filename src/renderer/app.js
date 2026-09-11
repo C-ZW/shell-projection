@@ -123,6 +123,10 @@ function updateConnectFields() {
   $('#ssh-fields').hidden = type !== 'ssh'; $('#serial-fields').hidden = type !== 'serial';
   $('#password-fields').hidden = form.elements.auth.value !== 'password';
   $('#key-fields').hidden = form.elements.auth.value !== 'key';
+  if (form.dataset.connecting !== 'true') {
+    $('#submit-connect').disabled = !type;
+    $('#submit-connect').textContent = type ? '連接裝置 ↗' : '先選擇連線方式';
+  }
 }
 function openConnect(profile) {
   if (profile?.type === 'local') return openLocalTools(profile);
@@ -139,6 +143,8 @@ $('#scan-ports').onclick = () => work('掃描 Serial…', async () => { const po
 async function profiles() { const items = (await api.profiles()).filter(profile => profile.type !== 'local'); const el = $('#profiles'); el.replaceChildren(); if (!items.length) el.append(element('p', '尚未儲存連線', 'muted')); for (const item of items) { const b = button(item.label, async () => { await refreshDevices(); const entry = deviceApps.entries.find(entry => entry.profile.id === item.id); if (entry) openDevice(entry); }, 'profile'); b.title = `${item.type.toUpperCase()} · ${item.label}`; el.append(b); } }
 $('#connect-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if (!event.target.elements.type.value) return;
+  event.target.dataset.connecting = 'true';
   $('#submit-connect').disabled = true; $('#close-connect').disabled = true; $('#submit-connect').textContent = '連線中…'; $('#connect-error').textContent = '';
   const values = Object.fromEntries(new FormData(event.target));
   try {
@@ -148,9 +154,9 @@ $('#connect-form').addEventListener('submit', async event => {
     $('#connect-form').elements.password.value = ''; $('#connect-form').elements.passphrase.value = '';
     await profiles();
   } catch (error) { $('#connect-error').textContent = error.message; }
-  finally { $('#submit-connect').disabled = false; $('#close-connect').disabled = false; $('#submit-connect').textContent = '連接裝置 ↗'; }
+  finally { delete event.target.dataset.connecting; $('#close-connect').disabled = false; updateConnectFields(); }
 });
-$('#connection-dialog').addEventListener('cancel', event => { if ($('#submit-connect').disabled) event.preventDefault(); });
+$('#connection-dialog').addEventListener('cancel', event => { if ($('#connect-form').dataset.connecting === 'true') event.preventDefault(); });
 $('#disconnect-button').onclick = () => work('中斷連線…', async () => { if (await ask('中斷裝置連線？', '未儲存的編輯內容會保留在本機。正在執行的遠端程序可能繼續執行。', { confirm: '中斷連線' })) await api.disconnect(); });
 api.subscribe('notice', message => toast(message, true));
 api.subscribe('session', session => {

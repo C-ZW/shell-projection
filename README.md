@@ -70,7 +70,7 @@ Run `npm run package:release` to produce separate desktop and MCP archives, a bu
 
 ## Using the desktop
 
-Saved SSH and serial devices appear as app entries on the desktop and Dock. Local Mac tools live under **System Settings → Advanced** and do not appear as device shortcuts, including when a transfer opens a local session in the background. The normal connection dialog defaults to SSH and offers SSH/serial only. Open an entry to connect or focus its file manager. Password-based SSH connections prompt for credentials when offline; opening an already connected device reuses its session. Connections are established on demand after restarting the application.
+Saved SSH and serial devices appear as app entries on the desktop and Dock. Local Mac tools live under **System Settings → Advanced** and do not appear as device shortcuts, including when a transfer opens a local session in the background. The normal connection dialog starts without a selected device or connection type and offers SSH/serial only. Open an entry to connect or focus its file manager. Password-based SSH connections prompt for credentials when offline; opening an already connected device reuses its session. Connections are established on demand after restarting the application.
 
 Each device has its own file-manager, editor, command, process, and terminal windows on the shared desktop. Window titles identify the device; SSH titles include the port. Use the tool buttons inside a device window to open another tool for that same device. The shared tool shortcuts use the most recently focused device. Changing focus never redirects a request already issued by another window.
 

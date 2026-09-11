@@ -6,6 +6,11 @@
   try {
     await wait(() => window.projection && document.querySelector('#view-editor .window-titlebar'), 'frontend');
     const api = window.projection;
+    click('#connect-button');
+    check(!document.querySelector('#connect-form [name="type"]:checked'), 'new connection has no initial device type');
+    check(document.querySelector('#ssh-fields').hidden && document.querySelector('#serial-fields').hidden, 'connection fields wait for device type');
+    check(document.querySelector('#submit-connect').disabled, 'connection requires an explicit device type');
+    click('#close-connect');
     click('.dock [data-view="webapps"]'); click('#add-webapp');
     set('#webapp-url', window.__smokeWebUrl); set('#webapp-name', '測試網頁應用');
     document.querySelector('#webapp-form').requestSubmit();
