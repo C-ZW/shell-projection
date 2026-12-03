@@ -129,6 +129,12 @@ const errorI18nExact = new Map([
   ['缺少檔案類型', 'The file type is missing.'],
   ['缺少檔案資訊', 'File metadata is missing.'],
   ['stat 格式不支援', 'The stat output format is not supported.'],
+  ['ls 輸出格式不支援', 'The ls output format is not supported.'],
+  ['缺少 stat，且無法解析 ls -lnd 的輸出', 'The device has no stat, and its ls -lnd output cannot be parsed.'],
+  ['缺少 dd，且缺少 tail 或 head', 'The device has no dd, and lacks tail or head.'],
+  ['缺少 cp，且無法以 chmod 保留檔案權限', 'The device has no cp, and file permissions cannot be preserved with chmod.'],
+  ['無法取得檔案權限', 'Could not read the file permissions.'],
+  ['無法以內容驗證目的檔案是否已變更（裝置缺少雜湊工具且檔案超過 PC 端雜湊上限）；請改用重新命名或略過', 'Cannot verify by content whether the destination file changed (the device has no hashing tool and the file exceeds the PC-side hashing limit). Choose rename or skip instead.'],
   ['資料不是有效 UTF-8，無法安全操作', 'The data is not valid UTF-8 and cannot be processed safely.'],
   ['裝置資訊格式無效', 'Invalid device information format.'],
   ['裝置資訊不完整', 'Device information is incomplete.'],
@@ -235,6 +241,11 @@ const errorI18nPatterns = [
   [/^無法傳輸符號連結或特殊檔案：([\s\S]+)$/, (_, path) => `Symbolic links and special files cannot be transferred: ${path}`],
   [/^Serial 逾時或中斷，結果未知；已關閉連線：([\s\S]*)$/, (_, detail) => `Serial communication timed out or was interrupted. The connection was closed; the result is unknown.\nOriginal diagnostic: ${detail}`],
   [/^命令失敗 \((-?\d+)\)$/, (_, status) => `The command failed (exit status ${status}).`],
+  [/^缺少必要工具 ([A-Za-z0-9_.+-]+)$/, (_, tool) => `The device lacks the required tool ${tool}.`],
+  [/^未解析的操作 ([a-z][a-z0-9_.-]*)$/, (_, op) => `The operation ${op} was not resolved for this device.`],
+  [/^([a-z][a-z0-9_.-]*) 無法使用$/, (_, op) => `${op} is unavailable on this device.`],
+  [/^裝置缺少 grep；內容搜尋改由 PC 進行。Serial 連線較慢，每次最多讀取 (\d+ [KMG]iB)$/, (_, size) => `The device has no grep; content search runs on the PC. The serial link is slow, so at most ${size} is read per search.`],
+  [/^裝置缺少 grep；內容搜尋改由 PC 進行，每次最多讀取 (\d+ [KMG]iB)$/, (_, size) => `The device has no grep; content search runs on the PC, reading at most ${size} per search.`],
   [/^每次傳輸最多 (\d+) 個項目$/, (_, count) => `A transfer can contain at most ${count} items.`],
   [/^單檔上限 (\d+(?:\.\d+)? [KMGT]iB)$/, (_, size) => `Each file may be at most ${size}.`],
   [/^最多同時執行 (\d+) 個檔案工作$/, (_, count) => `At most ${count} file jobs can run at once.`],
@@ -254,6 +265,7 @@ const errorI18nEnglishPrefixes = [
   'Symbolic links and special files cannot be transferred:',
   'Could not launch the default text editor:', 'This device does not support ',
   'Transfer cleanup failed.', 'Invalid input for ', 'Invalid numeric value for ',
+  'The device lacks the required tool ', 'The device has no grep; content search runs on the PC',
 ];
 function localizeError(message, code) {
   const original = String(message ?? '');

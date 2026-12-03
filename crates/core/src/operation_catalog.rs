@@ -71,7 +71,7 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         &["path", "content", "version", "bytes"],
     );
     let stat = output(
-        json!({"path":path,"exists":{"type":"boolean"},"type":{"enum":["file","directory","link","special"]},"size":{"type":"integer","minimum":0},"mode":string,"modified":string,"signature":token,"uid":string,"gid":string,"link":string}),
+        json!({"path":path,"exists":{"type":"boolean"},"type":{"enum":["file","directory","link","special"]},"size":{"type":"integer","minimum":0},"mode":string,"modified":string,"signature":token,"uid":string,"gid":string,"link":string,"strategy":{"enum":["native","shellFallback","hostEmulated"]},"precision":{"type":"object","description":"modified: seconds|unknown; signature: native|content|metadata; size and link: exact|unknown. Unknown fields are omitted, never invented."}}),
         &["path", "exists"],
     );
     let entry = output(
@@ -83,7 +83,7 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         &["path", "entries", "fetchedAt"],
     );
     let info = output(
-        json!({"home":path,"hostname":string,"os":string,"user":string,"tools":{"type":"array","items":string}}),
+        json!({"home":path,"hostname":string,"os":string,"user":string,"tools":{"type":"array","items":string},"strategies":{"type":"object","description":"Per-operation strategy chosen at probe time: native, shellFallback, hostEmulated or unsupported, with via, precision and reason."}}),
         &["home", "hostname", "os", "user", "tools"],
     );
     let mut operations = vec![
@@ -122,9 +122,9 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "files.search",
             Read,
-            "Search one explicit session folder without following symbolic-link directories. Content mode requires limits.searchContent. Returns at most 2000 paths; inspect truncated and warning.",
+            "Search one explicit session folder without following symbolic-link directories. Content mode requires limits.searchContent. Returns at most 2000 paths; inspect truncated and warning. When the capability strategy for content mode is hostEmulated, file contents are pulled and searched on the PC under a byte budget (limits.searchContentBytes; budget may only lower it) and the result carries a budget object.",
             object(
-                json!({"root":path,"query":{"type":"string","minLength":1,"maxLength":512},"mode":{"enum":["name","content"]},"recursive":{"type":"boolean","default":true}}),
+                json!({"root":path,"query":{"type":"string","minLength":1,"maxLength":512},"mode":{"enum":["name","content"]},"recursive":{"type":"boolean","default":true},"budget":{"type":"integer","minimum":1,"description":"Optional lower byte budget for PC-side content search."}}),
                 &["root", "query", "mode"],
             ),
             output(
@@ -351,7 +351,8 @@ pub fn capabilities(driver: &crate::target::Driver, info: &Value, surface: Surfa
     let mut result = driver.capabilities(info);
     for op in builtins() {
         if let Some(reason) = surface_reason(&op, surface) {
-            result["operations"][&op.operation] = json!({"supported":false,"reason":reason});
+            result["operations"][&op.operation] =
+                json!({"supported":false,"reason":reason,"strategy":"unsupported"});
         }
     }
     if !driver.transport.connected() {
@@ -360,7 +361,7 @@ pub fn capabilities(driver: &crate::target::Driver, info: &Value, surface: Surfa
             .into_iter()
             .flat_map(|ops| ops.values_mut())
         {
-            *capability = json!({"supported":false,"reason":"Session is disconnected. Reconnect and obtain a fresh session reference."});
+            *capability = json!({"supported":false,"reason":"Session is disconnected. Reconnect and obtain a fresh session reference.","strategy":"unsupported"});
         }
     }
     result
@@ -375,7 +376,7 @@ pub fn discover(
     let operations:Vec<_>=builtins().into_iter().filter_map(|op| {
         let capability=caps["operations"][&op.operation].clone();
         if !include_unsupported && capability["supported"] != true { return None; }
-        Some(json!({"descriptor":op,"capability":if capability.is_null(){json!({"supported":false,"reason":"Not implemented by this session."})}else{capability}}))
+        Some(json!({"descriptor":op,"capability":if capability.is_null(){json!({"supported":false,"reason":"Not implemented by this session.","strategy":"unsupported"})}else{capability}}))
     }).collect();
     json!({"apiVersion":crate::api::VERSION,"operations":operations,"limits":caps["limits"]})
 }

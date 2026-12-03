@@ -74,7 +74,7 @@ fn example() -> shell_projection_core::Result<()> {
 }
 ```
 
-`ShellTarget` 根據 `Platform::Mac`／`Platform::Linux` 選擇平台實作。檔案操作共用 POSIX 命令；macOS 程序使用 `ps` 的 RSS 與啟動資訊，Linux 使用 `/proc`。
+`ShellTarget` 根據 `Platform::Mac`／`Platform::Linux` 選擇程序管理實作；檔案操作共用 POSIX 命令，並依探測結果選擇替代做法（見下方「能力替代」）；macOS 程序使用 `ps` 的 RSS 與啟動資訊，Linux 使用 `/proc`。
 
 新增 HTTP、資料庫或其他 target 只需實作 trait，不需要繼承 Shell adapter。
 
@@ -97,6 +97,51 @@ fn example() -> shell_projection_core::Result<()> {
 `entries` 提供 `name`、`path`、`type`、`hidden`。程序 row 提供 `pid`、`ppid`、`name`、`state`、`startTime`，以及 `residentBytes`（macOS）或 `virtualBytes`（Linux）。`startTime` 是 driver 定義的不透明識別字串，UI 只原樣傳回。
 
 檔案 `version` 是原始 bytes 的 SHA-256。文字讀取保留 UTF-8 BOM 與換行；不同的 reader 和 writer 不需要共用記憶體中的檔案版本表。
+
+## 能力替代（Capability substitution）
+
+嵌入式裝置缺少的工具由本專案補上，而不是回報「不支援」。`ShellTarget::probe` 在連線時實際試用工具（不只看 `command -v`），再由 `crates/core/src/capability.rs` 為每個操作選定**一種**策略，存入 `DeviceInfo.strategies`。`system.info`、`capabilities`（`api.rs`）與實際執行（`file_ops.rs`、`substitute.rs`、`target.rs`）讀的是同一份結果，探索與執行不會不一致。
+
+| 策略 | 意義 |
+| --- | --- |
+| `native` | 使用 Target 本身的工具 |
+| `shellFallback` | 以 Target 具備的基本命令組出等效做法 |
+| `hostEmulated` | 經基本命令取回資料，由 PC 完成（有位元組上限） |
+| `unsupported` | 無法提供；`reason` 說明缺少什麼 |
+
+### 最低需求（primitive floor）
+
+核心只要求：POSIX `sh`（含 `printf` 可輸出 `\000`、`test`／`[`、`cd`、`command -v`、glob、函式與 `$((…))`），`cat`、`ls`（`-lnd`）、`wc`、`mv`、`rm`、`mkdir`。其他工具都是選用並可替代：
+
+| 操作 | native | shellFallback | hostEmulated | 無替代時 |
+| --- | --- | --- | --- | --- |
+| `files.stat` | `stat -c`（GNU／BusyBox）或 `stat -f`（BSD） | `ls -lnid` + 型別測試 + `date -r`（實測可用時）+ `readlink` + `sha256sum`／`md5sum` | 同左，但檔案雜湊在 PC 端計算 | `ls -lnd` 無法解析 |
+| `files.chmod`、`files.install` | `chmod`／`mv` + native stat | `chmod`／`mv` + stat 替代 | 同左 | 缺少 `chmod`／`mv` |
+| `files.search`（name） | `find -name` | glob 遞迴走訪 | — | — |
+| `files.search`（content） | `find` + `grep -F` | glob 走訪 + `grep -F` | glob 走訪 + `cat`，PC 端字面搜尋 | — |
+| `files.chunk` | `dd` | `tail -c +N \| head -c` | — | 缺少 `dd` 與 `tail`／`head` |
+| `files.read`、`files.download` | `head -c` | `wc -c` 檢查 + `cat` | — | — |
+| `files.write` | `cp -p` 保留屬性 | `chmod` 僅保留權限位元 | — | 缺少 `cp` 且無法 chmod |
+| `files.remove` | `rm`、`rmdir` | — | — | 缺少 `rmdir`（空資料夾刪除需要） |
+
+檔案傳輸另需 `chmod`（目前沒有替代）。新增替代做法 = 在 `RULES` 加一個 candidate 函式、在執行端依 `Resolution::method` 加一個分支，並在 `crates/core/tests/substitution.rs` 的工具組合表加上預期策略。
+
+### 各替代的精度與限制
+
+- **stat 替代**：一次只處理一個路徑；只解析 `ls -lnd[i]` 開頭的欄位（inode、權限、連結數、UID、GID、大小），檔名絕不從 `ls` 輸出取得，因此空白、換行、開頭 `-`、Unicode 都安全。型別由 `[ -L ]`、`[ -d ]`、`[ -f ]` 判斷，不跟隨符號連結。`modified` 只有秒（`date -r`）；無法取得時省略並標示 `precision.modified: "unknown"`。裝置檔不回報大小（`precision.size: "unknown"`）；沒有 `readlink` 時連結目標標示 unknown。輸出包含 `strategy` 與 `precision`。
+- **簽章安全**：文字儲存的衝突偵測使用內容 SHA-256（PC 端計算），不依賴任何 Target 工具或 metadata。stat 替代只有秒級時間，因此一般檔案的簽章加入內容雜湊（Target 的 `sha256sum`／`md5sum`，或 PC 端 SHA-256；Local／SSH 上限 1 MiB、Serial 64 KiB），符號連結加入目標字串雜湊——同秒、同大小、同 inode 的修改仍會被偵測。超過 PC 上限的檔案只有 metadata 簽章（`precision.signature: "metadata"`）：`files.install` 拒絕以此覆寫（請改為重新命名或略過）；傳輸則重新讀取來源比對內容；`files.chmod` 接受（只改權限，且仍比對 inode、大小、權限、擁有者、連結數與型別）。注意 Target 雜湊會讀取整個檔案，大型檔案的 stat 會較慢。
+- **名稱搜尋替代**：shell 函式遞迴展開 `*`、`.[!.]*`、`..?*`，不進入符號連結資料夾，最深 32 層，最多 2,000 筆，NUL 分隔；無權讀取的資料夾寫入 `warning`。
+- **內容搜尋（PC 端）**：在同一個命令中走訪並以 `cat` 取回一般檔案，每個檔案前後各附 `wc -c` 大小作為框架；大小不符（讀取期間被修改）即停止並標示 `budget.changed`，不會把內容算到別的檔案。預算：Local／SSH 每次 16 MiB、Serial 64 KiB（較慢的連線，於 capability `reason` 說明）；單檔上限 1 MiB；`budget` 輸入只能調低。用完時回傳部分結果並標示 `truncated: true`、`budget.exhausted: true`。不會取回無上限的目錄樹。
+- **chunk 替代**：`tail -c +N` 在部分 BusyBox 版本上會從頭讀取，大型檔案較慢。
+- **儲存替代**：沒有 `cp` 時以 `chmod` 套用原檔權限位元；擁有者與時間不保留（`owner-not-preserved`、`times-not-preserved`）。
+
+### BusyBox／GNU 與 macOS（BSD）差異
+
+- `stat`：GNU／BusyBox 使用 `-c`，BSD 使用 `-f`；探測時兩種都實際執行並驗證欄位，GNU 的 `stat -f` 是檔案系統資訊，因此先試 `-c`。BusyBox 可能未編入 `stat` 格式功能，此時改用 `ls` 替代。
+- `ls -lnd`：BSD 在權限字串後附加 `@`（延伸屬性）或 `+`（ACL），解析只取前 10 個字元；BSD 的裝置檔顯示 `0x…`，BusyBox／GNU 顯示 `major, minor`，兩者都視為大小未知。
+- `date -r FILE`：GNU、BusyBox 與新版 macOS 支援；舊版 BSD 的 `-r` 代表秒數，因此以實際輸出是否為數字判斷，不只看工具存在。GNU／BusyBox 的 `date -r` 會跟隨符號連結，故連結的 mtime 一律為 unknown。
+- `wc -c` 在 BSD 會補空白；腳本以 `$((n+0))` 正規化。
+- 測試：`crates/core/tests/substitution.rs` 以本機 shell 搭配只含特定工具符號連結的 PATH 模擬 Full、OpenWrt、Minimal 與 Floor 工具組合，同一套契約在每種組合執行並檢查回報的策略。在 macOS 上執行時 `ls`／`date`／`stat` 是 BSD 版本；真實 OpenWrt（BusyBox）則以 QEMU 驗證。
 
 ## Transport
 

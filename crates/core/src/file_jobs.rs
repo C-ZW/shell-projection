@@ -192,7 +192,12 @@ pub fn transfer(
                         return Err("無法找到可用名稱".into());
                     }
                 }
-                "overwrite" if existing["type"] == "file" => {}
+                "overwrite" if existing["type"] == "file" => {
+                    // Fail before copying: install would refuse this token anyway.
+                    if crate::substitute::weak_signature(&existing["signature"]) {
+                        return Err(crate::substitute::WEAK_OVERWRITE.into());
+                    }
+                }
                 _ => return Err("CONFLICT: 目的項目已存在；資料夾請選擇重新命名或略過".into()),
             }
         }
@@ -265,8 +270,12 @@ pub fn transfer(
                 progress(
                     json!({"path":item.path,"bytes":bytes_done,"total":total,"phase":"verifying"}),
                 );
+                // A metadata-only fallback signature cannot see same-second,
+                // same-size edits; re-read the source so the copy stays content-verified.
                 if stat(source, &item.path)?["signature"] != item.metadata["signature"]
                     || hash(destination, &path, size, check)? != expected
+                    || (crate::substitute::weak_signature(&item.metadata["signature"])
+                        && hash(source, &item.path, size, check)? != expected)
                 {
                     return Err("CONFLICT: 傳輸驗證失敗，來源保留".into());
                 }

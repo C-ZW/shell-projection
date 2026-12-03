@@ -246,11 +246,13 @@ See the [driver reference](docs/drivers.md) for routing examples and operation c
 | Text saving with content verification | Supported | Supported | Supported; baud-rate dependent |
 | Create folders, rename, remove | Supported | Supported | Supported |
 | Chunked file/folder transfers | Supported | Supported | Supported; baud-rate dependent |
-| Folder-scoped filename/content search | `find` / `grep` | Requires `find` / `grep` | Depends on available tools and throughput |
-| File metadata / permissions | Supported | Requires `stat` / `chmod` | Requires `stat` / `chmod` |
+| Folder-scoped filename/content search | `find` / `grep` | `find` / `grep`; without them a shell glob walk and PC-side content search (16 MiB budget) | Same substitutes; PC-side content search limited to 64 KiB |
+| File metadata / permissions | Supported | `stat` / `chmod`; without `stat`, `ls -lnd` + content-hash signatures | Same; verified on OpenWrt 25.12 (no `stat`) |
 | Command execution | Supported | Supported | Supported (staged; no line-length limit) |
 | Process listing and SIGTERM | macOS `ps` | Linux `/proc` | Linux `/proc` |
 | Interactive terminal | Use the program launcher | Separate SSH PTY | Login mode; mutually exclusive with GUI mode |
+
+When a target lacks a tool, the PC compensates instead of reporting the operation unsupported. Each operation is resolved once per connection to `native`, `shellFallback`, `hostEmulated` or `unsupported`, and the capability report shows which one is used, with its precision (for example, mtime to the second). The minimum target is a POSIX `sh` with `printf`, `test`, `cd` and globs, plus `cat`, `ls`, `wc`, `mv`, `rm` and `mkdir`; see [drivers](docs/drivers.md#能力替代capability-substitution).
 
 This table describes implemented paths, not certification for every device. Available shell utilities, permissions, filesystem behavior, and serial performance vary by target.
 

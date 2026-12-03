@@ -23,6 +23,10 @@ assert.equal(translate('Serial 命令逾時，已中斷命令'), 'The serial com
 assert.equal(translate('Serial 逾時或中斷，結果未知；已關閉連線：serial link closed'), 'Serial communication timed out or was interrupted. The connection was closed; the result is unknown.\nOriginal diagnostic: serial link closed');
 assert.equal(translate('port 數值無效'), 'Invalid numeric value for port.');
 assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.search。內容搜尋需要 grep'), 'UNSUPPORTED_OPERATION: This device does not support files.search. Content search requires grep on the device.');
+assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.chunk。缺少 dd，且缺少 tail 或 head'), 'UNSUPPORTED_OPERATION: This device does not support files.chunk. The device has no dd, and lacks tail or head.');
+assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.chmod。缺少必要工具 chmod'), 'UNSUPPORTED_OPERATION: This device does not support files.chmod. The device lacks the required tool chmod.');
+assert.equal(translate('裝置缺少 grep；內容搜尋改由 PC 進行。Serial 連線較慢，每次最多讀取 64 KiB'), 'The device has no grep; content search runs on the PC. The serial link is slow, so at most 64 KiB is read per search.');
+assert.equal(translate('UNSUPPORTED_OPERATION: 無法以內容驗證目的檔案是否已變更（裝置缺少雜湊工具且檔案超過 PC 端雜湊上限）；請改用重新命名或略過'), 'UNSUPPORTED_OPERATION: Cannot verify by content whether the destination file changed (the device has no hashing tool and the file exceeds the PC-side hashing limit). Choose rename or skip instead.');
 const filename = '/tmp/中文.txt';
 const unusualPath = '/tmp/中文.txt\n檔案已被其他程序修改。請重新開啟並合併变更後再儲存。';
 assert.equal(translate(`UNSUPPORTED_OPERATION: 無法傳輸符號連結或特殊檔案：${unusualPath}`), `UNSUPPORTED_OPERATION: Symbolic links and special files cannot be transferred: ${unusualPath}`, 'a captured path must not be recursively translated');
