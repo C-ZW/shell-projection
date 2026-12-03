@@ -12,6 +12,7 @@ Works unchanged on macOS and Linux (only the python3 standard library).
 import json
 import os
 import sys
+import termios
 import time
 import tty
 
@@ -21,7 +22,9 @@ PROMPT = b"root@OpenWrt"
 def main():
     path, timeout, bootlog, commands = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4].split(",")
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    tty.setraw(fd)
+    # TCSANOW: the default TCSAFLUSH waits for pending output to drain, and once
+    # hung for minutes in tcsetattr on a fresh QEMU pty under heavy host load.
+    tty.setraw(fd, termios.TCSANOW)
     log = bytearray()
 
     def pump(seconds):
