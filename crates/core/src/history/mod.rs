@@ -232,7 +232,32 @@ impl DeviceLock {
         }
         Ok(Self(file))
     }
+    /// Shared lock for readers, so a read never observes a prune half-way
+    /// (a manifest still listed while its blob is already removed). `None`
+    /// when the device has no history directory yet; nothing is created.
+    fn shared(directory: &Path) -> Result<Option<Self>> {
+        let file = match fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(directory.join(".lock"))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io(e)),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
+                return Err(io(std::io::Error::last_os_error()));
+            }
+        }
+        Ok(Some(Self(file)))
+    }
 }
+/// A manifest refers to content that is no longer stored.
+const BLOB_GONE: &str = "CONFLICT: history store: the content of this version is no longer stored (pruned or removed); list the versions again";
 
 pub struct History {
     root: PathBuf,
@@ -318,16 +343,45 @@ impl History {
                 .device_dir(device)
                 .is_ok_and(|d| Self::blob_path(&d, sha).is_file())
     }
+    /// Stored content by sha256. A missing blob is a `CONFLICT` (pruned
+    /// between listing and reading); a corrupt one is an error, never wrong
+    /// content.
     pub fn blob(&self, device: &str, sha: &str) -> Result<Vec<u8>> {
         if !valid_sha(sha) {
             return Err("INVALID_REQUEST: invalid sha256".into());
         }
-        let bytes = fs::read(Self::blob_path(&self.device_dir(device)?, sha))
-            .map_err(|_| "history store: content blob is missing")?;
+        let directory = self.device_dir(device)?;
+        let _lock = DeviceLock::shared(&directory)?;
+        Self::read_blob(&directory, sha)
+    }
+    fn read_blob(directory: &Path, sha: &str) -> Result<Vec<u8>> {
+        let bytes = match fs::read(Self::blob_path(directory, sha)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(BLOB_GONE.into()),
+            Err(e) => return Err(io(e)),
+        };
         if sha256(&bytes) != sha {
             return Err("history store: content blob is corrupt".into());
         }
         Ok(bytes)
+    }
+    /// One version and its stored content, read under one lock so pruning by
+    /// another process cannot remove the content in between.
+    pub fn version_content(&self, device: &str, id: &str) -> Result<(Version, Option<Vec<u8>>)> {
+        if !valid_id(id, 'v') {
+            return Err("INVALID_REQUEST: invalid version id".into());
+        }
+        let directory = self.device_dir(device)?;
+        let _lock = DeviceLock::shared(&directory)?;
+        let version = Self::read_version(&directory, id)?;
+        let content = match (&version.state, &version.sha256) {
+            (State::Present, Some(sha)) if valid_sha(sha) => {
+                Some(Self::read_blob(&directory, sha)?)
+            }
+            (State::Present, _) => return Err("history store: version has no content".into()),
+            _ => None,
+        };
+        Ok((version, content))
     }
     fn put_blob(directory: &Path, bytes: &[u8]) -> Result<String> {
         let sha = sha256(bytes);
@@ -501,7 +555,9 @@ impl History {
     }
 
     pub fn versions(&self, device: &str) -> Result<Vec<Version>> {
-        Self::load_versions(&self.device_dir(device)?)
+        let directory = self.device_dir(device)?;
+        let _lock = DeviceLock::shared(&directory)?;
+        Self::load_versions(&directory)
     }
     fn load_versions(directory: &Path) -> Result<Vec<Version>> {
         let mut versions = Vec::new();
@@ -530,13 +586,26 @@ impl History {
         if !valid_id(id, 'v') {
             return Err("INVALID_REQUEST: invalid version id".into());
         }
-        let bytes = fs::read(
-            self.device_dir(device)?
-                .join("versions")
-                .join(format!("{id}.json")),
-        )
-        .map_err(|_| "INVALID_REQUEST: unknown history version for this device")?;
+        let directory = self.device_dir(device)?;
+        let _lock = DeviceLock::shared(&directory)?;
+        Self::read_version(&directory, id)
+    }
+    fn read_version(directory: &Path, id: &str) -> Result<Version> {
+        let bytes = fs::read(directory.join("versions").join(format!("{id}.json")))
+            .map_err(|_| "INVALID_REQUEST: unknown history version for this device")?;
         serde_json::from_slice(&bytes).map_err(|_| "history store: corrupt version manifest".into())
+    }
+    /// Correct the recorded mode of a version after the fact (a restore whose
+    /// mode fix ran after the content was recorded).
+    pub(crate) fn set_mode(&self, device: &str, id: &str, mode: Option<String>) -> Result<()> {
+        let directory = self.device_dir(device)?;
+        let _lock = DeviceLock::acquire(&directory)?;
+        let mut version = Self::read_version(&directory, id)?;
+        if version.mode != mode {
+            version.mode = mode;
+            self.manifest(&directory, &version)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn save_snapshot(
@@ -558,7 +627,9 @@ impl History {
         self.prune(&directory, &[])
     }
     pub fn snapshots(&self, device: &str) -> Result<Vec<Snapshot>> {
-        Self::load_snapshots(&self.device_dir(device)?)
+        let directory = self.device_dir(device)?;
+        let _lock = DeviceLock::shared(&directory)?;
+        Self::load_snapshots(&directory)
     }
     fn load_snapshots(directory: &Path) -> Result<Vec<Snapshot>> {
         let mut snapshots = Vec::new();

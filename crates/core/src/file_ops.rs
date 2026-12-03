@@ -7,17 +7,56 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 pub const CHUNK: usize = 256 * 1024;
+/// `files.stat` input: a path string, or `{path, strong?}`.
+fn stat_input(input: &Value) -> Result<(String, bool)> {
+    if let Some(path) = input.as_str() {
+        return Ok((absolute_path(path)?, false));
+    }
+    let object = input
+        .as_object()
+        .ok_or("INVALID_REQUEST: files.stat needs a path or {path, strong}")?;
+    if let Some(key) = object.keys().find(|k| *k != "path" && *k != "strong") {
+        return Err(format!("INVALID_REQUEST: unknown files.stat field {key}"));
+    }
+    let strong = match object.get("strong") {
+        None | Some(Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or("INVALID_REQUEST: strong must be a boolean")?,
+    };
+    Ok((absolute_path(string_input(&object["path"])?)?, strong))
+}
 impl ShellTarget {
+    /// `files.stat`. Input is a path, or `{path, strong}`. A plain stat never
+    /// reads file content. `strong: true` asks for a signature that changes
+    /// with the content: on stat-less targets the signature then includes a
+    /// content digest (or stays metadata-only when none can be computed), and
+    /// regular files gain `sha256` when the device or the PC computed one.
     pub(crate) fn stat_file(&self, input: &Value) -> Result<Value> {
-        let path = absolute_path(string_input(input)?)?;
+        let (path, strong) = stat_input(input)?;
         let plan = self.plan("files.stat")?;
         let format = match plan.method.as_str() {
             "stat-bsd" => "stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc'",
             "stat-gnu" => "stat -c '%s %Y %Z %i %a %u %g|%y|%z'",
-            _ => return self.stat_ls(&path, &self.facts()?, &self.resolution("content.hash")?),
+            _ => {
+                return self.stat_ls(
+                    &path,
+                    &self.facts()?,
+                    &self.resolution("content.hash")?,
+                    strong,
+                );
+            }
         };
         let p = quote(&path);
-        let output = self.checked(&format!("if [ ! -e {p} ] && [ ! -L {p} ]; then printf absent; exit; fi; t=special; if [ -L {p} ]; then t=link; elif [ -d {p} ]; then t=directory; elif [ -f {p} ]; then t=file; fi; printf '%s\\n' \"$t\"; {format} {p} || exit; if [ -L {p} ]; then readlink {p}; fi"), ExecOptions::default())?;
+        // Native signatures are already strict; strong adds a device digest.
+        let digest = if strong && self.facts()?.has("sha256sum") {
+            format!(
+                "; if [ \"$t\" = file ] && [ -r {p} ]; then printf 'sha256:'; sha256sum < {p} || printf -- '-\\n'; fi"
+            )
+        } else {
+            String::new()
+        };
+        let output = self.checked(&format!("if [ ! -e {p} ] && [ ! -L {p} ]; then printf absent; exit; fi; t=special; if [ -L {p} ]; then t=link; elif [ -d {p} ]; then t=directory; elif [ -f {p} ]; then t=file; fi; printf '%s\\n' \"$t\"; {format} {p} || exit; if [ -L {p} ]; then readlink {p}; fi{digest}"), ExecOptions::default())?;
         let text = String::from_utf8(output).map_err(|_| "檔案資訊不是 UTF-8")?;
         if text == "absent" {
             return Ok(json!({"path":path,"exists":false}));
@@ -25,6 +64,16 @@ impl ShellTarget {
         let mut lines = text.splitn(3, '\n');
         let kind = lines.next().ok_or("缺少檔案類型")?;
         let signature = lines.next().ok_or("缺少檔案資訊")?;
+        let tail = lines.next().unwrap_or("");
+        let (link, sha256) = match tail.strip_prefix("sha256:") {
+            Some(d) if kind == "file" => (
+                "",
+                d.split_whitespace()
+                    .next()
+                    .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())),
+            ),
+            _ => (tail.trim_end_matches('\n'), None),
+        };
         // Keep public timestamps in seconds, but include subsecond mtime/ctime
         // in the opaque signature so equal-length edits within a second differ.
         let metadata = signature.split('|').next().ok_or("缺少檔案資訊")?;
@@ -33,9 +82,11 @@ impl ShellTarget {
             return Err("stat 格式不支援".into());
         }
         let size = values[0].parse::<u64>().map_err(|_| "檔案大小無效")?;
-        Ok(
-            json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":values[4],"uid":values[5],"gid":values[6],"signature":format!("{kind}:{signature}"),"link":lines.next().unwrap_or("").trim_end_matches('\n'),"strategy":"native","precision":{"modified":"seconds","signature":"native","size":"exact","link":"exact"}}),
-        )
+        let mut result = json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":values[4],"uid":values[5],"gid":values[6],"signature":format!("{kind}:{signature}"),"link":link,"strategy":"native","precision":{"modified":"seconds","signature":"native","size":"exact","link":"exact"}});
+        if let Some(sha256) = sha256 {
+            result["sha256"] = json!(sha256.to_ascii_lowercase());
+        }
+        Ok(result)
     }
     pub(crate) fn create_file(&self, input: Value) -> Result<Value> {
         let path = absolute_path(string_input(&input["path"])?)?;
@@ -62,7 +113,9 @@ impl ShellTarget {
         if mode.len() != 3 || !mode.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
             return Err("INVALID_REQUEST: 請輸入三位八進位權限，例如 644 或 755".into());
         }
-        let current = self.stat_file(&json!(path))?;
+        // chmod accepts metadata-only tokens; compare in the form supplied.
+        let strong = !crate::substitute::weak_signature(&input["signature"]);
+        let current = self.stat_file(&json!({"path":path,"strong":strong}))?;
         if current["signature"] != input["signature"]
             || current["type"] == "link"
             || current["exists"] != true
@@ -107,7 +160,8 @@ impl ShellTarget {
         if from == to || to == "/" {
             return Err("目的路徑無效".into());
         }
-        let target = self.stat_file(&json!(to))?;
+        let strong = !crate::substitute::weak_signature(&input["expected"]);
+        let target = self.stat_file(&json!({"path":to,"strong":strong}))?;
         if input["expected"].is_null() {
             if target["exists"] == true {
                 return Err("CONFLICT: 目的項目已存在".into());
@@ -116,6 +170,11 @@ impl ShellTarget {
             return Err("CONFLICT: 目的項目已變更或不是一般檔案".into());
         } else if crate::substitute::weak_signature(&input["expected"]) {
             // Overwriting must not rely on a metadata-only fallback signature.
+            // Say so precisely when a strong signature was available.
+            let strong = self.stat_file(&json!({"path":to,"strong":true}))?;
+            if !crate::substitute::weak_signature(&strong["signature"]) {
+                return Err("INVALID_REQUEST: expected is a metadata-only signature; obtain it with files.stat {path, strong: true} before overwriting".into());
+            }
             return Err(crate::substitute::WEAK_OVERWRITE.into());
         }
         let f = quote(&from);
@@ -179,13 +238,18 @@ impl ShellTarget {
                 let limit = crate::capability::content_search_budget(self.kind == "serial");
                 let limit = budget.map_or(limit, |b| (b as usize).min(limit));
                 let found = self.host_content_search(&root, query, recursive, limit)?;
-                extra["budget"] = json!({"limitBytes":limit,"scannedBytes":found.scanned,"skippedLarge":found.skipped_large,"skippedUnreadable":found.skipped_unreadable,"exhausted":found.exhausted,"changed":found.changed});
+                extra["budget"] = json!({"limitBytes":limit,"scannedBytes":found.scanned,"skippedLarge":found.skipped_large,"skippedBudget":found.skipped_budget,"skippedUnreadable":found.skipped_unreadable,"exhausted":found.exhausted,"changed":found.changed});
                 let mut stdout = Vec::new();
                 for name in &found.matches {
                     stdout.extend_from_slice(name.as_bytes());
                     stdout.push(0);
                 }
-                let partial = found.exhausted || found.changed;
+                // Any file left unsearched makes the result incomplete.
+                let partial = found.exhausted
+                    || found.changed
+                    || found.walk_cut
+                    || found.skipped_large > 0
+                    || found.skipped_budget > 0;
                 return self.search_result(
                     &root,
                     query,
@@ -258,6 +322,12 @@ impl ShellTarget {
         let mut truncated = partial;
         for relative in text.split_terminator('\0') {
             if relative == "." {
+                continue;
+            }
+            if relative == crate::substitute::WALK_DEPTH_MARKER
+                || relative == crate::substitute::WALK_LIMIT_MARKER
+            {
+                truncated = true;
                 continue;
             }
             let relative = relative

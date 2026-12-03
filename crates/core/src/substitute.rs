@@ -22,6 +22,27 @@ pub(crate) fn weak_signature(signature: &Value) -> bool {
         .is_some_and(|s| s.starts_with("file:ls ") && s.ends_with(METADATA_ONLY))
 }
 
+/// Validate a framed host read (`data N\n<bytes>\nend STATUS M\n`, with the
+/// leading `data ` already removed). The bytes count only when `cat`
+/// succeeded and the size before, the bytes read, the size after and the
+/// `ls` size all agree.
+fn framed_content(data: &[u8], ls_size: Option<u64>) -> Option<&[u8]> {
+    let (n, rest) = split_line(data)?;
+    let n: usize = std::str::from_utf8(n).ok()?.parse().ok()?;
+    let at = rest.windows(5).rposition(|w| w == b"\nend ")?;
+    let (content, trailer) = rest.split_at(at);
+    let trailer = std::str::from_utf8(&trailer[5..])
+        .ok()?
+        .strip_suffix('\n')?;
+    let (status, after) = trailer.split_once(' ')?;
+    let after: i64 = after.parse().ok()?;
+    (status == "0"
+        && content.len() == n
+        && after == n as i64
+        && ls_size.is_none_or(|s| s == n as u64))
+    .then_some(content)
+}
+
 fn split_line(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let n = data.iter().position(|b| *b == b'\n')?;
     Some((&data[..n], &data[n + 1..]))
@@ -30,8 +51,35 @@ fn split_line(data: &[u8]) -> Option<(&[u8], &[u8])> {
 impl ShellTarget {
     /// `stat` substitute: one path per command; `ls -lnd[i]` supplies mode,
     /// links, owner and size; shell tests supply the type; `date -r` the mtime
-    /// when it was proven to work; a content digest makes the signature strict.
-    pub(crate) fn stat_ls(&self, path: &str, facts: &Facts, hash: &Resolution) -> Result<Value> {
+    /// when it was proven to work. Only a `strong` stat reads file content
+    /// (device digest, or PC-side SHA-256 within the budget); a plain stat of
+    /// a regular file has a metadata-only signature, which never permits an
+    /// overwrite.
+    pub(crate) fn stat_ls(
+        &self,
+        path: &str,
+        facts: &Facts,
+        hash: &Resolution,
+        strong: bool,
+    ) -> Result<Value> {
+        let host = strong && hash.method == "host";
+        match self.stat_ls_once(path, facts, hash, strong, host) {
+            // E.g. the file grew past the output limit while it was read:
+            // keep the metadata and drop the digest instead of failing.
+            Err(error) if host => self
+                .stat_ls_once(path, facts, hash, false, false)
+                .map_err(|_| error),
+            other => other,
+        }
+    }
+    fn stat_ls_once(
+        &self,
+        path: &str,
+        facts: &Facts,
+        hash: &Resolution,
+        strong: bool,
+        host: bool,
+    ) -> Result<Value> {
         let p = quote(path);
         let ls = if facts.ls_inode == Some(true) {
             "ls -lnid"
@@ -48,7 +96,7 @@ impl ShellTarget {
         };
         let readable_file = format!("[ \"$t\" = file ] && [ -r {p} ]");
         let digest = match hash.method.as_str() {
-            tool @ ("sha256sum" | "md5sum") => {
+            tool @ ("sha256sum" | "md5sum") if strong => {
                 format!(
                     "if {readable_file}; then {tool} < {p} || printf -- '-\\n'; else printf -- '-\\n'; fi"
                 )
@@ -56,9 +104,11 @@ impl ShellTarget {
             _ => "printf -- '-\\n'".into(),
         };
         let budget = crate::capability::host_hash_budget(facts.serial);
-        let rest = if hash.method == "host" {
+        // Framed host read: size before, the bytes, cat's exit status and the
+        // size after. Any failure or mismatch leaves a metadata-only signature.
+        let rest = if host {
             format!(
-                "if {readable_file}; then n=$(wc -c < {p}) && [ \"$((n+0))\" -le {budget} ] && {{ printf 'data\\n'; cat {p}; }}; fi; "
+                "if {readable_file}; then n=$(wc -c < {p}) && n=$((n+0)) && [ \"$n\" -le {budget} ] && {{ printf 'data %s\\n' \"$n\"; cat {p}; s=$?; m=$(wc -c < {p}) || m=-1; printf '\\nend %s %s\\n' \"$s\" \"$((m+0))\"; }}; fi; "
             )
         } else {
             String::new()
@@ -74,7 +124,7 @@ impl ShellTarget {
         let output = self.checked(
             &script,
             ExecOptions {
-                max_bytes: budget + 64 * 1024,
+                max_bytes: if host { budget + 64 * 1024 } else { 64 * 1024 },
                 ..Default::default()
             },
         )?;
@@ -95,14 +145,20 @@ impl ShellTarget {
         let mtime = std::str::from_utf8(mtime)
             .ok()
             .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()));
-        let mut content_digest = std::str::from_utf8(digest)
+        let device_digest = std::str::from_utf8(digest)
             .ok()
             .and_then(|d| d.split_whitespace().next())
             .filter(|d| d.len() >= 32 && d.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|d| format!("{}:{d}", hash.method));
+            .map(str::to_owned);
+        let mut sha256 = device_digest.clone().filter(|_| hash.method == "sha256sum");
+        let mut content_digest = device_digest.map(|d| format!("{}:{d}", hash.method));
         let mut link = None;
-        if let Some(data) = rest.strip_prefix(b"data\n") {
-            content_digest = Some(format!("sha256:{:x}", Sha256::digest(data)));
+        if let Some(data) = rest.strip_prefix(b"data ") {
+            if let Some(bytes) = framed_content(data, ls.size) {
+                let digest = format!("{:x}", Sha256::digest(bytes));
+                content_digest = Some(format!("sha256:{digest}"));
+                sha256 = Some(digest);
+            }
         } else if let Some(target) = rest.strip_prefix(b"link\n") {
             let target = target.strip_suffix(b"\n").unwrap_or(target);
             content_digest = Some(format!("target:{:x}", Sha256::digest(target)));
@@ -142,6 +198,9 @@ impl ShellTarget {
         if let Some(mtime) = mtime {
             result["modified"] = json!(mtime);
         }
+        if let (Some(sha256), "file") = (sha256, kind) {
+            result["sha256"] = json!(sha256);
+        }
         if kind != "link" {
             result["link"] = json!("");
         } else if let Some(link) = link {
@@ -167,16 +226,35 @@ impl ShellTarget {
     }
 }
 
+/// Marker records in a walk's NUL-delimited output. Real records start with
+/// `./`, so they cannot collide. `!depth`: a directory at the depth limit was
+/// not entered. `!limit`: the result count or byte limit stopped the walk.
+pub(crate) const WALK_DEPTH_MARKER: &str = "!depth";
+pub(crate) const WALK_LIMIT_MARKER: &str = "!limit";
+/// Bytes of hit records a walk may print (the exec limit is 2 MiB).
+const WALK_HIT_BYTES: usize = 1536 * 1024;
+
 /// Recursive listing with shell globs only: no `find`, no symlink traversal,
 /// bounded depth, NUL-delimited `./relative` paths. `body` runs once per entry
-/// with `$f` set and may call `hit` to emit `$f`; output stops after 2001 hits.
+/// with `$f` set and may call `hit` to emit `$f`. At most 2000 hits (and
+/// [`WALK_HIT_BYTES`]) are printed; whenever a limit cuts the walk a marker
+/// record is printed so the result can be marked truncated.
+///
+/// Recursion state is safe without `local`: the depth lives in the
+/// function's own positional parameters, the loop list is expanded before
+/// the loop starts, and `$f` is not read after the recursive call returns.
 pub(crate) fn walk_command(root: &str, recursive: bool, body: &str) -> String {
     let r = quote(root);
     let depth = if recursive { WALK_DEPTH } else { 1 };
+    let at_limit = if recursive {
+        format!("elif [ \"$d\" = 0 ]; then d=1; printf '%s\\000' '{WALK_DEPTH_MARKER}'; ")
+    } else {
+        String::new()
+    };
     format!(
-        "[ -d {r} ] && [ ! -L {r} ] || exit 1; cd {r} || exit; c=0; hit() {{ c=$((c+1)); [ \"$c\" -le 2001 ] || exit 0; printf '%s\\000' \"$f\"; }}; \
+        "[ -d {r} ] && [ ! -L {r} ] || exit 1; cd {r} || exit; c=0; b=0; d=0; hit() {{ c=$((c+1)); b=$((b+${{#f}}+1)); if [ \"$c\" -gt 2000 ] || [ \"$b\" -gt {WALK_HIT_BYTES} ]; then printf '%s\\000' '{WALK_LIMIT_MARKER}'; exit 0; fi; printf '%s\\000' \"$f\"; }}; \
 walk() {{ for f in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; {body}; \
-if [ \"$2\" -gt 1 ] && [ -d \"$f\" ] && [ ! -L \"$f\" ]; then if [ -r \"$f\" ] && [ -x \"$f\" ]; then walk \"$f\" $(($2-1)); else printf 'permission denied: %s\\n' \"$f\" >&2; fi; fi; done; }}; walk . {depth}"
+if [ -d \"$f\" ] && [ ! -L \"$f\" ]; then if [ \"$2\" -gt 1 ]; then if [ -r \"$f\" ] && [ -x \"$f\" ]; then walk \"$f\" $(($2-1)); else printf 'permission denied: %s\\n' \"$f\" >&2; fi; {at_limit}fi; fi; done; }}; walk . {depth}"
     )
 }
 
@@ -196,6 +274,10 @@ pub(crate) struct HostSearch {
     pub scanned: u64,
     pub skipped_large: u64,
     pub skipped_unreadable: u64,
+    /// Files that did not fit the remaining byte budget.
+    pub skipped_budget: u64,
+    /// A walk limit (depth, record bytes) left part of the tree unvisited.
+    pub walk_cut: bool,
     pub exhausted: bool,
     pub changed: bool,
     pub stderr: String,
@@ -215,12 +297,17 @@ impl ShellTarget {
     ) -> Result<HostSearch> {
         let per_file = budget.min(crate::target::MAX_FILE);
         let body = format!(
-            "if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then if [ ! -r \"$f\" ]; then printf 'U%s\\000' \"$f\"; else s=$(wc -c < \"$f\") || s=-1; s=$((s+0)); \
-if [ \"$s\" -lt 0 ]; then printf 'U%s\\000' \"$f\"; elif [ \"$s\" -gt {per_file} ]; then printf 'B%s\\000' \"$f\"; \
-elif [ $((u+s)) -gt {budget} ]; then printf 'T\\000'; exit 0; \
+            "if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then if [ ! -r \"$f\" ]; then skip U; else s=$(wc -c < \"$f\") || s=-1; s=$((s+0)); \
+if [ \"$s\" -lt 0 ]; then skip U; elif [ \"$s\" -gt {per_file} ]; then skip B; \
+elif [ $((u+s)) -gt {budget} ]; then skip T; \
 else u=$((u+s)); printf 'F%s\\000%s\\n' \"$f\" \"$s\"; cat \"$f\"; e=$(wc -c < \"$f\"); printf '\\n%s\\n' \"$((e+0))\"; fi; fi; fi"
         );
-        let command = format!("u=0; {}", walk_command(root, recursive, &body));
+        // `skip TAG` reports a file that is not pulled; its records share the
+        // walk's byte limit so a huge tree cannot overflow the output.
+        let command = format!(
+            "u=0; skip() {{ b=$((b+${{#f}}+2)); if [ \"$b\" -gt {WALK_HIT_BYTES} ]; then printf '%s\\000' '{WALK_LIMIT_MARKER}'; exit 0; fi; printf '%s%s\\000' \"$1\" \"$f\"; }}; {}",
+            walk_command(root, recursive, &body)
+        );
         let result = self.transport.exec(
             &command,
             ExecOptions {
@@ -238,6 +325,8 @@ else u=$((u+s)); printf 'F%s\\000%s\\n' \"$f\" \"$s\"; cat \"$f\"; e=$(wc -c < \
             scanned: 0,
             skipped_large: 0,
             skipped_unreadable: 0,
+            skipped_budget: 0,
+            walk_cut: false,
             exhausted: false,
             changed: false,
             stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
@@ -253,10 +342,13 @@ else u=$((u+s)); printf 'F%s\\000%s\\n' \"$f\" \"$s\"; cat \"$f\"; e=$(wc -c < \
             let name = &rest[..end];
             data = &rest[end + 1..];
             match tag {
+                // Does not fit the remaining budget: skipped, later (smaller)
+                // files are still searched.
                 b'T' => {
                     search.exhausted = true;
-                    break;
+                    search.skipped_budget += 1;
                 }
+                b'!' => search.walk_cut = true,
                 b'U' => search.skipped_unreadable += 1,
                 b'B' => search.skipped_large += 1,
                 b'F' => {

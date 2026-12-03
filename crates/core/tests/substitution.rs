@@ -17,7 +17,7 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -31,6 +31,8 @@ enum Profile {
     Minimal,
     /// Only the primitive floor (plus chmod/rmdir/uname/id): no dd, head, tail, cp.
     Floor,
+    /// The floor without chmod: no cp and no chmod.
+    NoChmod,
 }
 const OPENWRT_MISSING: &[&str] = &["stat", "base64", "od", "cksum", "stty", "diff", "hostname"];
 const MINIMAL_MISSING: &[&str] = &["find", "grep", "sha256sum", "md5sum", "date"];
@@ -46,6 +48,7 @@ impl Profile {
                 !OPENWRT_MISSING.contains(&tool) && !MINIMAL_MISSING.contains(&tool)
             }
             Profile::Floor => FLOOR.contains(&tool),
+            Profile::NoChmod => FLOOR.contains(&tool) && tool != "chmod",
         }
     }
 }
@@ -54,6 +57,7 @@ impl Profile {
 struct ProfileTransport {
     local: LocalTransport,
     path: String,
+    log: Arc<Mutex<Vec<String>>>,
 }
 impl Transport for ProfileTransport {
     fn exec(
@@ -61,6 +65,7 @@ impl Transport for ProfileTransport {
         command: &str,
         options: ExecOptions,
     ) -> shell_projection_core::Result<CommandOutput> {
+        self.log.lock().unwrap().push(command.to_owned());
         self.local.exec(
             &format!("PATH={}; export PATH\n{command}", quote(&self.path)),
             options,
@@ -79,9 +84,14 @@ struct Device {
     info: Value,
     caps: Value,
     dir: PathBuf,
+    log: Arc<Mutex<Vec<String>>>,
     _tmp: tempfile::TempDir,
 }
 fn device(profile: Profile, kind: &str) -> Device {
+    device_with(profile, kind, &[])
+}
+/// Like [`device`], with some tools replaced by shell scripts.
+fn device_with(profile: Profile, kind: &str, scripts: &[(&str, &str)]) -> Device {
     let tmp = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();
     let bin = dir.join(".bin");
@@ -94,8 +104,14 @@ fn device(profile: Profile, kind: &str) -> Device {
             }
         }
     }
+    for (name, script) in scripts {
+        let _ = fs::remove_file(bin.join(name));
+        fs::write(bin.join(name), script).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let work = dir.join("work");
     fs::create_dir(&work).unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
     let platform = if cfg!(target_os = "macos") {
         Platform::Mac
     } else {
@@ -105,6 +121,7 @@ fn device(profile: Profile, kind: &str) -> Device {
         Arc::new(ProfileTransport {
             local: LocalTransport::new(silent_events()),
             path: bin.to_string_lossy().into_owned(),
+            log: log.clone(),
         }),
         platform,
         kind,
@@ -122,6 +139,7 @@ fn device(profile: Profile, kind: &str) -> Device {
         info,
         caps,
         dir: work,
+        log,
         _tmp: tmp,
     }
 }
@@ -139,6 +157,15 @@ impl Device {
         self.driver
             .read
             .invoke(R::Stat, json!(s(p)))
+            .unwrap()
+            .json()
+            .unwrap()
+    }
+    /// `files.stat` asking for a content-strength signature.
+    fn stat_strong(&self, p: &Path) -> Value {
+        self.driver
+            .read
+            .invoke(R::Stat, json!({"path":s(p),"strong":true}))
             .unwrap()
             .json()
             .unwrap()
@@ -204,10 +231,23 @@ fn expected(profile: Profile) -> Vec<(&'static str, &'static str)> {
             "shellFallback",
             "shellFallback",
         ),
+        NoChmod => (
+            "hostEmulated",
+            "shellFallback",
+            "hostEmulated",
+            "unsupported",
+            "shellFallback",
+            "unsupported",
+        ),
+    };
+    let chmod = if profile == NoChmod {
+        "unsupported"
+    } else {
+        stat
     };
     vec![
         ("files.stat", stat),
-        ("files.chmod", stat),
+        ("files.chmod", chmod),
         ("files.install", stat),
         ("files.search", search),
         ("files.chunk", chunk),
@@ -340,8 +380,13 @@ fn contract(profile: Profile) {
         "unknown" => assert!(st.get("modified").is_none(), "unknown stays unknown"),
         other => panic!("{other}"),
     }
+    // A plain stat never reads content on fallback targets; strong does.
+    if d.strategy("files.stat") != "native" {
+        assert_eq!(st["precision"]["signature"], "metadata", "{profile:?}");
+    }
     assert_ne!(
-        st["precision"]["signature"], "metadata",
+        d.stat_strong(&file)["precision"]["signature"],
+        "metadata",
         "small files get strict signatures"
     );
     let dir = d.stat(&w);
@@ -378,7 +423,7 @@ fn contract(profile: Profile) {
         .unwrap()
         .set_modified(second)
         .unwrap();
-    let before = d.stat(&same);
+    let before = d.stat_strong(&same);
     fs::write(&same, "bbbb").unwrap();
     fs::File::options()
         .write(true)
@@ -386,7 +431,7 @@ fn contract(profile: Profile) {
         .unwrap()
         .set_modified(second)
         .unwrap();
-    let after = d.stat(&same);
+    let after = d.stat_strong(&same);
     assert_ne!(before["signature"], after["signature"], "{profile:?}");
 
     // chmod + verify; a stale signature is refused.
@@ -678,7 +723,7 @@ fn serial_minimal_budgets_and_weak_signatures_stay_strict() {
     // Small files still get content signatures and can be replaced.
     let small = w.join("small");
     fs::write(&small, "old").unwrap();
-    let st = d.stat(&small);
+    let st = d.stat_strong(&small);
     assert_eq!(st["precision"]["signature"], "content");
     d.driver
         .write
@@ -688,4 +733,217 @@ fn serial_minimal_budgets_and_weak_signatures_stay_strict() {
         )
         .unwrap();
     assert_eq!(fs::read_to_string(&small).unwrap(), "new");
+}
+
+/// Without cp and chmod, files.write is unavailable, but create and append
+/// only need cat and wc and must stay visible and usable.
+#[test]
+fn create_and_append_stay_available_without_cp_and_chmod() {
+    let d = device(Profile::NoChmod, "local");
+    eprintln!(
+        "{}",
+        serde_json::to_string_pretty(&d.caps["strategies"]).unwrap()
+    );
+    for (op, strategy) in expected(Profile::NoChmod) {
+        let reported = if op == "search.content" {
+            d.caps["operations"]["files.search"]["modes"]["content"]["strategy"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        } else {
+            d.strategy(op)
+        };
+        assert_eq!(reported, strategy, "{op}");
+        if op == "search.content" {
+            continue;
+        }
+        assert_eq!(
+            d.caps["operations"][op]["supported"],
+            strategy != "unsupported",
+            "{op}: {}",
+            d.caps["operations"][op]
+        );
+    }
+    let path = d.dir.join("made");
+    d.driver
+        .write
+        .invoke(W::Create, json!({"path":s(&path),"content":"one"}))
+        .unwrap();
+    d.driver
+        .write
+        .invoke(
+            W::Append,
+            json!({"path":s(&path),"offset":3,"data":STANDARD.encode(" two")}),
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one two");
+}
+
+/// A plain stat on a stat-less target reports metadata only and never reads
+/// the file; a strong stat adds the content digest.
+#[test]
+fn plain_stat_does_not_hash_content() {
+    for profile in [Profile::OpenWrt, Profile::Minimal] {
+        let d = device(profile, "local");
+        let file = d.dir.join("data");
+        fs::write(&file, vec![b'z'; 4096]).unwrap();
+        d.log.lock().unwrap().clear();
+        let plain = d.stat(&file);
+        let commands = d.log.lock().unwrap().join("\n");
+        assert!(
+            !commands.contains("sha256sum")
+                && !commands.contains("md5sum")
+                && !commands.contains("cat "),
+            "{profile:?}: {commands}"
+        );
+        assert_eq!(plain["precision"]["signature"], "metadata", "{profile:?}");
+        let strong = d.stat_strong(&file);
+        assert_eq!(strong["precision"]["signature"], "content", "{profile:?}");
+        assert_eq!(strong["size"], plain["size"]);
+        // A metadata-only token still allows chmod, but never an overwrite.
+        let staged = d.dir.join("staged");
+        d.driver
+            .write
+            .invoke(W::Create, json!({"path":s(&staged),"content":"new"}))
+            .unwrap();
+        let refused = d
+            .driver
+            .write
+            .invoke(
+                W::Install,
+                json!({"from":s(&staged),"to":s(&file),"expected":plain["signature"]}),
+            )
+            .unwrap_err();
+        assert!(
+            refused.starts_with("INVALID_REQUEST:") && refused.contains("strong"),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), vec![b'z'; 4096]);
+        d.driver
+            .write
+            .invoke(
+                W::Install,
+                json!({"from":s(&staged),"to":s(&file),"expected":strong["signature"]}),
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        let st = d.stat(&file);
+        d.driver
+            .write
+            .invoke(
+                W::Chmod,
+                json!({"path":s(&file),"mode":"640","signature":st["signature"]}),
+            )
+            .unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o640);
+    }
+}
+
+/// Host-side hashing must not sign a short, failed or overlong read as the
+/// full content; it downgrades to a metadata-only signature instead.
+#[test]
+fn host_hash_downgrades_on_failed_or_inconsistent_reads() {
+    let cat = "#!/bin/sh\ncase \"$1\" in\n*partial*) /bin/cat \"$1\" | /usr/bin/head -c 10; exit 1;;\n*longer*) /bin/cat \"$1\"; printf xx;;\n*grows*) /bin/cat \"$1\"; /usr/bin/head -c 3000000 /dev/zero;;\n*) exec /bin/cat \"$@\";;\nesac\n";
+    let d = device_with(Profile::Minimal, "local", &[("cat", cat)]);
+    assert_eq!(d.strategy("files.stat"), "hostEmulated");
+    let ok = d.dir.join("ok");
+    fs::write(&ok, vec![b'o'; 100]).unwrap();
+    assert_eq!(d.stat_strong(&ok)["precision"]["signature"], "content");
+    for name in ["partial", "longer", "grows"] {
+        let path = d.dir.join(name);
+        fs::write(&path, vec![b'p'; 100]).unwrap();
+        let st = d
+            .driver
+            .read
+            .invoke(R::Stat, json!({"path":s(&path),"strong":true}))
+            .and_then(|o| o.json())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(st["precision"]["signature"], "metadata", "{name}: {st}");
+        assert_eq!(st["size"], 100, "{name}");
+        assert!(
+            st["signature"].as_str().unwrap().ends_with("|metadata"),
+            "{name}"
+        );
+    }
+}
+
+/// Glob walks report truncation when the depth limit cut the walk, and stay
+/// correct for names with spaces, newlines and glob characters at any depth.
+#[test]
+fn glob_walk_reports_depth_truncation_and_handles_odd_names() {
+    let d = device(Profile::Minimal, "local");
+    assert_eq!(d.strategy("files.search"), "shellFallback");
+    let names = [
+        "a b",
+        "*",
+        "[x]",
+        "new\nline",
+        "-d",
+        "q'uote",
+        "?",
+        ".hidden",
+    ];
+    let mut dir = d.dir.join("deep");
+    let mut relative = vec!["deep".to_string()];
+    let mut shallow = None;
+    for level in 0..40 {
+        let name = names[level % names.len()];
+        dir = dir.join(name);
+        relative.push(name.into());
+        fs::create_dir_all(&dir).unwrap();
+        // A sibling glob-looking file that must not be confused with the directory.
+        fs::write(dir.join("*.txt"), "plain\n").unwrap();
+        if level == 6 {
+            fs::write(dir.join("needle shallow"), "needle\n").unwrap();
+            shallow = Some(format!("{}/needle shallow", relative.join("/")));
+        }
+    }
+    fs::write(dir.join("needle deep"), "needle\n").unwrap();
+    let found = d.search(&d.dir, "needle", "name", json!({}));
+    assert_eq!(names_of(&found), vec![shallow.clone().unwrap()]);
+    assert_eq!(found["truncated"], true, "depth limit must be reported");
+    let found = d.search(&d.dir, "needle", "content", json!({}));
+    assert!(names_of(&found).contains(&shallow.unwrap()), "{found}");
+    assert_eq!(found["truncated"], true, "depth limit must be reported");
+    // A tree within the limit is complete.
+    let flat = d.search(
+        &d.dir.join("deep").join("a b"),
+        "needle",
+        "name",
+        json!({"recursive":false}),
+    );
+    assert_eq!(flat["truncated"], false);
+}
+fn names_of(result: &Value) -> Vec<String> {
+    names(result)
+}
+
+/// Host content search skips files that do not fit (per file or in the
+/// remaining budget), keeps searching, and marks the result incomplete.
+#[test]
+fn host_content_search_skips_oversized_files_and_continues() {
+    let d = device(Profile::Minimal, "local");
+    let w = d.dir.clone();
+    fs::write(w.join("a"), vec![b'x'; 30]).unwrap();
+    fs::write(w.join("b"), format!("needle{}", "y".repeat(24))).unwrap();
+    fs::write(w.join("c"), "needle!\n").unwrap();
+    let found = d.search(&w, "needle", "content", json!({"budget":40}));
+    assert_eq!(names(&found), vec!["c"], "{found}");
+    assert_eq!(found["truncated"], true);
+    assert_eq!(found["budget"]["skippedBudget"], 1, "{found}");
+    assert!(found["budget"]["scannedBytes"].as_u64().unwrap() <= 40);
+
+    let big = w.join("big");
+    fs::create_dir(&big).unwrap();
+    let mut huge = b"needle".to_vec();
+    huge.resize(1024 * 1024 + 10, b'h');
+    fs::write(big.join("a-huge"), huge).unwrap();
+    fs::write(big.join("z-small"), "needle\n").unwrap();
+    let found = d.search(&big, "needle", "content", json!({}));
+    assert_eq!(names(&found), vec!["z-small"], "{found}");
+    assert_eq!(found["budget"]["skippedLarge"], 1);
+    assert_eq!(
+        found["truncated"], true,
+        "skipped files make the result incomplete"
+    );
 }

@@ -181,6 +181,8 @@ impl crate::target::Driver {
                 ("content".to_string(), content.into()),
             ]));
         }
+        // Shell targets decide per operation through their resolved strategy;
+        // the coarse `writable` flag only gates implementations without one.
         if info["writable"] == false {
             for op in [
                 "files.write",
@@ -189,6 +191,9 @@ impl crate::target::Driver {
                 "files.install",
                 "files.chmod",
             ] {
+                if strategies.contains_key(op) {
+                    continue;
+                }
                 operations.insert(
                     op.into(),
                     Capability::unavailable("此連線未提供檔案寫入能力"),

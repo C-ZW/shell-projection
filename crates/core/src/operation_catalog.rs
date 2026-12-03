@@ -71,7 +71,7 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         &["path", "content", "version", "bytes"],
     );
     let stat = output(
-        json!({"path":path,"exists":{"type":"boolean"},"type":{"enum":["file","directory","link","special"]},"size":{"type":"integer","minimum":0},"mode":string,"modified":string,"signature":token,"uid":string,"gid":string,"link":string,"strategy":{"enum":["native","shellFallback","hostEmulated"]},"precision":{"type":"object","description":"modified: seconds|unknown; signature: native|content|metadata; size and link: exact|unknown. Unknown fields are omitted, never invented."}}),
+        json!({"path":path,"exists":{"type":"boolean"},"type":{"enum":["file","directory","link","special"]},"size":{"type":"integer","minimum":0},"mode":string,"modified":string,"signature":token,"sha256":{"type":"string","description":"Content SHA-256; only from a strong stat of a regular file, when computable."},"uid":string,"gid":string,"link":string,"strategy":{"enum":["native","shellFallback","hostEmulated"]},"precision":{"type":"object","description":"modified: seconds|unknown; signature: native|content|metadata; size and link: exact|unknown. Unknown fields are omitted, never invented."}}),
         &["path", "exists"],
     );
     let entry = output(
@@ -106,8 +106,8 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "files.stat",
             Read,
-            "Inspect one path, including existence and an opaque metadata signature. Does not follow symbolic links.",
-            path.clone(),
+            "Inspect one path, including existence and an opaque metadata signature. Does not follow symbolic links. Pass {path, strong: true} for a signature that changes with the content (needed for files.install over an existing file); on targets without stat this reads or hashes the file, so plain stats skip it and report precision.signature \"metadata\". Strong stats of regular files include sha256 when it could be computed.",
+            json!({"oneOf":[path.clone(),object(json!({"path":path,"strong":{"type":"boolean","default":false}}),&["path"])]}),
             stat.clone(),
             json!("/tmp/example.txt"),
         ),
@@ -304,7 +304,7 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "files.install",
             Write,
-            "Low-level transfer primitive: install a staged path using an expected destination signature, or null if absent. Prefer files_transfer.",
+            "Low-level transfer primitive: install a staged path using an expected destination signature from files.stat with strong: true, or null if absent. Metadata-only signatures are refused for overwrites. Prefer files_transfer.",
             object(
                 json!({"from":path,"to":path,"expected":{"type":["string","null"]}}),
                 &["from", "to", "expected"],

@@ -65,7 +65,7 @@ Labels, authentication methods and secrets are not part of the id, so history su
 | `snapshotMaxFiles` | 2000 | Default and upper limit for files per snapshot |
 | `snapshotMaxBytes` | 16 MiB | Default and upper limit for bytes per snapshot |
 
-When either per-device limit is exceeded, unreferenced blobs are removed first, then the oldest versions, until both limits hold. The versions of the write being recorded, and `pending` versions younger than one hour, are never pruned. Snapshots are never pruned automatically; their blobs count toward `maxDeviceBytes`, so large snapshots reduce how much version history is retained.
+Readers (`history.versions`, `history.get`, blob reads) take the per-device lock in shared mode, so they never see a prune half-way; `history.get` reads the manifest and its content under one lock. Content that is gone (pruned after it was listed) is a `CONFLICT` asking to list the versions again. When either per-device limit is exceeded, unreferenced blobs are removed first, then the oldest versions, until both limits hold. The versions of the write being recorded, and `pending` versions younger than one hour, are never pruned. Snapshots are never pruned automatically; their blobs count toward `maxDeviceBytes`, so large snapshots reduce how much version history is retained.
 
 ## Snapshots
 
@@ -82,7 +82,7 @@ Diffs are computed on the PC with the [`similar`](https://crates.io/crates/simil
 | snapshot | snapshot | no |
 | snapshot | current device state | yes |
 
-File status is `added`, `removed`, `changed`, `unchanged`, or `unknown` (a side was skipped). Text files (UTF-8 without NUL bytes, up to 2 MiB) include a unified `diff`, truncated at 256 KiB; binary files report only `changed` or `unchanged`. Comparisons with the current device state also return `currentSha256` (or `null` for an absent file) for use as a restore precondition.
+File status is `added`, `removed`, `changed`, `unchanged`, or `unknown` (a side was skipped). Text files (UTF-8 without NUL bytes, up to 2 MiB) include a unified `diff`, truncated at 256 KiB; binary files report only `changed` or `unchanged`. Comparisons with the current device state also return `currentSha256` (or `null` for an absent file) for use as a restore precondition, including for files added since a snapshot. A file below a path the snapshot skipped (an unreadable directory, a symbolic link, a limit) is `unknown`, never `added`.
 
 ## Restore
 
@@ -91,11 +91,11 @@ File status is `added`, `removed`, `changed`, `unchanged`, or `unknown` (a side 
 - Text content to an existing text file uses `files.write` with the current content version (compare-and-swap).
 - Text content to an absent path uses `files.create`, which refuses to overwrite.
 - Binary content, or content replacing a binary file, is staged next to the destination and installed with `files.install` against the observed metadata signature, then verified by sha256.
-- An `absent` state removes the file with `files.remove`. A selected snapshot path inside the snapshot's roots that was not captured (and not skipped) is treated as absent.
-- When a recorded mode is known and differs, it is restored with `files.chmod`.
+- An `absent` state removes the file with `files.remove`. A selected snapshot path inside the snapshot's roots that was not captured is treated as absent, unless the path or any directory above it was skipped, or the snapshot was truncated: such a path is not covered by the snapshot, fails with `INVALID_REQUEST`, and is never deleted or overwritten. Deleting a file added since a snapshot requires its `expected` hash (the diff's `currentSha256`); without it the path fails with `CONFLICT`.
+- When a recorded mode is known and differs, it is restored with `files.chmod` after the content. The recorded after state is then corrected to the mode actually on the device. If the mode fix fails, the path reports `partial` with the error: the content is restored, the mode is not.
 - A `skipped` state cannot be restored.
 
-The optional `expected` map gives the current sha256 (or `null` for absent) that the caller observed, for example from a diff. A mismatch is a `CONFLICT` for that path and nothing is written. Without `expected`, the restore uses the state it reads immediately before writing. Each path reports `restored`, `deleted`, `unchanged`, or `failed` with a structured error. Restoring "everything" from a snapshot does not delete files added since the snapshot; select those paths explicitly. Restore requires history to be attached to the session.
+The optional `expected` map gives the current sha256 (or `null` for absent) that the caller observed, for example from a diff. A mismatch is a `CONFLICT` for that path and nothing is written. The current hash comes from a strong `files.stat` (a device-side `sha256sum`, or the PC within its hashing budget); the file is downloaded only when no digest is available. Without `expected`, the restore uses the state it reads immediately before writing. Each path reports `restored`, `deleted`, `unchanged`, `partial`, or `failed` with a structured error. Restoring "everything" from a snapshot does not delete files added since the snapshot; select those paths explicitly. Restore requires history to be attached to the session.
 
 ## Operations
 

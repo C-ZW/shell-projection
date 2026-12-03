@@ -453,14 +453,22 @@ fn snapshot_skips_symlinks_and_oversized_files_and_diffs_with_current() {
     assert_eq!(blob["binary"], true);
     assert!(blob.get("diff").is_none());
 
-    // Restore selected paths: a changed file and an added file (absent in the snapshot).
+    // Restore selected paths: a changed file and an added file (absent in the
+    // snapshot); deleting the added file needs its current hash from the diff.
     let network_path = etc.join("config/network").to_str().unwrap().to_owned();
     let new_path = etc.join("config/new").to_str().unwrap().to_owned();
+    let new_sha = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == new_path)
+        .unwrap()["currentSha256"]
+        .clone();
     let restored = f.call(
         Write,
         "history.restore",
         Some(&d),
-        json!({"snapshot":snapshot,"paths":[network_path,new_path]}),
+        json!({"snapshot":snapshot,"paths":[network_path,new_path],"expected":{(new_path.clone()):new_sha}}),
     );
     assert_eq!(restored["results"][0]["outcome"], "restored", "{restored}");
     assert_eq!(restored["results"][1]["outcome"], "deleted");
@@ -805,4 +813,361 @@ fn saving_after_a_read_needs_no_extra_device_reads() {
         "history must reuse content already read"
     );
     assert_eq!(f.versions(&path).len(), 2);
+}
+
+/// Local transport that records commands and can fail selected ones.
+struct Scripted {
+    local: LocalTransport,
+    log: Log,
+    fail: Fail,
+}
+type Log = Arc<std::sync::Mutex<Vec<String>>>;
+type Fail = Arc<std::sync::Mutex<Option<&'static str>>>;
+impl Transport for Scripted {
+    fn exec(
+        &self,
+        command: &str,
+        options: ExecOptions,
+    ) -> shell_projection_core::Result<CommandOutput> {
+        self.log.lock().unwrap().push(command.to_owned());
+        if let Some(prefix) = *self.fail.lock().unwrap()
+            && command.starts_with(prefix)
+        {
+            return Ok(CommandOutput {
+                stdout: vec![],
+                stderr: b"injected failure".to_vec(),
+                code: 1,
+            });
+        }
+        self.local.exec(command, options)
+    }
+    fn connected(&self) -> bool {
+        self.local.connected()
+    }
+    fn disconnect(&self) {
+        self.local.disconnect()
+    }
+}
+fn scripted(f: &Fixture) -> (Driver, Log, Fail) {
+    let log: Log = Default::default();
+    let fail: Fail = Default::default();
+    let d = Driver::new(
+        Arc::new(Scripted {
+            local: LocalTransport::new(silent_events()),
+            log: log.clone(),
+            fail: fail.clone(),
+        }),
+        Platform::Mac,
+        "local",
+    )
+    .unwrap();
+    d.read.invoke(R::Info, Value::Null).unwrap();
+    history::attach(&d, f.history.clone(), &f.device, &json!({"type":"local"})).unwrap();
+    (d, log, fail)
+}
+fn snapshot_of(f: &Fixture, d: &Driver, root: &Path) -> Value {
+    f.call(
+        Write,
+        "history.snapshot.create",
+        Some(d),
+        json!({"roots":[root.to_str().unwrap()]}),
+    )
+}
+fn restore(f: &Fixture, d: &Driver, input: Value) -> Vec<Value> {
+    f.call(Write, "history.restore", Some(d), input)["results"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Paths below a directory the snapshot skipped (unreadable, symbolic link,
+/// limits) are unknown to it: a restore never deletes or overwrites them.
+#[test]
+fn snapshot_restore_never_touches_paths_under_skipped_directories() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let etc = f.root.join("etc");
+    let locked = etc.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(etc.join("a.conf"), "a\n").unwrap();
+    fs::write(locked.join("kept"), "kept\n").unwrap();
+    let outside = f.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("victim"), "victim\n").unwrap();
+    std::os::unix::fs::symlink(&outside, etc.join("lnk")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let snapshot = snapshot_of(&f, &d, &etc);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let skipped: Vec<_> = snapshot["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        skipped.contains(&locked.to_str().unwrap().to_owned()),
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["truncated"], false);
+    fs::write(locked.join("new"), "important\n").unwrap();
+    let under = [
+        locked.join("kept"),
+        locked.join("new"),
+        etc.join("lnk/victim"),
+    ];
+    let mut expected = serde_json::Map::new();
+    for path in &under {
+        expected.insert(
+            path.to_str().unwrap().into(),
+            json!(history::sha256(&fs::read(path).unwrap())),
+        );
+    }
+    let paths: Vec<_> = under.iter().map(|p| p.to_str().unwrap()).collect();
+    let results = restore(
+        &f,
+        &d,
+        json!({"snapshot":snapshot["id"],"paths":paths,"expected":expected}),
+    );
+    for (path, result) in under.iter().zip(&results) {
+        assert_eq!(result["outcome"], "failed", "{path:?}: {result}");
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not covered by the snapshot"),
+            "{result}"
+        );
+        assert!(path.exists(), "{path:?} must not be deleted");
+    }
+    assert_eq!(
+        fs::read_to_string(outside.join("victim")).unwrap(),
+        "victim\n"
+    );
+    // The diff reports them as unknown, not as added.
+    let diff = f.call(
+        Read,
+        "history.diff",
+        Some(&d),
+        json!({"from":{"snapshot":snapshot["id"]},"to":{"current":true}}),
+    );
+    assert!(diff["added"].as_array().unwrap().is_empty(), "{diff}");
+}
+
+/// Files added since a snapshot carry their current hash in the diff, and a
+/// restore deletes them only when that hash still matches.
+#[test]
+fn added_files_are_deleted_only_with_a_matching_precondition() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let etc = f.root.join("etc");
+    fs::create_dir(&etc).unwrap();
+    fs::write(etc.join("a.conf"), "a\n").unwrap();
+    let snapshot = snapshot_of(&f, &d, &etc);
+    let added = etc.join("added");
+    let added_path = added.to_str().unwrap().to_owned();
+    fs::write(&added, "v1\n").unwrap();
+    let diff = f.call(
+        Read,
+        "history.diff",
+        Some(&d),
+        json!({"from":{"snapshot":snapshot["id"]},"to":{"current":true}}),
+    );
+    let entry = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == added_path)
+        .unwrap()
+        .clone();
+    assert_eq!(entry["status"], "added");
+    assert_eq!(entry["currentSha256"], history::sha256(b"v1\n"), "{entry}");
+    // Edited between preview and restore: CONFLICT, kept.
+    fs::write(&added, "v2\n").unwrap();
+    let results = restore(
+        &f,
+        &d,
+        json!({"snapshot":snapshot["id"],"paths":[added_path],"expected":{(added_path.clone()):entry["currentSha256"]}}),
+    );
+    assert_eq!(results[0]["error"]["code"], "CONFLICT", "{results:?}");
+    assert_eq!(fs::read_to_string(&added).unwrap(), "v2\n");
+    // Without a precondition a snapshot restore does not delete.
+    let results = restore(
+        &f,
+        &d,
+        json!({"snapshot":snapshot["id"],"paths":[added_path]}),
+    );
+    assert_eq!(results[0]["outcome"], "failed", "{results:?}");
+    assert_eq!(results[0]["error"]["code"], "CONFLICT");
+    assert!(added.exists());
+    // With the current hash it is deleted.
+    let results = restore(
+        &f,
+        &d,
+        json!({"snapshot":snapshot["id"],"paths":[added_path],"expected":{(added_path.clone()):history::sha256(b"v2\n")}}),
+    );
+    assert_eq!(results[0]["outcome"], "deleted", "{results:?}");
+    assert!(!added.exists());
+}
+
+/// Reads racing with pruning by another process never return a manifest
+/// whose content is gone without a typed error.
+#[test]
+fn reads_racing_with_prune_are_consistent() {
+    let f = fixture(HistoryConfig {
+        max_versions: 4,
+        ..Default::default()
+    });
+    let d = f.connect();
+    let path = f.path("busy");
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"0\n"}))
+        .unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let history = Arc::new(History::with_config(&f.app, HistoryConfig::default()));
+        let device = f.device.clone();
+        let path = path.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut checked = 0usize;
+            let mut errors = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                let listed = history::dispatch(
+                    &history,
+                    Read,
+                    "history.versions",
+                    Some(&device),
+                    None,
+                    json!({"path":path}),
+                )
+                .unwrap();
+                for v in listed["versions"].as_array().unwrap() {
+                    if v["state"] != "present" {
+                        continue;
+                    }
+                    match history::dispatch(
+                        &history,
+                        Read,
+                        "history.get",
+                        Some(&device),
+                        None,
+                        json!({"version":v["id"]}),
+                    ) {
+                        Ok(got) => {
+                            checked += 1;
+                            assert_eq!(
+                                history::sha256(got["content"].as_str().unwrap().as_bytes()),
+                                v["sha256"].as_str().unwrap()
+                            );
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
+            }
+            (checked, errors)
+        })
+    };
+    for n in 1..120 {
+        save(&d, &path, &format!("{n}\n"));
+    }
+    done.store(true, Ordering::SeqCst);
+    let (checked, errors) = reader.join().unwrap();
+    assert!(checked > 0);
+    eprintln!("checked {checked}, errors {}", errors.len());
+    for error in &errors {
+        let code = shell_projection_core::api::ApiError::from(error.clone()).code;
+        assert!(
+            code == "CONFLICT" || code == "INVALID_REQUEST",
+            "untyped error: {error}"
+        );
+    }
+}
+
+/// The recorded "after" state carries the mode actually on the device, and a
+/// failed mode fix is reported per path instead of a plain failure.
+#[test]
+fn restore_records_the_final_mode_and_reports_a_failed_mode_fix() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let path = f.path("run.sh");
+    fs::write(&path, "#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o751)).unwrap();
+    d.write
+        .invoke(W::Remove, json!({"path":path,"directory":false}))
+        .unwrap();
+    let before = f.versions(&path)[1].clone();
+    assert_eq!(before["mode"], "751");
+    let results = restore(&f, &d, json!({"version":before["id"]}));
+    assert_eq!(results[0]["outcome"], "restored", "{results:?}");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    let after = f.versions(&path)[0].clone();
+    assert_eq!(after["id"], results[0]["after"]);
+    assert_eq!(after["mode"], "751", "{after}");
+
+    // chmod fails on the device: the content is restored, the mode is not.
+    let (d, _, fail) = scripted(&f);
+    d.write
+        .invoke(W::Remove, json!({"path":path,"directory":false}))
+        .unwrap();
+    *fail.lock().unwrap() = Some("chmod ");
+    let results = restore(&f, &d, json!({"version":before["id"]}));
+    *fail.lock().unwrap() = None;
+    assert_eq!(results[0]["outcome"], "partial", "{results:?}");
+    assert!(results[0]["error"]["message"].as_str().is_some());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "#!/bin/sh\necho hi\n");
+    let actual = format!(
+        "{:o}",
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777
+    );
+    assert_ne!(actual, "751");
+    let after = f.versions(&path)[0].clone();
+    assert_eq!(after["id"], results[0]["after"]);
+    assert_eq!(after["mode"], actual, "{after}");
+}
+
+/// Checking `expected` uses the device-side digest when one is available
+/// instead of downloading the file.
+#[test]
+fn restore_checks_expected_without_downloading() {
+    let f = fixture(HistoryConfig::default());
+    let (d, log, _) = scripted(&f);
+    let path = f.path("same");
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"same\n"}))
+        .unwrap();
+    let created = f.versions(&path)[0].clone();
+    let sha = history::sha256(b"same\n");
+    log.lock().unwrap().clear();
+    let results = restore(
+        &f,
+        &d,
+        json!({"version":created["id"],"expected":{(path.clone()):sha}}),
+    );
+    assert_eq!(results[0]["outcome"], "unchanged", "{results:?}");
+    let downloads = |log: &Log| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("head -c 16777217"))
+            .count()
+    };
+    assert_eq!(
+        downloads(&log),
+        0,
+        "the precondition check downloaded the file"
+    );
+    let absent = f.versions(&path)[1].clone();
+    assert_eq!(absent["state"], "absent");
+    log.lock().unwrap().clear();
+    let results = restore(
+        &f,
+        &d,
+        json!({"version":absent["id"],"expected":{(path.clone()):sha}}),
+    );
+    assert_eq!(results[0]["outcome"], "deleted", "{results:?}");
+    // Only history's capture of the removed content reads the file.
+    assert_eq!(downloads(&log), 1);
 }

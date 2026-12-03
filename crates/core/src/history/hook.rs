@@ -221,6 +221,8 @@ impl Recorder {
                 bytes: Some(bytes),
             };
         }
+        // Keep the bytes: the blob may be pruned by another process before
+        // the "before" manifest is written.
         if self.history.has_blob(&self.device, version)
             && let Ok(bytes) = self.history.blob(&self.device, version)
         {
@@ -228,7 +230,7 @@ impl Recorder {
                 sha: version.into(),
                 size: bytes.len() as u64,
                 mode: None,
-                bytes: None,
+                bytes: Some(Arc::new(bytes)),
             };
         }
         match self

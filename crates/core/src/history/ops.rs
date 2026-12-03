@@ -113,7 +113,7 @@ pub fn descriptors() -> Vec<OperationDescriptor> {
         object(json!({"current":{"const":true}}),&["current"]),
     ]});
     let per_path = output(
-        json!({"path":path,"outcome":{"enum":["restored","deleted","unchanged","failed"]},"error":{"type":"object"},"before":string,"after":string}),
+        json!({"path":path,"outcome":{"enum":["restored","deleted","unchanged","partial","failed"],"description":"partial: content restored but the recorded mode could not be applied (see error)."},"error":{"type":"object"},"historyWarning":string,"before":string,"after":string}),
         &["path", "outcome"],
     );
     let empty = object(json!({}), &[]);
@@ -187,7 +187,7 @@ pub fn descriptors() -> Vec<OperationDescriptor> {
                 &["from", "to"],
             ),
             output(
-                json!({"files":{"type":"array","items":output(json!({"path":path,"status":{"enum":["unchanged","changed","added","removed","unknown"]},"binary":{"type":"boolean"},"diff":string,"truncated":{"type":"boolean"}}),&["path","status"])},"added":{"type":"array"},"removed":{"type":"array"},"changed":{"type":"array"},"unchanged":{"type":"integer"},"skipped":{"type":"array"}}),
+                json!({"files":{"type":"array","items":output(json!({"path":path,"status":{"enum":["unchanged","changed","added","removed","unknown"]},"binary":{"type":"boolean"},"diff":string,"truncated":{"type":"boolean"},"currentSha256":{"type":["string","null"],"description":"Current device content hash for added, changed and removed files when one side is current; pass it as the restore precondition."}}),&["path","status"])},"added":{"type":"array"},"removed":{"type":"array"},"changed":{"type":"array"},"unchanged":{"type":"integer"},"skipped":{"type":"array"}}),
                 &["files"],
             ),
             json!({"from":{"version":"<id>"},"to":{"current":true}}),
@@ -209,7 +209,7 @@ pub fn descriptors() -> Vec<OperationDescriptor> {
         descriptor(
             "history.restore",
             Write,
-            "Restore a recorded file version, or selected paths (default: every captured file) from a snapshot, to a live session through the verified write path. Restoring an absent state deletes the file. The restore is itself recorded, so it can be undone by restoring its before version. Optional expected maps path to the current sha256 (or null for absent) obtained from history.diff; mismatches are CONFLICT for that path. Never replay automatically.",
+            "Restore a recorded file version, or selected paths (default: every captured file) from a snapshot, to a live session through the verified write path. Restoring an absent state deletes the file. The restore is itself recorded, so it can be undone by restoring its before version. Optional expected maps path to the current sha256 (or null for absent) obtained from history.diff (currentSha256); mismatches are CONFLICT for that path. Deleting a file added since a snapshot requires its expected hash. Paths below anything the snapshot skipped are not covered and are never touched. Never replay automatically.",
             json!({"oneOf":[
                 object(json!({"version":id,"expected":{"type":"object"}}),&["version"]),
                 object(json!({"snapshot":id,"paths":{"type":"array","items":path},"expected":{"type":"object"}}),&["snapshot"]),
@@ -354,15 +354,13 @@ pub fn dispatch(
             struct Input {
                 version: String,
             }
-            let version = history.version(device, &parse::<Input>(input)?.version)?;
-            let (encoding, content) = match &version.sha256 {
-                Some(sha) => {
-                    let bytes = history.blob(device, sha)?;
-                    match text(&bytes) {
-                        Some(text) => ("utf8", json!(text)),
-                        None => ("base64", json!(STANDARD.encode(&bytes))),
-                    }
-                }
+            let (version, bytes) =
+                history.version_content(device, &parse::<Input>(input)?.version)?;
+            let (encoding, content) = match bytes {
+                Some(bytes) => match text(&bytes) {
+                    Some(text) => ("utf8", json!(text)),
+                    None => ("base64", json!(STANDARD.encode(&bytes))),
+                },
                 None => ("utf8", Value::Null),
             };
             Ok(json!({"version":version,"encoding":encoding,"content":content}))
@@ -489,6 +487,8 @@ pub fn dispatch(
                         sha: version.sha256,
                         mode: version.mode,
                         cause: format!("history.restore:{id}"),
+                        require_expected: false,
+                        refuse: None,
                     }]
                 }
                 (None, Some(id)) => snapshot_targets(&history.snapshot(device, &id)?, input.paths)?,
@@ -524,17 +524,11 @@ fn text(bytes: &[u8]) -> Option<&str> {
 
 /// Largest file read from the device for comparison or restore checks.
 const READ_LIMIT: u64 = 16 * 1024 * 1024;
+/// Current device content for a diff.
 struct Current {
     exists: bool,
     kind: String,
-    mode: Option<String>,
-    signature: Value,
     bytes: Option<Vec<u8>>,
-}
-impl Current {
-    fn sha(&self) -> Option<String> {
-        self.bytes.as_deref().map(sha256)
-    }
 }
 fn current(driver: &Driver, path: &str) -> Result<Current> {
     let stat = driver.read.invoke(R::Stat, json!(path))?.json()?;
@@ -548,8 +542,6 @@ fn current(driver: &Driver, path: &str) -> Result<Current> {
     Ok(Current {
         exists,
         kind,
-        mode: stat["mode"].as_str().map(str::to_owned),
-        signature: stat["signature"].clone(),
         bytes,
     })
 }
@@ -939,7 +931,9 @@ fn diff(
                 history.config.snapshot_max_files,
                 history.config.snapshot_max_bytes.max(snapshot.max_bytes),
                 history.config.max_file_bytes.max(snapshot.max_file_bytes),
-                &|path| recorded.contains_key(path),
+                // Added files are read too: their hash is the precondition for
+                // deleting them in a restore.
+                &|_| true,
             )?;
             let mut files = Vec::new();
             let mut seen = std::collections::HashSet::new();
@@ -948,9 +942,27 @@ fn diff(
                 let labels = (format!("{path}@{}", snapshot.id), format!("{path}@current"));
                 match recorded.get(path.as_str()) {
                     None => {
-                        let mut file = json!({"path":path,"status":"added"});
-                        if snapshot.skipped.iter().any(|s| s.path == *path) {
-                            file = json!({"path":path,"status":"unknown","reason":"skipped by the snapshot"});
+                        // Below a path the snapshot skipped, the snapshot knows nothing.
+                        if let Some(skip) = snapshot.skipped.iter().find(|s| under(path, &s.path)) {
+                            files.push(json!({"path":path,"status":"unknown","reason":format!("not covered by the snapshot ({} was skipped: {})", skip.path, skip.reason)}));
+                            continue;
+                        }
+                        let mut file = match bytes {
+                            Some(bytes) => {
+                                let mut file = compare(
+                                    path,
+                                    &Side::Absent,
+                                    &Side::Content(bytes.clone()),
+                                    (&labels.0, &labels.1),
+                                    context,
+                                );
+                                file["currentSha256"] = json!(sha256(bytes));
+                                file
+                            }
+                            None => json!({"path":path,"status":"added"}),
+                        };
+                        if snapshot.truncated {
+                            file["reason"] = json!("the snapshot was truncated; this file may have existed");
                         }
                         files.push(file);
                     }
@@ -978,7 +990,7 @@ fn diff(
                     continue;
                 }
                 // Not found as a regular file now: removed, or skipped by the walk.
-                if let Some(skip) = walked.skipped.iter().find(|s| s.path == entry.path) {
+                if let Some(skip) = walked.skipped.iter().find(|s| under(&entry.path, &s.path)) {
                     files.push(json!({"path":entry.path,"status":"unknown","reason":skip.reason}));
                 } else {
                     let mut file = compare(
@@ -1007,14 +1019,25 @@ struct Target {
     sha: Option<String>,
     mode: Option<String>,
     cause: String,
+    /// Deleting needs the caller's `expected` hash (files added since a snapshot).
+    require_expected: bool,
+    /// The path cannot be restored from this source; reported, never touched.
+    refuse: Option<String>,
+}
+/// `path` equals `base` or lies below it.
+fn under(path: &str, base: &str) -> bool {
+    path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/')))
 }
 fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<Vec<Target>> {
+    let cause = format!("history.restore:{}", snapshot.id);
     let target = |f: &SnapshotFile| Target {
         path: f.path.clone(),
         state: State::Present,
         sha: Some(f.sha256.clone()),
         mode: f.mode.clone(),
-        cause: format!("history.restore:{}", snapshot.id),
+        cause: cause.clone(),
+        require_expected: false,
+        refuse: None,
     };
     let Some(paths) = paths else {
         return Ok(snapshot.files.iter().map(target).collect());
@@ -1026,22 +1049,35 @@ fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<V
             targets.push(target(file));
             continue;
         }
-        let covered = snapshot
-            .roots
-            .iter()
-            .any(|r| path == *r || path.starts_with(&format!("{}/", r.trim_end_matches('/'))));
-        if !covered || snapshot.skipped.iter().any(|s| s.path == path) || snapshot.truncated {
-            return Err(format!(
-                "INVALID_REQUEST: {path} is not covered by the snapshot (outside its roots, skipped, or the snapshot was truncated)"
-            ));
-        }
-        // Inside the snapshot's roots but not captured: it did not exist then.
+        // Inside the roots but not captured means "did not exist then" only
+        // when nothing at or above the path was skipped: a skipped directory
+        // (unreadable, symbolic link, limits) leaves its whole subtree unknown.
+        let in_roots = snapshot.roots.iter().any(|r| under(&path, r));
+        let skipped = snapshot.skipped.iter().find(|s| under(&path, &s.path));
+        let refuse = if !in_roots {
+            Some(format!(
+                "INVALID_REQUEST: {path} is not covered by the snapshot (outside its roots)"
+            ))
+        } else if let Some(skip) = skipped {
+            Some(format!(
+                "INVALID_REQUEST: {path} is not covered by the snapshot ({} was skipped: {})",
+                skip.path, skip.reason
+            ))
+        } else if snapshot.truncated {
+            Some(format!(
+                "INVALID_REQUEST: {path} is not covered by the snapshot (the snapshot was truncated)"
+            ))
+        } else {
+            None
+        };
         targets.push(Target {
             path,
             state: State::Absent,
             sha: None,
             mode: None,
-            cause: format!("history.restore:{}", snapshot.id),
+            cause: cause.clone(),
+            require_expected: true,
+            refuse,
         });
     }
     Ok(targets)
@@ -1058,27 +1094,109 @@ fn restore(
     }
     let mut results = Vec::new();
     for target in targets {
+        let mut result = json!({"path":target.path});
+        if let Some(error) = &target.refuse {
+            result["outcome"] = json!("failed");
+            result["error"] = json!(crate::api::ApiError::from(error.clone()));
+            results.push(result);
+            continue;
+        }
         let (outcome, versions) = hook::recording(&target.cause, || {
             restore_one(history, device, driver, &target, expected)
         });
-        let mut result = json!({"path":target.path});
-        match outcome {
-            Ok(outcome) => result["outcome"] = json!(outcome),
+        let wrote = match outcome {
+            Ok(Restored {
+                outcome,
+                mode_error,
+            }) => {
+                match mode_error {
+                    // The content is in place; the recorded mode was not applied.
+                    Some(error) => {
+                        result["outcome"] = json!("partial");
+                        result["error"] = json!(crate::api::ApiError::from(format!(
+                            "Content restored, but the recorded mode could not be applied: {error}"
+                        )));
+                    }
+                    None => result["outcome"] = json!(outcome),
+                }
+                outcome == "restored"
+            }
             Err(error) => {
                 result["outcome"] = json!("failed");
                 result["error"] = json!(crate::api::ApiError::from(error));
+                false
             }
-        }
+        };
         for version in versions.iter().filter(|v| v.path == target.path) {
             let key = match version.phase {
                 super::Phase::Before => "before",
                 super::Phase::After => "after",
             };
             result[key] = json!(version.id);
+            // The after state was recorded when the content landed; the mode
+            // fix came later. Record the mode actually on the device.
+            if wrote
+                && version.phase == super::Phase::After
+                && version.state == State::Present
+                && let Err(error) = driver
+                    .read
+                    .invoke(R::Stat, json!(target.path))
+                    .and_then(ReadOutput::json)
+                    .and_then(|stat| {
+                        history.set_mode(
+                            device,
+                            &version.id,
+                            stat["mode"].as_str().map(str::to_owned),
+                        )
+                    })
+            {
+                result["historyWarning"] =
+                    json!(format!("history: recorded mode not updated: {error}"));
+            }
         }
         results.push(result);
     }
     Ok(json!({ "results": results }))
+}
+struct Restored {
+    outcome: &'static str,
+    /// The content is restored but `files.chmod` to the recorded mode failed.
+    mode_error: Option<String>,
+}
+/// Current state of a restore target. The content hash comes from a strong
+/// `files.stat` (device-side digest, or PC-side within its budget) when the
+/// target can provide one; the file is downloaded only when needed.
+struct Now {
+    exists: bool,
+    kind: String,
+    size: Option<u64>,
+    mode: Option<String>,
+    signature: Value,
+    sha: Option<String>,
+}
+fn now_state(driver: &Driver, path: &str) -> Result<Now> {
+    let stat = driver
+        .read
+        .invoke(R::Stat, json!({"path":path,"strong":true}))?
+        .json()?;
+    Ok(Now {
+        exists: stat["exists"] == true,
+        kind: stat["type"].as_str().unwrap_or("").to_owned(),
+        size: stat["size"].as_u64(),
+        mode: stat["mode"].as_str().map(str::to_owned),
+        signature: stat["signature"].clone(),
+        sha: stat["sha256"]
+            .as_str()
+            .filter(|s| super::valid_sha(s))
+            .map(str::to_owned),
+    })
+}
+/// Current content, downloaded (bounded by `limit`); `None` when larger.
+fn download(driver: &Driver, path: &str, now: &Now, limit: u64) -> Result<Option<Vec<u8>>> {
+    if now.size.is_none_or(|s| s > limit) {
+        return Ok(None);
+    }
+    Ok(Some(driver.read.invoke(R::Download, json!(path))?.bytes()?))
 }
 fn restore_one(
     history: &History,
@@ -1086,39 +1204,57 @@ fn restore_one(
     driver: &Driver,
     target: &Target,
     expected: &BTreeMap<String, Value>,
-) -> Result<&'static str> {
+) -> Result<Restored> {
     let path = target.path.as_str();
-    let now = current(driver, path)?;
+    let mut now = now_state(driver, path)?;
     if now.exists && now.kind != "file" {
         return Err(format!(
             "CONFLICT: {path} is a {} now, not a regular file",
             now.kind
         ));
     }
-    if let Some(expected) = expected.get(path) {
-        let actual = if now.exists {
-            now.sha().map(Value::String)
+    // Content in hand when it had to be downloaded for the hash.
+    let mut bytes_now: Option<Vec<u8>> = None;
+    let expected = expected.get(path);
+    if let Some(expected) = expected {
+        let actual = if !now.exists {
+            Value::Null
         } else {
-            Some(Value::Null)
+            if now.sha.is_none() {
+                bytes_now = download(driver, path, &now, READ_LIMIT)?;
+                now.sha = bytes_now.as_deref().map(sha256);
+            }
+            now.sha.clone().map(Value::String).ok_or_else(|| {
+                format!("CONFLICT: {path} is too large to compare with the expected content")
+            })?
         };
-        if actual.as_ref() != Some(expected) {
+        if actual != *expected {
             return Err(format!(
                 "CONFLICT: {path} no longer matches the expected content"
             ));
         }
     }
+    let done = |outcome| Restored {
+        outcome,
+        mode_error: None,
+    };
     match target.state {
         State::Skipped => Err(format!(
             "INVALID_REQUEST: content of {path} was not captured in this version"
         )),
         State::Absent => {
             if !now.exists {
-                return Ok("unchanged");
+                return Ok(done("unchanged"));
+            }
+            if target.require_expected && expected.is_none() {
+                return Err(format!(
+                    "CONFLICT: {path} was added after the snapshot; deleting it requires its current sha256 (currentSha256 from history.diff) in expected"
+                ));
             }
             driver
                 .write
                 .invoke(W::Remove, json!({"path":path,"directory":false}))?;
-            Ok("deleted")
+            Ok(done("deleted"))
         }
         State::Present => {
             let sha = target
@@ -1126,16 +1262,25 @@ fn restore_one(
                 .as_deref()
                 .ok_or("history store: version has no content")?;
             let bytes = history.blob(device, sha)?;
-            if now.exists && now.sha().as_deref() == Some(sha) {
-                fix_mode(driver, path, target.mode.as_deref())?;
-                return Ok("unchanged");
+            if now.exists && now.sha.is_none() {
+                bytes_now = download(driver, path, &now, READ_LIMIT)?;
+                now.sha = bytes_now.as_deref().map(sha256);
+            }
+            if now.exists && now.sha.as_deref() == Some(sha) {
+                return Ok(Restored {
+                    outcome: "unchanged",
+                    mode_error: fix_mode(driver, path, target.mode.as_deref()).err(),
+                });
             }
             let new_text = text(&bytes).filter(|t| t.len() <= MAX_FILE);
-            let current_text = now
-                .bytes
-                .as_deref()
-                .and_then(text)
-                .is_some_and(|t| t.len() <= MAX_FILE);
+            // Saving needs the current content to be editable text.
+            let current_text = now.exists
+                && now.sha.is_some()
+                && match &bytes_now {
+                    Some(b) => text(b).is_some_and(|t| t.len() <= MAX_FILE),
+                    None => download(driver, path, &now, MAX_FILE as u64)?
+                        .is_some_and(|b| text(&b).is_some() && Some(sha256(&b)) == now.sha),
+                };
             match (new_text, now.exists) {
                 (Some(content), false) => {
                     driver
@@ -1143,7 +1288,7 @@ fn restore_one(
                         .invoke(W::Create, json!({"path":path,"content":content}))?;
                 }
                 (Some(content), true) if current_text => {
-                    let version = now.sha().ok_or("current version unavailable")?;
+                    let version = now.sha.clone().ok_or("current version unavailable")?;
                     driver.write.invoke(
                         W::Save,
                         json!({"path":path,"content":content,"version":version}),
@@ -1151,8 +1296,10 @@ fn restore_one(
                 }
                 _ => install_bytes(driver, path, Arc::new(bytes), &now, target.mode.as_deref())?,
             }
-            fix_mode(driver, path, target.mode.as_deref())?;
-            Ok("restored")
+            Ok(Restored {
+                outcome: "restored",
+                mode_error: fix_mode(driver, path, target.mode.as_deref()).err(),
+            })
         }
     }
 }
@@ -1181,7 +1328,7 @@ fn install_bytes(
     driver: &Driver,
     path: &str,
     bytes: Arc<Vec<u8>>,
-    now: &Current,
+    now: &Now,
     mode: Option<&str>,
 ) -> Result<()> {
     let info = driver.read.invoke(R::Info, Value::Null)?.json()?;

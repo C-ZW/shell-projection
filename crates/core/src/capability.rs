@@ -114,8 +114,9 @@ impl Facts {
         } else {
             None
         };
+        // Epoch 0 is a valid answer (initramfs, devices without a clock).
         let date_r = value("date-r:")
-            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v != "0");
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
         Self {
             tools,
             stat,
@@ -645,6 +646,15 @@ mod tests {
         assert_eq!(l.size, None);
         assert!(parse_ls("total 0", false).is_none());
         assert!(parse_ls("-rw-r--r-- x 0 0 1 a", false).is_none());
+    }
+    #[test]
+    fn date_r_accepts_epoch_zero() {
+        // An initramfs or a device without a clock can report mtime 0 for `/`.
+        assert!(Facts::parse(&["date-r:0"], false).date_r);
+        assert!(Facts::parse(&["date-r:1700000000"], false).date_r);
+        assert!(!Facts::parse(&["date-r:"], false).date_r);
+        assert!(!Facts::parse(&["date-r:illegal time format"], false).date_r);
+        assert!(!Facts::parse(&[], false).date_r);
     }
     #[test]
     fn every_rule_resolves_and_minimal_floor_keeps_core_operations() {
