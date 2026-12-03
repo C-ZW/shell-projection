@@ -7,6 +7,58 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 pub const CHUNK: usize = 256 * 1024;
+/// A file changed (or became a link) between a precondition and its write.
+const FILE_CHANGED: &str = "CONFLICT: 檔案已變更或是符號連結，請重新讀取資訊";
+const EXISTS: &str = "CONFLICT: 目的項目已存在";
+/// Marks the content digest inside a strong native signature.
+const NATIVE_DIGEST: &str = "|sha256:";
+/// `stat` format behind a native signature.
+fn native_format(method: &str) -> Option<&'static str> {
+    match method {
+        "stat-bsd" => Some("stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc'"),
+        "stat-gnu" => Some("stat -c '%s %Y %Z %i %a %u %g|%y|%z'"),
+        _ => None,
+    }
+}
+/// Whether `files.stat` must be strong to reproduce `signature`: fallback
+/// tokens other than metadata-only ones, and native tokens carrying a digest.
+fn strong_signature(signature: &Value) -> bool {
+    let Some(text) = signature.as_str() else {
+        return false;
+    };
+    if text
+        .split_once(':')
+        .is_some_and(|(_, rest)| rest.starts_with("ls "))
+    {
+        !crate::substitute::weak_signature(signature)
+    } else {
+        text.contains(NATIVE_DIGEST)
+    }
+}
+/// Permission string of `ls -l` (without the type) for mode bits.
+fn mode_string(mode: u32) -> String {
+    "rwxrwxrwx"
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let set = mode & (1 << (8 - i)) != 0;
+            let special = match i {
+                2 => mode & 0o4000 != 0,
+                5 => mode & 0o2000 != 0,
+                8 => mode & 0o1000 != 0,
+                _ => false,
+            };
+            match (special, set) {
+                (false, true) => c,
+                (false, false) => '-',
+                (true, set) => {
+                    let s = if i == 8 { 't' } else { 's' };
+                    if set { s } else { s.to_ascii_uppercase() }
+                }
+            }
+        })
+        .collect()
+}
 /// `files.stat` input: a path string, or `{path, strong?}`.
 fn stat_input(input: &Value) -> Result<(String, bool)> {
     if let Some(path) = input.as_str() {
@@ -29,26 +81,24 @@ fn stat_input(input: &Value) -> Result<(String, bool)> {
 impl ShellTarget {
     /// `files.stat`. Input is a path, or `{path, strong}`. A plain stat never
     /// reads file content. `strong: true` asks for a signature that changes
-    /// with the content: on stat-less targets the signature then includes a
-    /// content digest (or stays metadata-only when none can be computed), and
-    /// regular files gain `sha256` when the device or the PC computed one.
+    /// with the content: the signature then includes a content digest when
+    /// one can be computed (otherwise it stays metadata-only), and regular
+    /// files gain `sha256` when the device or the PC computed one.
     pub(crate) fn stat_file(&self, input: &Value) -> Result<Value> {
         let (path, strong) = stat_input(input)?;
         let plan = self.plan("files.stat")?;
-        let format = match plan.method.as_str() {
-            "stat-bsd" => "stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc'",
-            "stat-gnu" => "stat -c '%s %Y %Z %i %a %u %g|%y|%z'",
-            _ => {
-                return self.stat_ls(
-                    &path,
-                    &self.facts()?,
-                    &self.resolution("content.hash")?,
-                    strong,
-                );
-            }
+        let Some(format) = native_format(&plan.method) else {
+            return self.stat_ls(
+                &path,
+                &self.facts()?,
+                &self.resolution("content.hash")?,
+                strong,
+            );
         };
         let p = quote(&path);
-        // Native signatures are already strict; strong adds a device digest.
+        // Native signatures carry subsecond times where the target has them;
+        // strong adds a device digest, so one timestamp tick cannot hide an
+        // equal-length rewrite of the same inode.
         let digest = if strong && self.facts()?.has("sha256sum") {
             format!(
                 "; if [ \"$t\" = file ] && [ -r {p} ]; then printf 'sha256:'; sha256sum < {p} || printf -- '-\\n'; fi"
@@ -82,11 +132,92 @@ impl ShellTarget {
             return Err("stat 格式不支援".into());
         }
         let size = values[0].parse::<u64>().map_err(|_| "檔案大小無效")?;
-        let mut result = json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":values[4],"uid":values[5],"gid":values[6],"signature":format!("{kind}:{signature}"),"link":link,"strategy":"native","precision":{"modified":"seconds","signature":"native","size":"exact","link":"exact"}});
+        let sha256 = sha256.map(|d| d.to_ascii_lowercase());
+        let signature = match &sha256 {
+            Some(digest) => format!("{kind}:{signature}{NATIVE_DIGEST}{digest}"),
+            None => format!("{kind}:{signature}"),
+        };
+        let mut result = json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":values[4],"uid":values[5],"gid":values[6],"signature":signature,"link":link,"strategy":"native","precision":{"modified":"seconds","signature":"native","size":"exact","link":"exact"}});
         if let Some(sha256) = sha256 {
-            result["sha256"] = json!(sha256.to_ascii_lowercase());
+            result["sha256"] = json!(sha256);
         }
         Ok(result)
+    }
+    /// For a write guarded by `expected` (a `files.stat` signature of a
+    /// regular file): compare it now, then return a shell prefix that
+    /// re-tests it inside the mutating command and fails with `CONFLICT`.
+    /// The device re-runs the probe behind the signature; a digest computed
+    /// on the PC cannot be re-tested there, so on such targets the prefix
+    /// re-tests the metadata and the content was compared just before.
+    pub(crate) fn unchanged_guard(&self, path: &str, expected: &Value) -> Result<String> {
+        let current = self.stat_file(&json!({"path":path,"strong":strong_signature(expected)}))?;
+        if current["type"] != "file" || current["signature"] != *expected {
+            return Err(FILE_CHANGED.into());
+        }
+        let signature = expected.as_str().ok_or(FILE_CHANGED)?;
+        let changed = || FILE_CHANGED.to_string();
+        let p = quote(path);
+        let mut test = format!("[ -f {p} ] && [ ! -L {p} ]");
+        let digest = |tool: &str, hex: &str| {
+            format!(
+                " && d=$({tool} < {p}) && [ \"${{d%% *}}\" = {} ]",
+                quote(hex)
+            )
+        };
+        let file = signature.strip_prefix("file:").ok_or_else(changed)?;
+        if let Some(format) = native_format(&self.plan("files.stat")?.method) {
+            let (line, hex) = match file.split_once(NATIVE_DIGEST) {
+                Some((line, hex)) => (line, Some(hex)),
+                None => (file, None),
+            };
+            test += &format!(" && x=$({format} {p}) && [ \"$x\" = {} ]", quote(line));
+            if let Some(hex) = hex {
+                test += &digest("sha256sum", hex);
+            }
+        } else {
+            // file:ls {inode} {mode} {links} {uid} {gid} {size}|{mtime}|{digest}
+            let rest = file.strip_prefix("ls ").ok_or_else(changed)?;
+            let (meta, rest) = rest.split_once('|').ok_or_else(changed)?;
+            let (mtime, content) = rest.split_once('|').ok_or_else(changed)?;
+            let fields: Vec<&str> = meta.split(' ').collect();
+            let [inode, mode, links, uid, gid, size] = fields[..] else {
+                return Err(changed());
+            };
+            let mode = u32::from_str_radix(mode, 8).map_err(|_| changed())?;
+            let facts = self.facts()?;
+            let (ls, mut columns) = if facts.ls_inode == Some(true) {
+                ("ls -lnid", vec![inode])
+            } else {
+                ("ls -lnd", vec![])
+            };
+            columns.push("");
+            columns.extend([links, uid, gid, size]);
+            test += &format!(" && l=$(LC_ALL=C command {ls} {p}) && set -f && set -- $l");
+            for (index, value) in columns.iter().enumerate() {
+                let n = index + 1;
+                if value.is_empty() {
+                    // The permission column, possibly followed by an ACL marker.
+                    test += &format!(
+                        " && case \"${n}\" in {}*) :;; *) false;; esac",
+                        quote(&format!("-{}", mode_string(mode)))
+                    );
+                } else if *value != "?" {
+                    test += &format!(" && [ \"${n}\" = {} ]", quote(value));
+                }
+            }
+            if mtime != "?" && facts.date_r {
+                test += &format!(" && [ \"$(date -r {p} +%s)\" = {} ]", quote(mtime));
+            }
+            for tool in ["sha256sum", "md5sum"] {
+                if let Some(hex) = content.strip_prefix(&format!("{tool}:")) {
+                    test += &digest(tool, hex);
+                }
+            }
+        }
+        Ok(format!(
+            "{test} || {{ printf '%s' {} >&2; exit 1; }}; ",
+            quote(FILE_CHANGED)
+        ))
     }
     pub(crate) fn create_file(&self, input: Value) -> Result<Value> {
         let path = absolute_path(string_input(&input["path"])?)?;
@@ -114,13 +245,13 @@ impl ShellTarget {
             return Err("INVALID_REQUEST: 請輸入三位八進位權限，例如 644 或 755".into());
         }
         // chmod accepts metadata-only tokens; compare in the form supplied.
-        let strong = !crate::substitute::weak_signature(&input["signature"]);
+        let strong = strong_signature(&input["signature"]);
         let current = self.stat_file(&json!({"path":path,"strong":strong}))?;
         if current["signature"] != input["signature"]
             || current["type"] == "link"
             || current["exists"] != true
         {
-            return Err("CONFLICT: 檔案已變更或是符號連結，請重新讀取資訊".into());
+            return Err(FILE_CHANGED.into());
         }
         self.checked(
             &format!("chmod {mode} {}", quote(&path)),
@@ -160,11 +291,12 @@ impl ShellTarget {
         if from == to || to == "/" {
             return Err("目的路徑無效".into());
         }
-        let strong = !crate::substitute::weak_signature(&input["expected"]);
+        let strong = strong_signature(&input["expected"]);
         let target = self.stat_file(&json!({"path":to,"strong":strong}))?;
-        if input["expected"].is_null() {
+        let absent = input["expected"].is_null();
+        if absent {
             if target["exists"] == true {
-                return Err("CONFLICT: 目的項目已存在".into());
+                return Err(EXISTS.into());
             }
         } else if target["type"] != "file" || target["signature"] != input["expected"] {
             return Err("CONFLICT: 目的項目已變更或不是一般檔案".into());
@@ -179,8 +311,17 @@ impl ShellTarget {
         }
         let f = quote(&from);
         let t = quote(&to);
+        // An absent destination is re-tested in the moving command itself.
+        let (guard, conflict) = if absent {
+            (format!("[ ! -e {t} ] && "), EXISTS)
+        } else {
+            (String::new(), "CONFLICT: 目的項目已變更或不是一般檔案")
+        };
         self.checked(
-            &format!("[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || exit 1; mv -f {f} {t}"),
+            &format!(
+                "{guard}[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || {{ printf '%s' {} >&2; exit 1; }}; mv -f {f} {t}",
+                quote(conflict)
+            ),
             ExecOptions::default(),
         )?;
         Ok(Value::Null)
@@ -300,8 +441,9 @@ impl ShellTarget {
             return Err("INVALID_REQUEST: 未知搜尋模式".into());
         };
         // Relative output avoids shell newline trimming of the root. No global index is used.
+        let guard = crate::substitute::root_guard(r);
         Ok(format!(
-            "[ -d {r} ] && [ ! -L {r} ] || exit 1; cd {r} || exit; find . {depth} {predicate}"
+            "{guard}; cd {r} || exit; find . {depth} {predicate}"
         ))
     }
     fn search_result(
@@ -314,6 +456,11 @@ impl ShellTarget {
         extra: Value,
     ) -> Result<Value> {
         let root = root.to_owned();
+        if result.code != 0
+            && String::from_utf8_lossy(&result.stderr).contains(crate::substitute::SEARCH_ROOT)
+        {
+            return Err(crate::substitute::SEARCH_ROOT.into());
+        }
         let text = String::from_utf8(result.stdout).map_err(|_| "結果包含無法顯示的檔名")?;
         if !text.is_empty() && !text.ends_with('\0') {
             return Err("搜尋回傳格式不完整".into());

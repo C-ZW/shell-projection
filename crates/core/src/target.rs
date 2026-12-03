@@ -351,7 +351,7 @@ impl ReadTarget for ShellTarget {
                     "cat"
                 };
                 let bytes = self.checked(
-                    &format!("[ -f {path} ] || exit 1; {take} {path}"),
+                    &format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; {take} {path}"),
                     ExecOptions {
                         max_bytes: 16777216,
                         timeout: Duration::from_secs(60),
@@ -405,13 +405,19 @@ impl WriteTarget for ShellTarget {
                 if path == "/" || Some(&path) == home.as_ref() {
                     return Err("不能刪除根目錄或家目錄".into());
                 }
-                let command = if input["directory"].as_bool().unwrap_or(false) {
-                    "rmdir"
-                } else {
-                    "rm"
+                let directory = input["directory"].as_bool().unwrap_or(false);
+                let command = if directory { "rmdir" } else { "rm" };
+                // Optional `expected`: a files.stat signature the file must
+                // still have, re-tested by the removing command itself.
+                let guard = match &input["expected"] {
+                    Value::Null => String::new(),
+                    _ if directory => {
+                        return Err("INVALID_REQUEST: expected applies to files only".into());
+                    }
+                    expected => self.unchanged_guard(&path, expected)?,
                 };
                 self.checked(
-                    &format!("{command} {}", quote(&path)),
+                    &format!("{guard}{command} {}", quote(&path)),
                     ExecOptions::default(),
                 )?;
                 Ok(Value::Null)
