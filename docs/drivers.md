@@ -121,7 +121,7 @@ fn example() -> shell_projection_core::Result<()> {
 | `files.search`（content） | `find` + `grep -F` | glob 走訪 + `grep -F` | glob 走訪 + `cat`，PC 端字面搜尋 | — |
 | `files.chunk` | `dd` | `tail -c +N \| head -c` | — | 缺少 `dd` 與 `tail`／`head` |
 | `files.read`、`files.download` | `head -c` | `wc -c` 檢查 + `cat` | — | — |
-| `files.write` | `cp -p` 保留屬性 | `chmod` 僅保留權限位元 | — | 缺少 `cp` 且無法 chmod |
+| `files.write` | `cp -p` 保留屬性 | `chmod` 僅保留權限位元 | — | 缺少 `cp` 且無法 chmod（`files.create`、`files.append` 只需 `cat`／`wc`，不受影響） |
 | `files.remove` | `rm`、`rmdir` | — | — | 缺少 `rmdir`（空資料夾刪除需要） |
 
 檔案傳輸另需 `chmod`（目前沒有替代）。新增替代做法 = 在 `RULES` 加一個 candidate 函式、在執行端依 `Resolution::method` 加一個分支，並在 `crates/core/tests/substitution.rs` 的工具組合表加上預期策略。
@@ -129,9 +129,9 @@ fn example() -> shell_projection_core::Result<()> {
 ### 各替代的精度與限制
 
 - **stat 替代**：一次只處理一個路徑；只解析 `ls -lnd[i]` 開頭的欄位（inode、權限、連結數、UID、GID、大小），檔名絕不從 `ls` 輸出取得，因此空白、換行、開頭 `-`、Unicode 都安全。型別由 `[ -L ]`、`[ -d ]`、`[ -f ]` 判斷，不跟隨符號連結。`modified` 只有秒（`date -r`）；無法取得時省略並標示 `precision.modified: "unknown"`。裝置檔不回報大小（`precision.size: "unknown"`）；沒有 `readlink` 時連結目標標示 unknown。輸出包含 `strategy` 與 `precision`。
-- **簽章安全**：文字儲存的衝突偵測使用內容 SHA-256（PC 端計算），不依賴任何 Target 工具或 metadata。stat 替代只有秒級時間，因此一般檔案的簽章加入內容雜湊（Target 的 `sha256sum`／`md5sum`，或 PC 端 SHA-256；Local／SSH 上限 1 MiB、Serial 64 KiB），符號連結加入目標字串雜湊——同秒、同大小、同 inode 的修改仍會被偵測。超過 PC 上限的檔案只有 metadata 簽章（`precision.signature: "metadata"`）：`files.install` 拒絕以此覆寫（請改為重新命名或略過）；傳輸則重新讀取來源比對內容；`files.chmod` 接受（只改權限，且仍比對 inode、大小、權限、擁有者、連結數與型別）。注意 Target 雜湊會讀取整個檔案，大型檔案的 stat 會較慢。
-- **名稱搜尋替代**：shell 函式遞迴展開 `*`、`.[!.]*`、`..?*`，不進入符號連結資料夾，最深 32 層，最多 2,000 筆，NUL 分隔；無權讀取的資料夾寫入 `warning`。
-- **內容搜尋（PC 端）**：在同一個命令中走訪並以 `cat` 取回一般檔案，每個檔案前後各附 `wc -c` 大小作為框架；大小不符（讀取期間被修改）即停止並標示 `budget.changed`，不會把內容算到別的檔案。預算：Local／SSH 每次 16 MiB、Serial 64 KiB（較慢的連線，於 capability `reason` 說明）；單檔上限 1 MiB；`budget` 輸入只能調低。用完時回傳部分結果並標示 `truncated: true`、`budget.exhausted: true`。不會取回無上限的目錄樹。
+- **簽章安全**：文字儲存的衝突偵測使用內容 SHA-256（PC 端計算），不依賴任何 Target 工具或 metadata。stat 替代只有秒級時間，因此內容雜湊改為**按需計算**：一般的 `files.stat`（列表、檔案資訊）不讀取檔案內容，一般檔案的簽章只有 metadata（`precision.signature: "metadata"`）；需要強簽章的操作以 `{path, strong: true}` 呼叫，簽章才加入內容雜湊（Target 的 `sha256sum`／`md5sum`，或 PC 端 SHA-256；Local／SSH 上限 1 MiB、Serial 64 KiB），並在可得時附上 `sha256`。符號連結一律加入目標字串雜湊。強簽章的使用者：`files.install` 覆寫檢查、傳輸（`file_jobs.rs`）、歷史還原的前置條件。PC 端雜湊以 `wc -c` 前後大小、`cat` 結束狀態與實際位元組數框住；讀取失敗、長度不符或讀取期間檔案變大，一律降級為 metadata 簽章而非錯誤，絕不把部分內容當成完整簽章。metadata 簽章的限制：`files.install` 拒絕以此覆寫（請改為重新命名或略過）；傳輸則重新讀取來源比對內容；`files.chmod` 接受（只改權限，且仍比對 inode、大小、權限、擁有者、連結數與型別）。原生 `stat` 的簽章本身已足夠嚴格；`strong` 只在有 `sha256sum` 時附上 `sha256`。
+- **名稱搜尋替代**：shell 函式遞迴展開 `*`、`.[!.]*`、`..?*`，不進入符號連結資料夾，最深 32 層，最多 2,000 筆（及 1.5 MiB 的路徑輸出），NUL 分隔；任何上限（深度、筆數、位元組）截斷走訪時輸出標記並回報 `truncated: true`；無權讀取的資料夾寫入 `warning`。遞迴不需要 `local`：深度存在函式自己的位置參數中，迴圈清單在進入迴圈前即展開，遞迴返回後不再讀取 `$f`。
+- **內容搜尋（PC 端）**：在同一個命令中走訪並以 `cat` 取回一般檔案，每個檔案前後各附 `wc -c` 大小作為框架；大小不符（讀取期間被修改）即停止並標示 `budget.changed`，不會把內容算到別的檔案。預算：Local／SSH 每次 16 MiB、Serial 64 KiB（較慢的連線，於 capability `reason` 說明）；單檔上限 1 MiB；`budget` 輸入只能調低。超過單檔上限（`budget.skippedLarge`）或放不進剩餘預算（`budget.skippedBudget`、`budget.exhausted`）的檔案會被略過，走訪繼續，之後較小的檔案仍會被搜尋；只要有檔案被略過或走訪被截斷，即標示 `truncated: true`。不會取回無上限的目錄樹。
 - **chunk 替代**：`tail -c +N` 在部分 BusyBox 版本上會從頭讀取，大型檔案較慢。
 - **儲存替代**：沒有 `cp` 時以 `chmod` 套用原檔權限位元；擁有者與時間不保留（`owner-not-preserved`、`times-not-preserved`）。
 
@@ -139,7 +139,7 @@ fn example() -> shell_projection_core::Result<()> {
 
 - `stat`：GNU／BusyBox 使用 `-c`，BSD 使用 `-f`；探測時兩種都實際執行並驗證欄位，GNU 的 `stat -f` 是檔案系統資訊，因此先試 `-c`。BusyBox 可能未編入 `stat` 格式功能，此時改用 `ls` 替代。
 - `ls -lnd`：BSD 在權限字串後附加 `@`（延伸屬性）或 `+`（ACL），解析只取前 10 個字元；BSD 的裝置檔顯示 `0x…`，BusyBox／GNU 顯示 `major, minor`，兩者都視為大小未知。
-- `date -r FILE`：GNU、BusyBox 與新版 macOS 支援；舊版 BSD 的 `-r` 代表秒數，因此以實際輸出是否為數字判斷，不只看工具存在。GNU／BusyBox 的 `date -r` 會跟隨符號連結，故連結的 mtime 一律為 unknown。
+- `date -r FILE`：GNU、BusyBox 與新版 macOS 支援；舊版 BSD 的 `-r` 代表秒數，因此以實際輸出是否為數字判斷（`0` 也有效：initramfs 或沒有時鐘的裝置上 `/` 的 mtime 可能是 0），不只看工具存在。GNU／BusyBox 的 `date -r` 會跟隨符號連結，故連結的 mtime 一律為 unknown。
 - `wc -c` 在 BSD 會補空白；腳本以 `$((n+0))` 正規化。
 - 測試：`crates/core/tests/substitution.rs` 以本機 shell 搭配只含特定工具符號連結的 PATH 模擬 Full、OpenWrt、Minimal 與 Floor 工具組合，同一套契約在每種組合執行並檢查回報的策略。在 macOS 上執行時 `ls`／`date`／`stat` 是 BSD 版本；真實 OpenWrt（BusyBox）則以 QEMU 驗證。
 

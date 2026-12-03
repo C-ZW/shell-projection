@@ -78,7 +78,7 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Source | Operation | Input | Result |
 | --- | --- | --- | --- |
 | Read | `files.list` | Absolute folder path | `{path, entries, fetchedAt}` |
-| Read | `files.stat` | Absolute path | `{path, exists, type, size, modified, mode, uid, gid, signature, link, strategy, precision}`; missing paths have `exists: false`; fields a fallback cannot determine are omitted and marked `unknown` in `precision` |
+| Read | `files.stat` | Absolute path, or `{path, strong}` | `{path, exists, type, size, modified, mode, uid, gid, signature, link, strategy, precision, sha256?}`; missing paths have `exists: false`; fields a fallback cannot determine are omitted and marked `unknown` in `precision`. A plain stat never reads content: on stat-less targets a regular file then has a metadata-only signature (`precision.signature: "metadata"`). `strong: true` adds a content digest to the signature and `sha256` when computable; `files.install` over an existing file needs a strong signature |
 | Read | `files.read` | Absolute file path | `{path, content, version, bytes}` |
 | Read | `files.search` | `{root, query, mode, recursive, budget?}` | Folder-shaped result with `entries`, `root`, `query`, `mode`, `search`, `truncated`, `warning`, `fetchedAt`, `strategy`; PC-side content search adds `budget` |
 | Write | `files.create` | `{path, content}` | New text file; fails if the path exists |

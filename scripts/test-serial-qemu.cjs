@@ -467,6 +467,83 @@ async function main() {
       const verify = await shell(`ls ${ROOT} | grep -c '^loop-'`);
       check(verify.stdout.trim().endsWith('20'), `device has ${verify.stdout.trim()} loop files`);
     });
+    // ---- PC-side file history over serial ----
+    const hist = async (operation, input) => {
+      const write = ['history.restore', 'history.snapshot.create', 'history.snapshot.delete'].includes(operation);
+      const out = (await tool(write ? 'history_write' : 'history_read', { apiVersion: 1, operation, session, input }, 300000)).structuredContent;
+      if (out.error) throw new Error(`${operation}: ${out.error.code}: ${out.error.message}`);
+      return out.data;
+    };
+    const deviceMd5 = async file => {
+      const result = await shell(`md5sum '${file}' 2>/dev/null || echo missing`);
+      return result.stdout.includes('missing') ? null : result.stdout.trim().split(/\s+/)[0];
+    };
+    const save = async (file, content) => {
+      const { version } = await must('files.read', file);
+      await must('files.write', { path: file, version, content });
+    };
+    await runCase('history: two edits, list versions, restore the first edit', async () => {
+      const file = `${ROOT}/hist/network`;
+      await must('files.mkdir', `${ROOT}/hist`);
+      await must('files.create', { path: file, content: 'v0\n' });
+      await save(file, 'v1 first edit\n');
+      await save(file, 'v2 second edit\n');
+      const { versions } = await hist('history.versions', { path: file });
+      const shape = versions.map(v => `${v.phase}:${v.state}:${v.operation}`).join(',');
+      check(versions.length === 6, `expected 6 versions, got ${shape}`);
+      const first = versions.filter(v => v.operation === 'files.write' && v.phase === 'after').pop();
+      check(first && first.sha256 === crypto.createHash('sha256').update('v1 first edit\n').digest('hex'), `first edit not recorded: ${shape}`);
+      const diff = await hist('history.diff', { from: { version: first.id }, to: { current: true } });
+      const [result] = (await hist('history.restore', { version: first.id, expected: { [file]: diff.files[0].currentSha256 } })).results;
+      check(result.outcome === 'restored', `restore: ${JSON.stringify(result)}`);
+      const md5Now = await deviceMd5(file);
+      check(md5Now === md5(Buffer.from('v1 first edit\n')), `device md5 ${md5Now}`);
+      return { versions: versions.length, outcome: result.outcome };
+    });
+    await runCase('history: snapshot, change/add/delete, diff, restore selected', async () => {
+      const dir = `${ROOT}/snap`;
+      const original = { a: 'alpha=1\n', b: 'beta=1\n', c: 'gamma=1\n' };
+      await must('files.mkdir', dir);
+      for (const [name, content] of Object.entries(original)) await must('files.create', { path: `${dir}/${name}.conf`, content });
+      const snapshot = await hist('history.snapshot.create', { roots: [dir], name: 'serial e2e' });
+      check(snapshot.files === 3 && !snapshot.truncated, `snapshot: ${JSON.stringify(snapshot)}`);
+      state.snapshot = snapshot.id;
+      await save(`${dir}/a.conf`, 'alpha=2\n');
+      await must('files.create', { path: `${dir}/d.conf`, content: 'delta=1\n' });
+      await must('files.remove', { path: `${dir}/c.conf` });
+      const diff = await hist('history.diff', { from: { snapshot: snapshot.id }, to: { current: true } });
+      const names = key => diff[key].map(p => p.split('/').pop()).sort().join(',');
+      check(names('changed') === 'a.conf' && names('added') === 'd.conf' && names('removed') === 'c.conf', `diff: changed=${names('changed')} added=${names('added')} removed=${names('removed')}`);
+      const added = diff.files.find(f => f.path === `${dir}/d.conf`);
+      check(added.currentSha256 === crypto.createHash('sha256').update('delta=1\n').digest('hex'), `added entry lacks its hash: ${JSON.stringify(added)}`);
+      const paths = ['a', 'c', 'd'].map(n => `${dir}/${n}.conf`);
+      const expected = {};
+      for (const p of paths) { const f = diff.files.find(e => e.path === p); if (f && 'currentSha256' in f) expected[p] = f.currentSha256; }
+      const { results } = await hist('history.restore', { snapshot: snapshot.id, paths, expected });
+      const outcomes = results.map(r => `${r.path.split('/').pop()}:${r.outcome}`).join(',');
+      check(outcomes === 'a.conf:restored,c.conf:restored,d.conf:deleted', `outcomes ${outcomes}: ${JSON.stringify(results)}`);
+      check(await deviceMd5(`${dir}/a.conf`) === md5(Buffer.from(original.a)), 'a.conf not restored');
+      check(await deviceMd5(`${dir}/c.conf`) === md5(Buffer.from(original.c)), 'c.conf not recreated');
+      check(await deviceMd5(`${dir}/d.conf`) === null, 'd.conf not deleted');
+      check(await deviceMd5(`${dir}/b.conf`) === md5(Buffer.from(original.b)), 'b.conf changed');
+      return { outcomes };
+    });
+    await runCase('history: a file added then edited after the diff is not deleted', async () => {
+      check(state.snapshot, 'snapshot from the previous case missing');
+      const file = `${ROOT}/snap/e.conf`;
+      await must('files.create', { path: file, content: 'epsilon=1\n' });
+      const diff = await hist('history.diff', { from: { snapshot: state.snapshot }, to: { current: true } });
+      const entry = diff.files.find(f => f.path === file);
+      check(entry?.status === 'added' && entry.currentSha256, `diff entry: ${JSON.stringify(entry)}`);
+      await save(file, 'epsilon=2 edited after the preview\n');
+      const [result] = (await hist('history.restore', { snapshot: state.snapshot, paths: [file], expected: { [file]: entry.currentSha256 } })).results;
+      check(result.outcome === 'failed' && result.error?.code === 'CONFLICT', `restore: ${JSON.stringify(result)}`);
+      const [unguarded] = (await hist('history.restore', { snapshot: state.snapshot, paths: [file] })).results;
+      check(unguarded.outcome === 'failed', `restore without a precondition: ${JSON.stringify(unguarded)}`);
+      check(await deviceMd5(file) === md5(Buffer.from('epsilon=2 edited after the preview\n')), 'edited file was changed or deleted');
+      return { code: result.error.code };
+    });
+
     await runCase('cleanup device test directory', async () => {
       // files.remove(directory) is rmdir-only, so use the shell for the recursive cleanup.
       const result = await shell(`rm -rf ${ROOT}; test ! -e ${ROOT} && echo cleaned`);

@@ -286,16 +286,17 @@ DeviceApp.prototype.historyRestore = function() {
     if (ui.lastDiff?.version === version.id && ui.lastDiff.sha !== undefined) input.expected = { [path]: ui.lastDiff.sha };
     const editor = this.editorText, wasReadOnly = editor?.readOnly;
     this.pending.add('editor'); if (editor) editor.readOnly = true;
-    let outcome;
+    let outcome, modeError = '';
     try {
       const result = await historyBusy(ui.progress, () => this.hist('write', 'history.restore', input, generation));
       const entry = result.results[0];
       if (entry.outcome === 'failed') throw Object.assign(new Error(localizeError(entry.error?.message || t("還原失敗","Restore failed"), entry.error?.code)), { code: entry.error?.code });
       outcome = entry.outcome;
+      if (outcome === 'partial') modeError = localizeError(entry.error?.message || '', entry.error?.code);
     } finally { this.pending.delete('editor'); if (editor) editor.readOnly = wasReadOnly; }
-    if (generation === this.entry.generation) await this.historyReloadDocument(path, outcome, generation);
-    this.historyStatus('history', ({ restored: t("已還原","Restored"), deleted: t("已刪除裝置上的檔案","Deleted the file on the device"), unchanged: t("內容已相同，未變更","Already identical; nothing changed") })[outcome] || outcome);
-    toast(this.tools.get('history').status.textContent);
+    if (generation === this.entry.generation) await this.historyReloadDocument(path, outcome === 'partial' ? 'restored' : outcome, generation);
+    this.historyStatus('history', ({ restored: t("已還原","Restored"), deleted: t("已刪除裝置上的檔案","Deleted the file on the device"), unchanged: t("內容已相同，未變更","Already identical; nothing changed"), partial: t("內容已還原，但權限未還原：{error}","Content restored, but permissions were not restored: {error}",{error:modeError}) })[outcome] || outcome);
+    toast(this.tools.get('history').status.textContent, outcome === 'partial');
     await this.historyLoadFiles(); await this.historySelectFile(path, version.id);
   });
 };
@@ -488,17 +489,20 @@ DeviceApp.prototype.snapshotRestore = function() {
     const listed = paths.slice(0, 12).join('\n') + (paths.length > 12 ? `\n${t("…還有 {count} 個","… and {count} more",{count:paths.length - 12})}` : '');
     if (!await ask(t("還原 {count} 個檔案？","Restore {count} files?",{count:paths.length}), t("{device}\n快照：{name}\n已變更的檔案會換回快照內容，已刪除的會重新建立，新增的會被刪除。還原會被記錄，可以再還原回來。\n\n{paths}","{device}\nSnapshot: {name}\nChanged files return to the snapshot content, removed files are recreated and added files are deleted. The restore is recorded and can be undone.\n\n{paths}",{device:this.entry.profile.label,name:item.name || item.id,paths:listed}), { danger: true, confirm: t("還原","Restore"), scope: t("快照","Snapshots") })) return false;
     // Each path is only written if it still matches what the comparison showed.
+    // Added files are deleted only against the hash the comparison showed (the core refuses otherwise).
     const expected = {};
     for (const path of paths) { const file = ui.diff.files.find(entry => entry.path === path); if (file && 'currentSha256' in file) expected[path] = file.currentSha256; }
+    const unguarded = paths.filter(path => ui.diff.files.find(entry => entry.path === path)?.status === 'added' && !(path in expected));
+    if (unguarded.length) { toast(t("無法確認新增檔案的目前內容，請重新比較後再還原：{paths}","The current content of added files could not be confirmed. Compare again before restoring: {paths}",{paths:unguarded.join(', ')}), true); return false; }
     const result = await this.hist('write', 'history.restore', { snapshot: item.id, paths, expected }, generation);
     ui.results.hidden = false; ui.results.replaceChildren(element('strong', t("還原結果","Restore results")));
-    const outcomes = { restored: t("已還原","Restored"), deleted: t("已刪除","Deleted"), unchanged: t("未變更","Unchanged"), failed: t("失敗","Failed") };
+    const outcomes = { restored: t("已還原","Restored"), deleted: t("已刪除","Deleted"), unchanged: t("未變更","Unchanged"), partial: t("內容已還原，權限未還原","Content restored; permissions not restored"), failed: t("失敗","Failed") };
     let failed = 0;
     for (const entry of result.results) {
-      if (entry.outcome === 'failed') failed++;
-      ui.results.append(element('small', `${entry.path} — ${outcomes[entry.outcome] || entry.outcome}${entry.error ? `: ${localizeError(entry.error.message, entry.error.code)}` : ''}`, `history-skip${entry.outcome === 'failed' ? ' history-failed' : ''}`));
+      if (entry.outcome === 'failed' || entry.outcome === 'partial') failed++;
+      ui.results.append(element('small', `${entry.path} — ${outcomes[entry.outcome] || entry.outcome}${entry.error ? `: ${localizeError(entry.error.message, entry.error.code)}` : ''}`, `history-skip${entry.outcome === 'failed' || entry.outcome === 'partial' ? ' history-failed' : ''}`));
     }
-    for (const path of paths) if (this.documents?.has(path)) await this.historyReloadDocument(path, result.results.find(entry => entry.path === path)?.outcome, generation).catch(() => {});
+    for (const path of paths) if (this.documents?.has(path)) { const outcome = result.results.find(entry => entry.path === path)?.outcome; await this.historyReloadDocument(path, outcome === 'partial' ? 'restored' : outcome, generation).catch(() => {}); }
     const message = t("還原完成：{ok} 成功，{failed} 失敗","Restore finished: {ok} succeeded, {failed} failed",{ok:result.results.length - failed,failed});
     this.historyStatus('snapshots', message); toast(message, failed > 0);
     const again = await this.hist('read', 'history.diff', { from: { snapshot: item.id }, to: { current: true } }, generation);

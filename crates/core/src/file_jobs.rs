@@ -18,11 +18,17 @@ pub struct TransferOptions {
     #[serde(default)]
     pub cut: bool,
 }
+/// Transfers compare signatures to detect conflicts and source changes, so
+/// they ask for content-strength signatures.
 fn stat(driver: &Driver, path: &str) -> Result<Value> {
-    driver.read.invoke(R::Stat, json!(path))?.json()
+    driver
+        .read
+        .invoke(R::Stat, json!({"path":path,"strong":true}))?
+        .json()
 }
 fn chmod(driver: &Driver, path: &str, mode: &str) -> Result<()> {
-    let metadata = stat(driver, path)?;
+    // chmod accepts a metadata signature; no content digest is needed.
+    let metadata = driver.read.invoke(R::Stat, json!(path))?.json()?;
     driver.write.invoke(
         W::Chmod,
         json!({"path":path,"mode":mode,"signature":metadata["signature"]}),
