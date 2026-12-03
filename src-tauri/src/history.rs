@@ -12,9 +12,10 @@ use shell_projection_core::{
     target::Driver,
 };
 use std::{
+    collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering},
 };
 use tauri::{Emitter, Manager};
 
@@ -104,11 +105,39 @@ fn apply_to_session(history: &DesktopHistory, current: &Session) -> Option<Strin
     )
 }
 
-/// Apply the preference to one session. A failure never blocks the session;
-/// it is shown as a notice instead.
-pub fn attach_session(app: &tauri::AppHandle, current: &Session) {
-    let state = app.state::<DesktopState>();
-    if let Some(warning) = apply_to_session(&state.history, current) {
+/// Register a connecting session and apply the preference to it. The preference
+/// update only walks registered sessions, so a change that lands between the
+/// first application and the registration would be missed; applying again after
+/// the insert closes that gap (no lock is held across the two steps, and the
+/// application itself reads the preference under the session's write lock).
+/// Returns the warning of the last application.
+pub fn register_session(
+    history: &DesktopHistory,
+    sessions: &Mutex<HashMap<String, Arc<Session>>>,
+    current: &Arc<Session>,
+) -> Result<Option<String>> {
+    register_with(history, sessions, current, || {})
+}
+
+fn register_with(
+    history: &DesktopHistory,
+    sessions: &Mutex<HashMap<String, Arc<Session>>>,
+    current: &Arc<Session>,
+    after_attach: impl FnOnce(),
+) -> Result<Option<String>> {
+    apply_to_session(history, current);
+    after_attach();
+    sessions
+        .lock()
+        .map_err(|_| "連線鎖錯誤")?
+        .insert(current.profile_id.clone(), current.clone());
+    Ok(apply_to_session(history, current))
+}
+
+/// Show the warning of an attach, if any, as a notice. A failure never blocks
+/// the session.
+pub fn report_attach(app: &tauri::AppHandle, current: &Session, warning: Option<String>) {
+    if let Some(warning) = warning {
         notice(
             app,
             current,
@@ -132,8 +161,9 @@ pub fn apply_preference(app: &tauri::AppHandle) {
         .lock()
         .map(|sessions| sessions.values().cloned().collect())
         .unwrap_or_default();
+    let state = app.state::<DesktopState>();
     for current in sessions {
-        attach_session(app, &current);
+        report_attach(app, &current, apply_to_session(&state.history, &current));
     }
 }
 
@@ -453,6 +483,56 @@ mod tests {
             assert!(change.join().unwrap().is_none());
         });
         assert!(!current.driver.write.intercepted());
+        current.driver.disconnect();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A preference change that lands after the recorder is attached but before the
+    /// session is in the session map (where the preference update looks) still reaches it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn preference_change_during_registration_reaches_the_session() {
+        let data = temp("register");
+        let history = DesktopHistory::new(data.clone(), true);
+        let driver = Driver::macos().unwrap();
+        driver
+            .read
+            .invoke(
+                shell_projection_core::operations::ReadOperation::Info,
+                Value::Null,
+            )
+            .unwrap();
+        let current = Arc::new(Session {
+            profile: json!({"type":"local","label":"Local"}),
+            info: Mutex::new(json!({"hostname":"test-host"})),
+            profile_id: "local".into(),
+            driver,
+            generation: 1,
+            writes: Mutex::new(()),
+            serial: None,
+        });
+        let sessions = Mutex::new(HashMap::<String, Arc<Session>>::new());
+        // The user turns recording off now; the update finds no registered session yet.
+        let turn_off = || {
+            assert!(
+                current.driver.write.intercepted(),
+                "attached before the change"
+            );
+            history.enabled.store(false, Ordering::Relaxed);
+            for registered in sessions.lock().unwrap().values() {
+                apply_to_session(&history, registered);
+            }
+        };
+        assert!(
+            register_with(&history, &sessions, &current, turn_off)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !current.driver.write.intercepted(),
+            "the session kept recording after the preference was turned off"
+        );
+        assert!(sessions.lock().unwrap().contains_key("local"));
         current.driver.disconnect();
         std::fs::remove_dir_all(data).unwrap();
     }

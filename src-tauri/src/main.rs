@@ -340,12 +340,8 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         writes: Mutex::new(()),
         serial,
     });
-    history::attach_session(app, &current);
-    state
-        .sessions
-        .lock()
-        .map_err(|_| "連線鎖錯誤")?
-        .insert(current.profile_id.clone(), current.clone());
+    let warning = history::register_session(&state.history, &state.sessions, &current)?;
+    history::report_attach(app, &current, warning);
     if legacy {
         *state.session.lock().map_err(|_| "連線鎖錯誤")? = Some(current.clone());
         let _ = app.emit_to("main", "session", devices::describe(&current)?);

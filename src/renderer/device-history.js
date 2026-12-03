@@ -315,7 +315,7 @@ DeviceApp.prototype.historyRestore = function() {
     toast(warned ? `${this.tools.get('history').status.textContent} · ${warned}` : this.tools.get('history').status.textContent, outcome === 'partial' || !!warned);
     await this.historyLoadFiles(); await this.historySelectFile(path, version.id);
     if (warned) this.historyStatus('history', warned);
-  });
+  }).finally(() => this.historyUi?.refreshState());
 };
 // Bring the editor in line with the device after a restore.
 DeviceApp.prototype.historyReloadDocument = async function(path, outcome, generation) {
