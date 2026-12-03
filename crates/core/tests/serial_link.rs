@@ -54,28 +54,79 @@ struct Faults {
     /// One-shot hook: runs before the first host write that `matches`.
     on_write: Mutex<Option<WriteHook>>,
     injected: AtomicU64,
-    rng: Mutex<u64>,
+    /// Independent generators for host-to-target faults, target-to-host
+    /// faults and test data, so that one stream's fault positions do not
+    /// depend on how the other stream's bytes happened to interleave.
+    tx_rng: Mutex<u64>,
+    rx_rng: Mutex<u64>,
+    data_rng: Mutex<u64>,
 }
+
+/// Environment variable that replays a fault-injection run: every test
+/// prints the seed it uses at start (`fault seed: 0x...`).
+const SEED_VAR: &str = "SP_FAULT_SEED";
+
+fn splitmix(x: &mut u64) -> u64 {
+    *x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn xorshift(state: &Mutex<u64>) -> u64 {
+    let mut s = state.lock().unwrap();
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    *s
+}
+
 impl Faults {
+    /// Seeded from `SP_FAULT_SEED` (decimal or `0x` hex) if set, else from
+    /// the clock. The seed is printed so a failure can be replayed.
     fn new() -> Arc<Self> {
+        let seed = match std::env::var(SEED_VAR) {
+            Ok(text) => {
+                let text = text.trim();
+                match text.strip_prefix("0x") {
+                    Some(hex) => u64::from_str_radix(hex, 16),
+                    None => text.parse(),
+                }
+                .unwrap_or_else(|_| panic!("{SEED_VAR}={text} is not a number"))
+            }
+            Err(_) => {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64
+            }
+        };
+        eprintln!(
+            "fault seed: {seed:#x} (replay with {SEED_VAR}={seed:#x}; thread {:?})",
+            std::thread::current().name().unwrap_or("?")
+        );
         let f = Self::default();
-        *f.rng.lock().unwrap() = 0x9e37_79b9_7f4a_7c15
-            ^ std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos() as u64;
+        let mut mix = seed;
+        for slot in [&f.tx_rng, &f.rx_rng, &f.data_rng] {
+            // xorshift must not start at zero.
+            *slot.lock().unwrap() = splitmix(&mut mix) | 1;
+        }
         Arc::new(f)
     }
+    /// Test data (payloads, tokens).
     fn rand(&self) -> u64 {
-        let mut s = self.rng.lock().unwrap();
-        *s ^= *s << 13;
-        *s ^= *s >> 7;
-        *s ^= *s << 17;
-        *s
+        xorshift(&self.data_rng)
     }
-    fn hit(&self, ppm: &AtomicU32) -> bool {
+    fn hit_with(state: &Mutex<u64>, ppm: &AtomicU32) -> bool {
         let p = ppm.load(Ordering::Relaxed);
-        p > 0 && self.rand() % 1_000_000 < p as u64
+        p > 0 && xorshift(state) % 1_000_000 < p as u64
+    }
+    fn hit_tx(&self, ppm: &AtomicU32) -> bool {
+        Self::hit_with(&self.tx_rng, ppm)
+    }
+    fn hit_rx(&self, ppm: &AtomicU32) -> bool {
+        Self::hit_with(&self.rx_rng, ppm)
     }
 }
 
@@ -90,11 +141,34 @@ struct TestLink {
     // A write of the guarded line is being discarded (the transport writes
     // a line in several pieces).
     dropping_tx: bool,
+    // The line written so far (since the last CR, before injected faults).
+    // The transport writes a line in pieces of varying size; the hooks
+    // below look at the whole line, not at one piece.
+    line: Vec<u8>,
     // 1 right after a frame start byte (for `mangle_kind`).
     mangle: u8,
+    /// `SP_SERIAL_RAWLOG=<dir>`: every byte the shell received (after
+    /// injection) and sent (before injection), with timestamps.
+    rawlog: Option<(fs::File, Instant)>,
 }
 impl TestLink {
+    fn log(&mut self, dir: &str, data: &[u8]) {
+        if let Some((file, start)) = self.rawlog.as_mut()
+            && !data.is_empty()
+        {
+            let _ = io::Write::write_all(
+                file,
+                format!(
+                    "{:.3} {dir} {}\n",
+                    start.elapsed().as_secs_f64(),
+                    data.escape_ascii()
+                )
+                .as_bytes(),
+            );
+        }
+    }
     fn rx_filter(&mut self, data: &[u8]) {
+        self.log("<", data);
         let f = self.faults.clone();
         for &byte in data {
             if self.dropping {
@@ -126,19 +200,19 @@ impl TestLink {
                 self.pending_rs = true;
                 continue;
             }
-            if f.hit(&f.rx_noise) {
+            if f.hit_rx(&f.rx_noise) {
                 f.injected.fetch_add(1, Ordering::Relaxed);
                 self.backlog
                     .extend(b"\r\n[  42.123456] usb 1-1: noise line between frames\r\n\x1b[6n");
             }
-            if f.hit(&f.rx_drop) {
+            if f.hit_rx(&f.rx_drop) {
                 f.injected.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let mut b = byte;
-            if f.hit(&f.rx_corrupt) {
+            if f.hit_rx(&f.rx_corrupt) {
                 f.injected.fetch_add(1, Ordering::Relaxed);
-                b ^= 1 << (f.rand() % 8);
+                b ^= 1 << (xorshift(&f.rx_rng) % 8);
             }
             self.backlog.push_back(b);
             let kind = f.mangle_kind.load(Ordering::SeqCst);
@@ -200,7 +274,12 @@ impl SerialLink for TestLink {
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let f = self.faults.clone();
-        if data.windows(10).any(|w| w == b"036P%s:%s:")
+        let start = self.line.len();
+        self.line.extend_from_slice(data);
+        let line = &self.line[self.line.iter().take_while(|b| **b < 0x20).count()..];
+        if self.line[start.saturating_sub(9)..]
+            .windows(10)
+            .any(|w| w == b"036P%s:%s:")
             || data.contains(&0x03)
             || data.contains(&0x15)
         {
@@ -209,17 +288,25 @@ impl SerialLink for TestLink {
         let hook = {
             let mut slot = f.on_write.lock().unwrap();
             match slot.as_ref() {
-                Some((matches, _)) if matches(data) => slot.take(),
+                Some((matches, _)) if matches(line) => slot.take(),
                 _ => None,
             }
         };
         if let Some((_, run)) = hook {
             run();
         }
-        if data.starts_with(b"w=0;base64 -d>${_spd:?}/g")
+        // The guarded upload is the only line that starts like this; drop it
+        // from its first piece on, however short that piece is.
+        const GUARDED: &[u8] = b"w=0;base64 -d>${_spd:?}/g";
+        if start == 0
+            && line.len() >= 14
+            && GUARDED.starts_with(&line[..line.len().min(GUARDED.len())])
             && f.drop_guarded.swap(false, Ordering::SeqCst)
         {
             self.dropping_tx = true;
+        }
+        if let Some(end) = self.line.iter().rposition(|b| *b == b'\r') {
+            self.line.drain(..=end);
         }
         if self.dropping_tx {
             // The guarded frame ends with ":\r:\r"; drop it whole.
@@ -228,14 +315,14 @@ impl SerialLink for TestLink {
         }
         let mut out = Vec::with_capacity(data.len());
         for &byte in data {
-            if f.hit(&f.tx_drop) {
+            if f.hit_tx(&f.tx_drop) {
                 f.injected.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let mut b = byte;
-            if f.hit(&f.tx_corrupt) {
+            if f.hit_tx(&f.tx_corrupt) {
                 f.injected.fetch_add(1, Ordering::Relaxed);
-                b ^= 1 << (f.rand() % 7);
+                b ^= 1 << (xorshift(&f.tx_rng) % 7);
                 // Line noise turning into VINTR would legitimately interrupt the
                 // target; that is reported (not silent) but makes runs flaky.
                 // Likewise VEOF (logs the shell out when stty is missing),
@@ -246,6 +333,7 @@ impl SerialLink for TestLink {
             }
             out.push(b);
         }
+        self.log(">", &out);
         let baud = f.baud.load(Ordering::Relaxed);
         if baud == 0 {
             return self.inner.write_all(&out);
@@ -332,7 +420,7 @@ impl Rig {
 
 /// Which tools the target shell can see. Hidden tools are removed from a
 /// private PATH so the transport genuinely negotiates its fallbacks.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Profile {
     /// Everything macOS provides (base64 + cksum + stty).
     Full,
@@ -340,12 +428,15 @@ enum Profile {
     OpenWrt,
     /// No checksum tool and no hexdump: printf upload, od download, host read-back.
     Bare,
+    /// OpenWrt-like, and `head` exists but rejects `-c` (some BusyBox builds).
+    HeadWithoutC,
 }
 impl Profile {
     fn hidden(self) -> &'static [&'static str] {
         match self {
             Profile::Full => &[],
             Profile::OpenWrt => &["base64", "od", "cksum", "stty", "sha256sum"],
+            Profile::HeadWithoutC => &["base64", "od", "cksum", "stty", "sha256sum", "head"],
             Profile::Bare => &[
                 "base64",
                 "cksum",
@@ -373,6 +464,15 @@ fn path_for(dir: &Path, profile: Profile) -> String {
                     let _ = std::os::unix::fs::symlink(entry.path(), bin.join(name.as_ref()));
                 }
             }
+        }
+        if profile == Profile::HeadWithoutC {
+            let head = bin.join("head");
+            fs::write(
+                &head,
+                "#!/bin/sh\nfor a; do case $a in -c*) echo \"head: invalid option -- 'c'\" >&2; exit 1;; esac; done\nexec /usr/bin/head \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&head, fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
     bin.to_string_lossy().into_owned()
@@ -424,6 +524,22 @@ fn spawn_on(slave: &OwnedFd, dir: &Path, tmpdir: &Path, profile: Profile) -> Chi
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         command.pre_exec(|| {
+            // A console login shell starts with default signal handling. A
+            // harness launched from a non-interactive shell with `&` inherits
+            // SIGINT/SIGQUIT ignored, and the target's commands would inherit
+            // that too: Ctrl-C (resync) could then not stop a program that a
+            // corrupted line left reading the console.
+            for signal in [
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
             libc::setsid();
             libc::ioctl(0, libc::TIOCSCTTY as _, 0);
             Ok(())
@@ -442,7 +558,16 @@ fn test_link(master: OwnedFd, faults: Arc<Faults>) -> TestLink {
         pending_rs: false,
         dropping: false,
         dropping_tx: false,
+        line: Vec::new(),
         mangle: 0,
+        rawlog: std::env::var_os("SP_SERIAL_RAWLOG").map(|dir| {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("rig")
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let path = Path::new(&dir).join(format!("{name}-{}.log", std::process::id()));
+            (fs::File::create(path).unwrap(), Instant::now())
+        }),
     }
 }
 
@@ -455,7 +580,7 @@ fn rig_with(profile: Profile, baud: u32, latency: Duration, faults: Arc<Faults>)
         profile,
         baud,
         latency,
-        faults,
+        faults: Some(faults),
         ..Opts::default()
     })
 }
@@ -464,7 +589,8 @@ struct Opts {
     profile: Profile,
     baud: u32,
     latency: Duration,
-    faults: Arc<Faults>,
+    /// A fresh (seeded, see `Faults::new`) set when None.
+    faults: Option<Arc<Faults>>,
     /// Share an existing directory (HOME and default TMPDIR) instead of a
     /// fresh one, e.g. two shells on one "device".
     dir: Option<PathBuf>,
@@ -478,7 +604,7 @@ impl Default for Opts {
             profile: Profile::Full,
             baud: 0,
             latency: Duration::from_secs(2),
-            faults: Faults::new(),
+            faults: None,
             dir: None,
             tmpdir: None,
             takeover: true,
@@ -499,7 +625,7 @@ fn build(opts: Opts) -> Rig {
     let profile = opts.profile;
     let (master, slave) = open_pty();
     let child = spawn_on(&slave, &dir, &tmpdir, profile);
-    let faults = opts.faults;
+    let faults = opts.faults.unwrap_or_else(Faults::new);
     faults.baud.store(opts.baud, Ordering::SeqCst);
     let config = SerialConfig {
         baud: if opts.baud == 0 { 115200 } else { opts.baud },
@@ -607,6 +733,12 @@ fn serial_driver_openwrt_toolset_hexdump_md5_printf() {
 #[test]
 fn serial_driver_bare_toolset_od_without_checksums() {
     functional(Profile::Bare);
+}
+/// `head` is chosen by trying `head -c`, not by its presence: output capture
+/// (and so system.info) must work when it rejects the flag.
+#[test]
+fn serial_driver_head_without_c_flag() {
+    functional(Profile::HeadWithoutC);
 }
 
 fn functional(profile: Profile) {
@@ -895,20 +1027,43 @@ fn serial_throughput_at_9600_baud() {
     throughput(Profile::Full, 9600, 2048);
 }
 
+// Eight rounds per profile, with payloads growing by round. The rounds are
+// split over several tests (each its own session and shell) so they run in
+// parallel; rates and sizes are those of one eight-round session.
 #[test]
-fn serial_faults_full_toolset() {
-    faults_case(Profile::Full);
+fn serial_faults_full_toolset_rounds_0_to_3() {
+    faults_case(Profile::Full, 0..4);
 }
 #[test]
-fn serial_faults_openwrt_toolset() {
-    faults_case(Profile::OpenWrt);
+fn serial_faults_full_toolset_rounds_4_to_7() {
+    faults_case(Profile::Full, 4..8);
 }
 #[test]
-fn serial_faults_bare_toolset() {
-    faults_case(Profile::Bare);
+fn serial_faults_openwrt_toolset_rounds_0_to_3() {
+    faults_case(Profile::OpenWrt, 0..4);
+}
+#[test]
+fn serial_faults_openwrt_toolset_rounds_4_to_7() {
+    faults_case(Profile::OpenWrt, 4..8);
+}
+#[test]
+fn serial_faults_bare_toolset_rounds_0_to_1() {
+    faults_case(Profile::Bare, 0..2);
+}
+#[test]
+fn serial_faults_bare_toolset_rounds_2_to_3() {
+    faults_case(Profile::Bare, 2..4);
+}
+#[test]
+fn serial_faults_bare_toolset_rounds_4_to_5() {
+    faults_case(Profile::Bare, 4..6);
+}
+#[test]
+fn serial_faults_bare_toolset_rounds_6_to_7() {
+    faults_case(Profile::Bare, 6..8);
 }
 
-fn faults_case(profile: Profile) {
+fn faults_case(profile: Profile, rounds: std::ops::Range<usize>) {
     let faults = Faults::new();
     // The same rates for every profile, including the one without any
     // checksum tool (long hex replies, read twice).
@@ -931,8 +1086,7 @@ fn faults_case(profile: Profile) {
     fs::write(&text, "initial\n").unwrap();
     let (mut ok, mut failed) = (0, 0);
     let started = Instant::now();
-    let rounds = 8;
-    for i in 0..rounds {
+    for i in rounds.clone() {
         if !r.transport.connected() {
             break;
         }
@@ -1028,7 +1182,7 @@ fn faults_case(profile: Profile) {
         started.elapsed()
     );
     assert!(faults.injected.load(Ordering::Relaxed) > 20);
-    assert!(ok >= rounds * 3, "too few successful operations");
+    assert!(ok >= rounds.len() * 3, "too few successful operations");
     assert!(
         r.transport.connected(),
         "faults at this rate must be recovered without disconnecting"
@@ -1207,6 +1361,38 @@ fn serial_port_is_exclusive_in_process_and_across_processes() {
     holder.wait().unwrap();
     let after = SerialTransport::connect(&path, 115200, silent()).unwrap();
     after.disconnect();
+}
+
+const E_NOT_READING: &str = "Target 沒有讀取 Serial 輸入（可能正在關機或重新開機），已捨棄未送達的輸入並返回主控台模式；請等 Target 就緒後再啟用 Serial GUI";
+
+/// A target that takes no input (a virtual console whose guest is
+/// rebooting: nothing reads the pty master) must not be left with queued
+/// protocol text. The transport notices within about half a second,
+/// discards what was not taken and stays connected in console mode.
+#[test]
+fn serial_target_not_reading_input_is_left_without_a_backlog() {
+    use std::os::fd::AsRawFd;
+    let (master, slave) = open_pty();
+    let path = pty_name(&slave);
+    let transport =
+        SerialTransport::connect(&path, 115200, shell_projection_core::transport::silent_events())
+            .unwrap();
+    let started = Instant::now();
+    let error = transport.gui_mode(true).unwrap_err();
+    assert_eq!(error, E_NOT_READING);
+    // Given up after two unanswered pings (2.5 s each), not after reply
+    // timeouts and resync rounds.
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    assert!(transport.connected() && !transport.gui_active());
+    // Whatever the "guest" reads now is at most the first piece of one line.
+    let mut buf = [0u8; 4096];
+    // SAFETY: non-blocking read into a local buffer.
+    let n = unsafe {
+        libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+    };
+    assert!(n <= 16, "{n} bytes were left queued for the target");
+    transport.disconnect();
 }
 
 // ---- stale staging --------------------------------------------------------

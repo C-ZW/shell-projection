@@ -13,6 +13,16 @@ pub trait SerialLink: Send {
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
     /// Writes all bytes or fails. A failure is treated as a broken link.
     fn write_all(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Bytes written but not yet taken by the other end (`TIOCOUTQ`), or
+    /// `None` when the link cannot tell. On a real UART this drains at the
+    /// line rate; on a virtual console (QEMU pty) only while the guest reads.
+    fn pending(&mut self) -> io::Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Discards bytes written but not yet taken by the other end.
+    fn discard_output(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Stand-in after the transport closed its link: the real descriptor (and
@@ -64,6 +74,17 @@ impl SerialLink for PortLink {
             .map_err(io::Error::other)?;
         io::Write::write_all(&mut self.0, data)?;
         io::Write::flush(&mut self.0)
+    }
+    fn pending(&mut self) -> io::Result<Option<usize>> {
+        self.0
+            .bytes_to_write()
+            .map(|n| Some(n as usize))
+            .map_err(io::Error::other)
+    }
+    fn discard_output(&mut self) -> io::Result<()> {
+        self.0
+            .clear(serialport::ClearBuffer::Output)
+            .map_err(io::Error::other)
     }
 }
 
@@ -263,6 +284,22 @@ mod fd {
                     continue;
                 }
                 return Err(e);
+            }
+            Ok(())
+        }
+        fn pending(&mut self) -> io::Result<Option<usize>> {
+            let mut n: libc::c_int = 0;
+            // SAFETY: TIOCOUTQ writes one int.
+            if unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::TIOCOUTQ, &mut n) } != 0 {
+                // Not a tty (pipe, socket): unknown.
+                return Ok(None);
+            }
+            Ok(Some(n.max(0) as usize))
+        }
+        fn discard_output(&mut self) -> io::Result<()> {
+            // SAFETY: tcflush on a descriptor we own.
+            if unsafe { libc::tcflush(self.fd.as_raw_fd(), libc::TCOFLUSH) } != 0 {
+                return Err(io::Error::last_os_error());
             }
             Ok(())
         }
