@@ -32,7 +32,7 @@ pub struct OperationDescriptor {
 pub fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
-fn output(properties: Value, required: &[&str]) -> Value {
+pub(crate) fn output(properties: Value, required: &[&str]) -> Value {
     let mut schema = object(properties, required);
     schema["additionalProperties"] = json!(true);
     schema
@@ -43,7 +43,7 @@ pub fn session_schema() -> Value {
         &["id", "generation"],
     )
 }
-fn descriptor(
+pub(crate) fn descriptor(
     id: &str,
     source: SourceKind,
     description: &str,
@@ -71,7 +71,7 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         &["path", "content", "version", "bytes"],
     );
     let stat = output(
-        json!({"path":path,"exists":{"type":"boolean"},"type":{"enum":["file","directory","link","special"]},"size":{"type":"integer","minimum":0},"mode":string,"modified":string,"signature":token,"uid":string,"gid":string,"link":string}),
+        json!({"path":path,"exists":{"type":"boolean"},"type":{"enum":["file","directory","link","special"]},"size":{"type":"integer","minimum":0},"mode":string,"modified":string,"signature":token,"sha256":{"type":"string","description":"Content SHA-256; only from a strong stat of a regular file, when computable."},"uid":string,"gid":string,"link":string,"strategy":{"enum":["native","shellFallback","hostEmulated"]},"precision":{"type":"object","description":"modified: seconds|unknown; signature: native|content|metadata; size and link: exact|unknown. Unknown fields are omitted, never invented."}}),
         &["path", "exists"],
     );
     let entry = output(
@@ -83,7 +83,7 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         &["path", "entries", "fetchedAt"],
     );
     let info = output(
-        json!({"home":path,"hostname":string,"os":string,"user":string,"tools":{"type":"array","items":string}}),
+        json!({"home":path,"hostname":string,"os":string,"user":string,"tools":{"type":"array","items":string},"strategies":{"type":"object","description":"Per-operation strategy chosen at probe time: native, shellFallback, hostEmulated or unsupported, with via, precision and reason."}}),
         &["home", "hostname", "os", "user", "tools"],
     );
     let mut operations = vec![
@@ -106,8 +106,8 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "files.stat",
             Read,
-            "Inspect one path, including existence and an opaque metadata signature. Does not follow symbolic links.",
-            path.clone(),
+            "Inspect one path, including existence and an opaque metadata signature. Does not follow symbolic links. Pass {path, strong: true} for a signature that changes with the content (needed for files.install over an existing file); on targets without stat this reads or hashes the file, so plain stats skip it and report precision.signature \"metadata\". Strong stats of regular files include sha256 when it could be computed.",
+            json!({"oneOf":[path.clone(),object(json!({"path":path,"strong":{"type":"boolean","default":false}}),&["path"])]}),
             stat.clone(),
             json!("/tmp/example.txt"),
         ),
@@ -122,9 +122,9 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "files.search",
             Read,
-            "Search one explicit session folder without following symbolic-link directories. Content mode requires limits.searchContent. Returns at most 2000 paths; inspect truncated and warning.",
+            "Search one explicit session folder without following symbolic-link directories. Content mode requires limits.searchContent. Returns at most 2000 paths; inspect truncated and warning. When the capability strategy for content mode is hostEmulated, file contents are pulled and searched on the PC under a byte budget (limits.searchContentBytes; budget may only lower it) and the result carries a budget object.",
             object(
-                json!({"root":path,"query":{"type":"string","minLength":1,"maxLength":512},"mode":{"enum":["name","content"]},"recursive":{"type":"boolean","default":true}}),
+                json!({"root":path,"query":{"type":"string","minLength":1,"maxLength":512},"mode":{"enum":["name","content"]},"recursive":{"type":"boolean","default":true},"budget":{"type":"integer","minimum":1,"description":"Optional lower byte budget for PC-side content search."}}),
                 &["root", "query", "mode"],
             ),
             output(
@@ -304,7 +304,7 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "files.install",
             Write,
-            "Low-level transfer primitive: install a staged path using an expected destination signature, or null if absent. Prefer files_transfer.",
+            "Low-level transfer primitive: install a staged path using an expected destination signature from files.stat with strong: true, or null if absent. Metadata-only signatures are refused for overwrites. Prefer files_transfer.",
             object(
                 json!({"from":path,"to":path,"expected":{"type":["string","null"]}}),
                 &["from", "to", "expected"],
@@ -319,6 +319,18 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         }
         if op.operation.starts_with("terminal.") {
             op.result_kind = ResultKind::Stream;
+        }
+        // With PC-side history attached, a write whose previous content could not
+        // be stored still proceeds and reports historyWarning.
+        let warning = json!({"type":"string","description":"Present when PC-side history could not store a state for this write. The device write itself succeeded."});
+        if matches!(
+            op.operation.as_str(),
+            "files.rename" | "files.remove" | "files.install"
+        ) {
+            op.output_schema = json!({"oneOf":[{"type":"null"},output(json!({"historyWarning":warning}),&["historyWarning"])]});
+        }
+        if matches!(op.operation.as_str(), "files.write" | "files.create") {
+            op.output_schema["properties"]["historyWarning"] = warning;
         }
     }
     operations
@@ -351,7 +363,8 @@ pub fn capabilities(driver: &crate::target::Driver, info: &Value, surface: Surfa
     let mut result = driver.capabilities(info);
     for op in builtins() {
         if let Some(reason) = surface_reason(&op, surface) {
-            result["operations"][&op.operation] = json!({"supported":false,"reason":reason});
+            result["operations"][&op.operation] =
+                json!({"supported":false,"reason":reason,"strategy":"unsupported"});
         }
     }
     if !driver.transport.connected() {
@@ -360,7 +373,7 @@ pub fn capabilities(driver: &crate::target::Driver, info: &Value, surface: Surfa
             .into_iter()
             .flat_map(|ops| ops.values_mut())
         {
-            *capability = json!({"supported":false,"reason":"Session is disconnected. Reconnect and obtain a fresh session reference."});
+            *capability = json!({"supported":false,"reason":"Session is disconnected. Reconnect and obtain a fresh session reference.","strategy":"unsupported"});
         }
     }
     result
@@ -375,7 +388,7 @@ pub fn discover(
     let operations:Vec<_>=builtins().into_iter().filter_map(|op| {
         let capability=caps["operations"][&op.operation].clone();
         if !include_unsupported && capability["supported"] != true { return None; }
-        Some(json!({"descriptor":op,"capability":if capability.is_null(){json!({"supported":false,"reason":"Not implemented by this session."})}else{capability}}))
+        Some(json!({"descriptor":op,"capability":if capability.is_null(){json!({"supported":false,"reason":"Not implemented by this session.","strategy":"unsupported"})}else{capability}}))
     }).collect();
     json!({"apiVersion":crate::api::VERSION,"operations":operations,"limits":caps["limits"]})
 }

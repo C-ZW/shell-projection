@@ -1,6 +1,6 @@
 # 單人自訂 App
 
-自訂 App 是本機保存的宣告式定義，將表單、畫面與 CLI 操作組合成桌面工具。不含 Agent、MCP、帳號、團隊或應用商店。
+自訂 App 是本機保存的宣告式定義，將表單、畫面與 CLI 操作組合成桌面工具。不含帳號、團隊或應用商店。MCP 只能用 `app_describe` 檢視定義，不能執行這類 App；由 Agent 撰寫的 App 見 [html-apps.md](html-apps.md)。
 
 ## 使用方式
 
@@ -68,7 +68,7 @@ App 表單與畫面
 
 現有內建工具使用固定 Rust operation enum；自訂 App 使用獨立的動態操作名稱與 `AppReadSource`／`AppWriteSource`，遵循相同讀寫分離原則。動態操作不必修改內建 enum。
 
-同一個 App 可以把 reader 綁到已連線裝置、writer 綁到本機 Mac，也可綁到同一裝置。第一版沿用桌面的單一活動 SSH／Serial／Local session，另提供明確選擇的本機 Mac target；尚未提供同時多條 SSH 連線。不要把「目前連線」當成永久裝置身分：每個儲存的連線都有固定 `profile-…` ID。連線變動會保留綁定、標記資料過期並暫停讀取；原裝置再次連接後，依 App 的開啟讀取與自動更新設定恢復讀取。Rust 同時檢查固定連線 ID 與 session generation，另一個連線或舊請求不能套用到新 session。
+同一個 App 可以把 reader 綁到已連線裝置、writer 綁到本機 Mac，也可綁到同一裝置。桌面可以同時保持多個 SSH、Serial 與本機 session，每個 target 別名各自綁定到一個已儲存的連線，也可綁定到明確選擇的本機 Mac。不要把「目前連線」當成永久裝置身分：每個儲存的連線都有固定 `profile-…` ID。連線變動會保留綁定、標記資料過期並暫停讀取；原裝置再次連接後，依 App 的開啟讀取與自動更新設定恢復讀取。Rust 同時檢查固定連線 ID 與 session generation，另一個連線或舊請求不能套用到新 session。
 
 App 定義不包含連線帳密，也不會匯出 runtime 的 target 綁定。明確選擇的「這台 Mac」不依賴活動連線，斷開 SSH 不會把它改成另一個 target。
 

@@ -3,6 +3,7 @@ const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { printSmokeProgress, keepSmokeProgress, sampleHungApp } = require('./smoke-progress.cjs');
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 (async () => {
@@ -27,11 +28,16 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     await fs.mkdir(path.join(root, 'profile'));
     await fs.writeFile(path.join(root, 'profile', 'connections.json'), JSON.stringify({ profiles: [], hosts }), { mode: 0o600 });
     await fs.writeFile(path.join(root, 'devices.json'), JSON.stringify(profiles), { mode: 0o600 });
+    // Console log of the simulated serial-login device (smoke_console_log.js), including a rotated file.
+    const serialLogs = path.join(root, 'profile', 'serial-logs');
+    await fs.mkdir(serialLogs, { mode: 0o700 });
+    await fs.writeFile(path.join(serialLogs, 'profile-5e71a1.log'), '=== serial session /dev/test 115200 ===\n[2026-01-01T00:00:00Z] U-Boot smoke console line\n', { mode: 0o600 });
+    await fs.writeFile(path.join(serialLogs, 'profile-5e71a1.log.1'), '[2025-12-31T23:59:59Z] rotated smoke line\n', { mode: 0o600 });
     execFileSync(process.execPath, ['scripts/build-frontend.cjs'], { stdio: 'inherit' });
     execFileSync('cargo', ['build', '--locked', '-p', 'shell-projection'], { stdio: 'inherit' });
     const code = await new Promise((resolve, reject) => {
       const child = spawn(path.resolve('target/debug/shell-projection'), [], { env: { ...process.env, SHELL_PROJECTION_SMOKE: root }, stdio: 'inherit' });
-      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Device UI test timeout')); }, 150000);
+      const timer = setTimeout(() => { sampleHungApp(child.pid, 'device-ui'); child.kill('SIGKILL'); reject(new Error('Device UI test timeout')); }, 150000);
       child.on('error', error => { clearTimeout(timer); reject(error); });
       child.on('exit', code => { clearTimeout(timer); resolve(code); });
     });
@@ -39,12 +45,19 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     await fs.mkdir('artifacts', { recursive: true });
     await fs.writeFile('artifacts/device-smoke.json', JSON.stringify(result, null, 2));
     if (code !== 0 || !result.ok) throw new Error(result.error || 'Device test failed');
+    // History is recorded in the isolated profile, not the real application data directory.
+    const stored = await fs.readdir(path.join(root, 'profile', 'history'));
+    if (!stored.some(name => name.startsWith('profile-'))) throw new Error('Desktop history was not stored in the smoke profile');
     const a = docker('exec', containers[0], 'cat', '/home/fixture/Desktop/device.txt');
     const b = docker('exec', containers[1], 'cat', '/home/fixture/Desktop/device.txt');
     if (a !== 'A edited' || b !== 'B original') throw new Error(`Write isolation failed: ${a} / ${b}`);
     console.log('Device UI passed:', result.tests.join(', '));
     execFileSync(process.execPath, ['scripts/test-mcp.cjs'], { stdio: 'inherit', env: { ...process.env, PROJECTION_MCP_FIXTURE: JSON.stringify(profiles) } });
+  } catch (error) {
+    printSmokeProgress(root);
+    throw error;
   } finally {
+    keepSmokeProgress(root);
     for (const name of containers.reverse()) docker('rm', '-f', name);
     await fs.rm(root, { recursive: true, force: true });
   }

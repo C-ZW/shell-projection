@@ -1,0 +1,1531 @@
+//! History operations: catalog descriptors, dispatch, snapshots, diff and restore.
+//!
+//! History lives on the PC, so these operations are addressed by a stable device
+//! id rather than a live session. Operations that must touch the device
+//! (snapshot creation, diff against current content, restore) additionally take
+//! a live session reference whose id is the device id.
+use super::{History, Skipped, Snapshot, SnapshotFile, State, Version, hook, sha256};
+use crate::{
+    Result,
+    api::{SessionRef, require},
+    file_ops::CHUNK,
+    operation_catalog::{OperationDescriptor, SourceKind, descriptor, object, output},
+    operations::{ReadOperation as R, ReadOutput, WriteOperation as W},
+    target::{Driver, MAX_FILE, absolute_path},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use similar::TextDiffConfig;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+/// Envelope for `history_read` / `history_write`. Exactly one device is
+/// addressed: `device`, or the id of `session` (whose generation is checked by
+/// the adapter when the operation needs the device).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryRequest {
+    pub api_version: u32,
+    pub operation: String,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub session: Option<SessionRef>,
+    #[serde(default)]
+    pub input: Value,
+}
+impl HistoryRequest {
+    pub fn device(&self) -> Result<Option<String>> {
+        match (&self.device, &self.session) {
+            (Some(d), Some(s)) if *d != s.id => {
+                Err("INVALID_REQUEST: device and session.id address different devices".into())
+            }
+            (Some(d), _) => Ok(Some(d.clone())),
+            (None, Some(s)) => Ok(Some(s.id.clone())),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+/// When an operation needs a live session.
+#[derive(Clone, Copy, PartialEq)]
+enum Needs {
+    NoDevice,
+    Device,
+    /// Only when one side of a diff is `{"current": true}`.
+    SessionForCurrent,
+    Session,
+}
+fn needs(operation: &str) -> Option<Needs> {
+    Some(match operation {
+        "history.devices" => Needs::NoDevice,
+        "history.files"
+        | "history.versions"
+        | "history.get"
+        | "history.snapshots"
+        | "history.snapshot.get"
+        | "history.snapshot.delete" => Needs::Device,
+        "history.diff" => Needs::SessionForCurrent,
+        "history.snapshot.create" | "history.restore" => Needs::Session,
+        _ => return None,
+    })
+}
+/// Device operations a session must support for each session-bound operation.
+fn device_requirements(operation: &str) -> &'static [&'static str] {
+    match operation {
+        "history.snapshot.create" | "history.diff" => {
+            &["files.stat", "files.list", "files.download"]
+        }
+        // Binary content is staged with append and committed with install.
+        "history.restore" => &[
+            "files.stat",
+            "files.download",
+            "files.write",
+            "files.create",
+            "files.remove",
+            "files.chmod",
+            "files.append",
+            "files.install",
+        ],
+        _ => &[],
+    }
+}
+
+pub fn descriptors() -> Vec<OperationDescriptor> {
+    use SourceKind::*;
+    let path = json!({"type":"string","minLength":1,"pattern":"^/","description":"Absolute path on the device."});
+    let id = json!({"type":"string","minLength":2,"maxLength":64});
+    let string = json!({"type":"string"});
+    let version = output(
+        json!({"id":id,"device":string,"path":path,"phase":{"enum":["before","after"]},"state":{"enum":["present","absent","skipped"]},"size":{"type":["integer","null"]},"mode":{"type":["string","null"]},"sha256":{"type":["string","null"]},"timestamp":{"type":"integer"},"operation":string,"change":string,"outcome":{"enum":["pending","completed","failed"]},"cause":string,"reason":string,"error":string}),
+        &[
+            "id",
+            "device",
+            "path",
+            "phase",
+            "state",
+            "timestamp",
+            "operation",
+            "change",
+            "outcome",
+        ],
+    );
+    let reference = json!({"oneOf":[
+        object(json!({"version":id}),&["version"]),
+        object(json!({"snapshot":id}),&["snapshot"]),
+        object(json!({"current":{"const":true}}),&["current"]),
+    ]});
+    let per_path = output(
+        json!({"path":path,"outcome":{"enum":["restored","deleted","unchanged","partial","failed"],"description":"partial: content restored but the recorded mode could not be applied (see error)."},"error":{"type":"object"},"historyWarning":string,"before":string,"after":string}),
+        &["path", "outcome"],
+    );
+    let empty = object(json!({}), &[]);
+    vec![
+        descriptor(
+            "history.devices",
+            Read,
+            "List devices that have PC-side history. Needs no device or session.",
+            json!({"type":["null","object"]}),
+            json!({"type":"array","items":output(json!({"device":string,"identity":{},"versions":{"type":"integer"},"snapshots":{"type":"integer"},"bytes":{"type":"integer"}}),&["device"])}),
+            Value::Null,
+        ),
+        descriptor(
+            "history.files",
+            Read,
+            "List paths with recorded history for one device, newest change first. PC-side; no connection needed.",
+            empty.clone(),
+            output(
+                json!({"files":{"type":"array","items":output(json!({"path":path,"versions":{"type":"integer"},"latest":version}),&["path","versions","latest"])}}),
+                &["files"],
+            ),
+            json!({}),
+        ),
+        descriptor(
+            "history.versions",
+            Read,
+            "List recorded versions of one file, newest first. Each write records a before and (on success) an after state; absent means the file did not exist; skipped means content was not stored. PC-side.",
+            object(json!({"path":path}), &["path"]),
+            output(
+                json!({"path":path,"versions":{"type":"array","items":version}}),
+                &["path", "versions"],
+            ),
+            json!({"path":"/etc/config/network"}),
+        ),
+        descriptor(
+            "history.get",
+            Read,
+            "Read one recorded version and its content. Text is returned as UTF-8; other content as base64. PC-side.",
+            object(json!({"version":id}), &["version"]),
+            output(
+                json!({"version":version,"encoding":{"enum":["utf8","base64"]},"content":{"type":["string","null"]}}),
+                &["version", "encoding", "content"],
+            ),
+            json!({"version":"<id from history.versions>"}),
+        ),
+        descriptor(
+            "history.snapshots",
+            Read,
+            "List snapshots of one device (without file lists). PC-side.",
+            empty.clone(),
+            output(json!({"snapshots":{"type":"array"}}), &["snapshots"]),
+            json!({}),
+        ),
+        descriptor(
+            "history.snapshot.get",
+            Read,
+            "Read one snapshot manifest: files with sizes, modes and sha256, plus skipped paths and reasons. PC-side.",
+            object(json!({"snapshot":id}), &["snapshot"]),
+            output(
+                json!({"id":id,"name":string,"roots":{"type":"array"},"files":{"type":"array"},"skipped":{"type":"array"},"truncated":{"type":"boolean"}}),
+                &["id", "files", "skipped"],
+            ),
+            json!({"snapshot":"<id from history.snapshots>"}),
+        ),
+        descriptor(
+            "history.diff",
+            Read,
+            "Compare on the PC: version vs version, version vs current device content, snapshot vs snapshot, or snapshot vs current device state. A side {current: true} requires a live session. Text files get a unified diff; binary files report changed or unchanged only.",
+            object(
+                json!({"from":reference,"to":reference,"paths":{"type":"array","items":path,"description":"Optional filter for snapshot diffs."},"context":{"type":"integer","minimum":0,"maximum":20,"default":3}}),
+                &["from", "to"],
+            ),
+            output(
+                json!({"files":{"type":"array","items":output(json!({"path":path,"status":{"enum":["unchanged","changed","added","removed","unknown"]},"binary":{"type":"boolean"},"diff":string,"truncated":{"type":"boolean"},"currentSha256":{"type":["string","null"],"description":"Current device content hash for added, changed and removed files when one side is current; pass it as the restore precondition."}}),&["path","status"])},"added":{"type":"array"},"removed":{"type":"array"},"changed":{"type":"array"},"unchanged":{"type":"integer"},"skipped":{"type":"array"}}),
+                &["files"],
+            ),
+            json!({"from":{"version":"<id>"},"to":{"current":true}}),
+        ),
+        descriptor(
+            "history.snapshot.create",
+            Write,
+            "Capture regular files under explicit paths or directory trees of a live session into a named PC-side snapshot. Symbolic links are not followed and, like special files and oversized files, are recorded as skipped with a reason. Writes only to the PC.",
+            object(
+                json!({"roots":{"type":"array","minItems":1,"maxItems":64,"items":path},"name":{"type":"string","maxLength":200},"maxFiles":{"type":"integer","minimum":1},"maxBytes":{"type":"integer","minimum":1}}),
+                &["roots"],
+            ),
+            output(
+                json!({"id":id,"name":string,"files":{"type":"integer"},"skipped":{"type":"array"},"totalBytes":{"type":"integer"},"truncated":{"type":"boolean"}}),
+                &["id", "files", "skipped", "totalBytes", "truncated"],
+            ),
+            json!({"roots":["/etc/config"],"name":"before upgrade"}),
+        ),
+        descriptor(
+            "history.restore",
+            Write,
+            "Restore a recorded file version, or selected paths (default: every captured file) from a snapshot, to a live session through the verified write path. Restoring an absent state deletes the file. The restore is itself recorded, so it can be undone by restoring its before version. Optional expected maps path to the current sha256 (or null for absent) obtained from history.diff (currentSha256); mismatches are CONFLICT for that path. Deleting a file added since a snapshot requires its expected hash. Paths below anything the snapshot skipped are not covered and are never touched. Never replay automatically.",
+            json!({"oneOf":[
+                object(json!({"version":id,"expected":{"type":"object"}}),&["version"]),
+                object(json!({"snapshot":id,"paths":{"type":"array","items":path},"expected":{"type":"object"}}),&["snapshot"]),
+            ]}),
+            output(
+                json!({"results":{"type":"array","items":per_path}}),
+                &["results"],
+            ),
+            json!({"version":"<id from history.versions>"}),
+        ),
+        descriptor(
+            "history.snapshot.delete",
+            Write,
+            "Delete one snapshot manifest from the PC. Blobs still referenced by versions are kept. Device files are untouched.",
+            object(json!({"snapshot":id}), &["snapshot"]),
+            json!({"type":"null"}),
+            json!({"snapshot":"<id>"}),
+        ),
+    ]
+}
+
+/// History descriptors with their session requirement and, when device
+/// capabilities are supplied, availability for that session.
+pub fn operations(capabilities: Option<&Value>) -> Value {
+    json!(descriptors().into_iter().map(|op| {
+        let needs = needs(&op.operation).unwrap_or(Needs::Device);
+        let requires = match needs {
+            Needs::NoDevice => "none",
+            Needs::Device => "device",
+            Needs::SessionForCurrent => "sessionForCurrent",
+            Needs::Session => "session",
+        };
+        let capability = match capabilities {
+            Some(caps) if needs != Needs::NoDevice && needs != Needs::Device => {
+                match device_requirements(&op.operation).iter().find(|r| caps["operations"][**r]["supported"] != true) {
+                    Some(missing) => json!({"supported":false,"reason":format!("Session does not support {missing}")}),
+                    None => json!({"supported":true,"reason":null}),
+                }
+            }
+            _ => json!({"supported":true,"reason":null}),
+        };
+        json!({"descriptor":op,"requires":requires,"capability":capability})
+    }).collect::<Vec<_>>())
+}
+
+pub fn request_schema(source: SourceKind) -> Value {
+    let operations: Vec<_> = descriptors()
+        .into_iter()
+        .filter(|op| op.source == source)
+        .collect();
+    let ids: Vec<_> = operations.iter().map(|op| op.operation.clone()).collect();
+    let mut schema = object(
+        json!({"apiVersion":{"const":crate::api::VERSION,"type":"integer"},"operation":{"type":"string","enum":ids},"device":{"type":"string","description":"Stable device id (session id, e.g. profile-<hash>). PC-side operations need only this."},"session":crate::operation_catalog::session_schema(),"input":{}}),
+        &["apiVersion", "operation"],
+    );
+    schema["oneOf"] = json!(operations.iter().map(|op| json!({"properties":{"operation":{"const":op.operation},"input":op.input_schema}})).collect::<Vec<_>>());
+    schema
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T> {
+    let input = if input.is_null() { json!({}) } else { input };
+    serde_json::from_value(input).map_err(|e| format!("INVALID_REQUEST: {e}"))
+}
+
+/// Execute one history operation. `source` enforces read/write separation.
+/// `driver` must be the live session's driver whose id equals `device` (the
+/// adapter checks the generation); it is required only where documented.
+pub fn dispatch(
+    history: &History,
+    source: SourceKind,
+    operation: &str,
+    device: Option<&str>,
+    driver: Option<&Driver>,
+    input: Value,
+) -> Result<Value> {
+    let descriptor = descriptors()
+        .into_iter()
+        .find(|op| op.operation == operation)
+        .ok_or("UNSUPPORTED_OPERATION: Unknown history operation")?;
+    if descriptor.source != source {
+        return Err(format!(
+            "UNSUPPORTED_OPERATION: {operation} does not belong to the history {} source",
+            if source == SourceKind::Read {
+                "read"
+            } else {
+                "write"
+            }
+        ));
+    }
+    let needs = needs(operation).unwrap_or(Needs::Device);
+    if needs == Needs::NoDevice {
+        return Ok(json!(history.devices()?));
+    }
+    let device = device.ok_or("INVALID_REQUEST: Supply device or session")?;
+    let session = |name: &str| -> Result<&Driver> {
+        let driver = driver.ok_or_else(|| {
+            format!("INVALID_REQUEST: {name} needs a live session reference for this device")
+        })?;
+        let info = driver.read.invoke(R::Info, Value::Null)?.json()?;
+        let caps = driver.capabilities(&info);
+        for required in device_requirements(operation) {
+            require(&caps, required)?;
+        }
+        Ok(driver)
+    };
+    match operation {
+        "history.files" => {
+            parse::<Map<String, Value>>(input)?;
+            let mut files: BTreeMap<String, (usize, Version)> = BTreeMap::new();
+            for version in history.versions(device)? {
+                let entry = files
+                    .entry(version.path.clone())
+                    .or_insert((0, version.clone()));
+                entry.0 += 1;
+                entry.1 = version;
+            }
+            let mut files: Vec<_> = files
+                .into_iter()
+                .map(|(path, (n, latest))| json!({"path":path,"versions":n,"latest":latest}))
+                .collect();
+            files.sort_by(|a, b| b["latest"]["id"].as_str().cmp(&a["latest"]["id"].as_str()));
+            Ok(json!({ "files": files }))
+        }
+        "history.versions" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                path: String,
+            }
+            let path = absolute_path(&parse::<Input>(input)?.path)?;
+            let mut versions: Vec<_> = history
+                .versions(device)?
+                .into_iter()
+                .filter(|v| v.path == path)
+                .collect();
+            versions.reverse();
+            Ok(json!({"path":path,"versions":versions}))
+        }
+        "history.get" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                version: String,
+            }
+            let (version, bytes) =
+                history.version_content(device, &parse::<Input>(input)?.version)?;
+            let (encoding, content) = match bytes {
+                Some(bytes) => match text(&bytes) {
+                    Some(text) => ("utf8", json!(text)),
+                    None => ("base64", json!(STANDARD.encode(&bytes))),
+                },
+                None => ("utf8", Value::Null),
+            };
+            Ok(json!({"version":version,"encoding":encoding,"content":content}))
+        }
+        "history.snapshots" => {
+            parse::<Map<String, Value>>(input)?;
+            Ok(
+                json!({"snapshots": history.snapshots(device)?.into_iter().map(|s| json!({"id":s.id,"name":s.name,"createdAt":s.created_at,"roots":s.roots,"files":s.files.len(),"skipped":s.skipped.len(),"totalBytes":s.total_bytes,"truncated":s.truncated})).collect::<Vec<_>>()}),
+            )
+        }
+        "history.snapshot.get" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                snapshot: String,
+            }
+            Ok(json!(
+                history.snapshot(device, &parse::<Input>(input)?.snapshot)?
+            ))
+        }
+        "history.snapshot.delete" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                snapshot: String,
+            }
+            history.delete_snapshot(device, &parse::<Input>(input)?.snapshot)?;
+            Ok(Value::Null)
+        }
+        "history.diff" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                from: Ref,
+                to: Ref,
+                #[serde(default)]
+                paths: Option<Vec<String>>,
+                #[serde(default)]
+                context: Option<usize>,
+            }
+            let input: Input = parse(input)?;
+            let driver = if matches!(input.from, Ref::Current { .. })
+                || matches!(input.to, Ref::Current { .. })
+            {
+                Some(session(operation)?)
+            } else {
+                None
+            };
+            let filter = input
+                .paths
+                .map(|p| {
+                    p.iter()
+                        .map(|p| absolute_path(p))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
+            diff(
+                history,
+                device,
+                driver,
+                &input.from,
+                &input.to,
+                filter.as_deref(),
+                input.context.unwrap_or(3).min(20),
+            )
+        }
+        "history.snapshot.create" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Input {
+                roots: Vec<String>,
+                #[serde(default)]
+                name: Option<String>,
+                #[serde(default)]
+                max_files: Option<usize>,
+                #[serde(default)]
+                max_bytes: Option<u64>,
+            }
+            let input: Input = parse(input)?;
+            let driver = session(operation)?;
+            if input.roots.is_empty() || input.roots.len() > 64 {
+                return Err("INVALID_REQUEST: roots must contain 1–64 paths".into());
+            }
+            let name = input.name.unwrap_or_default();
+            if name.len() > 200 || name.contains('\0') {
+                return Err("INVALID_REQUEST: name is limited to 200 bytes".into());
+            }
+            create_snapshot(
+                history,
+                device,
+                driver,
+                &name,
+                &input.roots,
+                input
+                    .max_files
+                    .unwrap_or(history.config.snapshot_max_files)
+                    .min(history.config.snapshot_max_files),
+                input
+                    .max_bytes
+                    .unwrap_or(history.config.snapshot_max_bytes)
+                    .min(history.config.snapshot_max_bytes),
+            )
+        }
+        "history.restore" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                #[serde(default)]
+                version: Option<String>,
+                #[serde(default)]
+                snapshot: Option<String>,
+                #[serde(default)]
+                paths: Option<Vec<String>>,
+                #[serde(default)]
+                expected: Map<String, Value>,
+            }
+            let input: Input = parse(input)?;
+            let targets = match (input.version, input.snapshot) {
+                (Some(id), None) if input.paths.is_none() => {
+                    let version = history.version(device, &id)?;
+                    // Before this was recorded as "skipped", a create or
+                    // install that failed (the path existed) left an inferred
+                    // "absent": restoring it would delete that file.
+                    let refuse = (version.state == State::Absent
+                        && version.outcome != super::Outcome::Completed)
+                        .then(|| format!(
+                            "INVALID_REQUEST: {} was not observed absent: this state belongs to a write that did not complete, so restoring it could delete a file that existed",
+                            version.path
+                        ));
+                    vec![Target {
+                        path: version.path,
+                        state: version.state,
+                        sha: version.sha256,
+                        mode: version.mode,
+                        cause: format!("history.restore:{id}"),
+                        require_expected: false,
+                        refuse,
+                        root: None,
+                    }]
+                }
+                (None, Some(id)) => snapshot_targets(&history.snapshot(device, &id)?, input.paths)?,
+                _ => {
+                    return Err(
+                        "INVALID_REQUEST: Supply version, or snapshot with optional paths".into(),
+                    );
+                }
+            };
+            let mut expected = BTreeMap::new();
+            for (path, value) in input.expected {
+                if !(value.is_null() || value.as_str().is_some_and(super::valid_sha)) {
+                    return Err(
+                        "INVALID_REQUEST: expected values are sha256 strings or null".into(),
+                    );
+                }
+                expected.insert(absolute_path(&path)?, value);
+            }
+            restore(history, device, session(operation)?, targets, &expected)
+        }
+        _ => Err("UNSUPPORTED_OPERATION: Unknown history operation".into()),
+    }
+}
+
+fn text(bytes: &[u8]) -> Option<&str> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+// ---------- device state ----------
+
+/// Largest file read from the device for comparison or restore checks.
+const READ_LIMIT: u64 = 16 * 1024 * 1024;
+/// Current device content for a diff.
+struct Current {
+    exists: bool,
+    kind: String,
+    bytes: Option<Vec<u8>>,
+}
+fn current(driver: &Driver, path: &str) -> Result<Current> {
+    let stat = driver.read.invoke(R::Stat, json!(path))?.json()?;
+    let exists = stat["exists"] == true;
+    let kind = stat["type"].as_str().unwrap_or("").to_owned();
+    let bytes = if exists && kind == "file" && stat["size"].as_u64().unwrap_or(0) <= READ_LIMIT {
+        Some(driver.read.invoke(R::Download, json!(path))?.bytes()?)
+    } else {
+        None
+    };
+    Ok(Current {
+        exists,
+        kind,
+        bytes,
+    })
+}
+
+// ---------- snapshots ----------
+
+/// (path, size, mode, content when requested)
+type WalkedFile = (String, u64, Option<String>, Option<Arc<Vec<u8>>>);
+const ENTRY_LIMIT: &str = "entry limit reached (20000)";
+/// Skip reason of a walk root that does not exist: nothing is at or below it.
+const ABSENT: &str = "does not exist";
+struct Walked {
+    files: Vec<WalkedFile>,
+    skipped: Vec<Skipped>,
+    truncated: bool,
+    /// Paths still pending when the entry limit stopped the walk: nothing at
+    /// or below them was visited.
+    unvisited: Vec<String>,
+}
+/// Walk regular files under `roots` without following symbolic links. Content
+/// is read only for paths accepted by `want`.
+fn walk(
+    driver: &Driver,
+    roots: &[String],
+    max_files: usize,
+    max_bytes: u64,
+    max_file_bytes: u64,
+    want: &dyn Fn(&str) -> bool,
+) -> Result<Walked> {
+    let mut walked = Walked {
+        files: Vec::new(),
+        skipped: Vec::new(),
+        truncated: false,
+        unvisited: Vec::new(),
+    };
+    let mut total = 0u64;
+    let mut visited = 0usize;
+    let mut pending: Vec<(String, Option<String>)> = roots
+        .iter()
+        .rev()
+        .map(|r| absolute_path(r).map(|p| (p, None)))
+        .collect::<Result<_>>()?;
+    let skip = |walked: &mut Walked, path: &str, reason: &str| {
+        walked.skipped.push(Skipped {
+            path: path.into(),
+            reason: reason.into(),
+        })
+    };
+    while let Some((path, listed)) = pending.pop() {
+        visited += 1;
+        if visited > 20_000 {
+            walked.truncated = true;
+            skip(&mut walked, &path, ENTRY_LIMIT);
+            walked.unvisited = pending.drain(..).map(|(p, _)| p).collect();
+            break;
+        }
+        // Children use the type from their directory listing; roots are stat'ed.
+        let stat = if listed.as_deref() == Some("directory") {
+            None
+        } else {
+            match driver
+                .read
+                .invoke(R::Stat, json!(path))
+                .and_then(ReadOutput::json)
+            {
+                Ok(stat) => Some(stat),
+                Err(error) => {
+                    skip(&mut walked, &path, &format!("stat failed: {error}"));
+                    continue;
+                }
+            }
+        };
+        let kind = match &stat {
+            None => "directory".to_owned(),
+            Some(stat) if stat["exists"] != true => {
+                skip(&mut walked, &path, ABSENT);
+                continue;
+            }
+            Some(stat) => stat["type"].as_str().unwrap_or("special").to_owned(),
+        };
+        match kind.as_str() {
+            "link" => skip(&mut walked, &path, "symbolic link (not followed)"),
+            "directory" => match driver
+                .read
+                .invoke(R::List, json!(path))
+                .and_then(ReadOutput::json)
+            {
+                Ok(listing) => {
+                    let mut children: Vec<_> = listing["entries"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| {
+                            Some((
+                                e["path"].as_str()?.to_owned(),
+                                e["type"].as_str().map(str::to_owned),
+                            ))
+                        })
+                        .collect();
+                    children.sort();
+                    pending.extend(children.into_iter().rev());
+                }
+                Err(error) => skip(&mut walked, &path, &format!("list failed: {error}")),
+            },
+            "file" => {
+                let stat = stat.unwrap_or_default();
+                let size = stat["size"].as_u64().unwrap_or(0);
+                if walked.files.len() >= max_files {
+                    walked.truncated = true;
+                    skip(
+                        &mut walked,
+                        &path,
+                        &format!("maxFiles reached ({max_files})"),
+                    );
+                    continue;
+                }
+                if size > max_file_bytes {
+                    skip(
+                        &mut walked,
+                        &path,
+                        &format!("larger than maxFileBytes ({max_file_bytes} bytes)"),
+                    );
+                    continue;
+                }
+                if total + size > max_bytes {
+                    walked.truncated = true;
+                    skip(
+                        &mut walked,
+                        &path,
+                        &format!("maxBytes reached ({max_bytes} bytes)"),
+                    );
+                    continue;
+                }
+                let bytes = if want(&path) {
+                    match driver
+                        .read
+                        .invoke(R::Download, json!(path))
+                        .and_then(ReadOutput::bytes)
+                    {
+                        Ok(bytes) if bytes.len() as u64 <= max_file_bytes => Some(Arc::new(bytes)),
+                        Ok(_) => {
+                            skip(&mut walked, &path, "grew beyond maxFileBytes while reading");
+                            continue;
+                        }
+                        Err(error) => {
+                            skip(&mut walked, &path, &format!("read failed: {error}"));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let size = bytes.as_ref().map_or(size, |b| b.len() as u64);
+                total += size;
+                walked
+                    .files
+                    .push((path, size, stat["mode"].as_str().map(str::to_owned), bytes));
+            }
+            _ => skip(&mut walked, &path, "not a regular file"),
+        }
+    }
+    walked.files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(walked)
+}
+
+fn create_snapshot(
+    history: &History,
+    device: &str,
+    driver: &Driver,
+    name: &str,
+    roots: &[String],
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<Value> {
+    let roots: Vec<String> = roots
+        .iter()
+        .map(|r| absolute_path(r))
+        .collect::<Result<_>>()?;
+    let walked = walk(
+        driver,
+        &roots,
+        max_files,
+        max_bytes,
+        history.config.max_file_bytes,
+        &|_| true,
+    )?;
+    let mut blobs = Vec::new();
+    let mut files = Vec::new();
+    for (path, size, mode, bytes) in walked.files {
+        let bytes = bytes.ok_or("snapshot content missing")?;
+        files.push(SnapshotFile {
+            path,
+            size,
+            mode,
+            sha256: sha256(&bytes),
+        });
+        blobs.push(bytes);
+    }
+    let snapshot = Snapshot {
+        id: super::new_id('s'),
+        name: name.into(),
+        device: device.into(),
+        created_at: crate::now(),
+        roots,
+        max_files,
+        max_bytes,
+        max_file_bytes: history.config.max_file_bytes,
+        total_bytes: files.iter().map(|f| f.size).sum(),
+        truncated: walked.truncated,
+        files,
+        skipped: walked.skipped,
+    };
+    history.save_snapshot(&snapshot, &blobs)?;
+    Ok(
+        json!({"id":snapshot.id,"name":snapshot.name,"files":snapshot.files.len(),"skipped":snapshot.skipped,"totalBytes":snapshot.total_bytes,"truncated":snapshot.truncated}),
+    )
+}
+
+// ---------- diff ----------
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Ref {
+    Version { version: String },
+    Snapshot { snapshot: String },
+    Current { current: bool },
+}
+/// One side of a file comparison.
+enum Side {
+    Absent,
+    Unknown(String),
+    Content(Arc<Vec<u8>>),
+}
+fn side_of_version(history: &History, device: &str, version: &Version) -> Result<Side> {
+    Ok(match version.state {
+        State::Absent => Side::Absent,
+        State::Skipped => Side::Unknown(version.reason.clone().unwrap_or_default()),
+        State::Present => Side::Content(Arc::new(
+            history.blob(device, version.sha256.as_deref().unwrap_or(""))?,
+        )),
+    })
+}
+const DIFF_TEXT_LIMIT: usize = 2 * 1024 * 1024;
+const DIFF_OUTPUT_LIMIT: usize = 256 * 1024;
+fn compare(path: &str, from: &Side, to: &Side, labels: (&str, &str), context: usize) -> Value {
+    match (from, to) {
+        (Side::Absent, Side::Absent) => json!({"path":path,"status":"unchanged"}),
+        (Side::Unknown(reason), _) | (_, Side::Unknown(reason)) => {
+            json!({"path":path,"status":"unknown","reason":reason})
+        }
+        (Side::Absent, Side::Content(b)) | (Side::Content(b), Side::Absent) => {
+            let added = matches!(from, Side::Absent);
+            let mut result = json!({"path":path,"status":if added {"added"} else {"removed"},"binary":text(b).is_none()});
+            if let Some(content) = text(b).filter(|t| t.len() <= DIFF_TEXT_LIMIT) {
+                let (old, new) = if added { ("", content) } else { (content, "") };
+                set_diff(&mut result, old, new, labels, context);
+            }
+            result
+        }
+        (Side::Content(a), Side::Content(b)) => {
+            if a == b {
+                return json!({"path":path,"status":"unchanged"});
+            }
+            let mut result = json!({"path":path,"status":"changed","binary":true});
+            if let (Some(old), Some(new)) = (text(a), text(b))
+                && old.len() <= DIFF_TEXT_LIMIT
+                && new.len() <= DIFF_TEXT_LIMIT
+            {
+                result["binary"] = json!(false);
+                set_diff(&mut result, old, new, labels, context);
+            }
+            result
+        }
+    }
+}
+fn set_diff(result: &mut Value, old: &str, new: &str, labels: (&str, &str), context: usize) {
+    let diff = TextDiffConfig::default()
+        .timeout(Duration::from_secs(2))
+        .diff_lines(old, new);
+    let mut text = diff
+        .unified_diff()
+        .context_radius(context)
+        .header(labels.0, labels.1)
+        .to_string();
+    let truncated = text.len() > DIFF_OUTPUT_LIMIT;
+    if truncated {
+        let mut end = DIFF_OUTPUT_LIMIT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    result["diff"] = json!(text);
+    result["truncated"] = json!(truncated);
+}
+fn summarize(files: Vec<Value>, skipped: Vec<Skipped>) -> Value {
+    let pick = |status: &str| -> Vec<Value> {
+        files
+            .iter()
+            .filter(|f| f["status"] == status)
+            .map(|f| f["path"].clone())
+            .collect()
+    };
+    json!({"added":pick("added"),"removed":pick("removed"),"changed":pick("changed"),"unknown":pick("unknown"),"unchanged":files.iter().filter(|f| f["status"]=="unchanged").count(),"skipped":skipped,"files":files})
+}
+fn diff(
+    history: &History,
+    device: &str,
+    driver: Option<&Driver>,
+    from: &Ref,
+    to: &Ref,
+    filter: Option<&[String]>,
+    context: usize,
+) -> Result<Value> {
+    match (from, to) {
+        (Ref::Version { version: a }, Ref::Version { version: b }) => {
+            let (a, b) = (history.version(device, a)?, history.version(device, b)?);
+            let file = compare(
+                &b.path,
+                &side_of_version(history, device, &a)?,
+                &side_of_version(history, device, &b)?,
+                (&format!("{}@{}", a.path, a.id), &format!("{}@{}", b.path, b.id)),
+                context,
+            );
+            Ok(summarize(vec![file], vec![]))
+        }
+        (Ref::Version { version }, Ref::Current { current: true }) => {
+            let version = history.version(device, version)?;
+            let driver = driver.ok_or("INVALID_REQUEST: current needs a session")?;
+            let now = current(driver, &version.path)?;
+            let side = if !now.exists {
+                Side::Absent
+            } else if now.kind != "file" {
+                Side::Unknown(format!("current path is a {}", now.kind))
+            } else {
+                match now.bytes {
+                    Some(bytes) => Side::Content(Arc::new(bytes)),
+                    None => Side::Unknown("current file is too large to compare".into()),
+                }
+            };
+            let mut file = compare(
+                &version.path,
+                &side_of_version(history, device, &version)?,
+                &side,
+                (&format!("{}@{}", version.path, version.id), &format!("{}@current", version.path)),
+                context,
+            );
+            if let Side::Content(bytes) = &side {
+                file["currentSha256"] = json!(sha256(bytes));
+            } else if matches!(side, Side::Absent) {
+                file["currentSha256"] = Value::Null;
+            }
+            Ok(summarize(vec![file], vec![]))
+        }
+        (Ref::Snapshot { snapshot: a }, Ref::Snapshot { snapshot: b }) => {
+            let (a, b) = (history.snapshot(device, a)?, history.snapshot(device, b)?);
+            let mut paths: BTreeMap<String, (Option<&SnapshotFile>, Option<&SnapshotFile>)> = BTreeMap::new();
+            for f in &a.files {
+                paths.entry(f.path.clone()).or_default().0 = Some(f);
+            }
+            for f in &b.files {
+                paths.entry(f.path.clone()).or_default().1 = Some(f);
+            }
+            let mut files = Vec::new();
+            for (path, (x, y)) in paths {
+                if filter.is_some_and(|f| !f.contains(&path)) {
+                    continue;
+                }
+                let side = |f: Option<&SnapshotFile>| -> Result<Side> {
+                    Ok(match f {
+                        None => Side::Absent,
+                        Some(f) => Side::Content(Arc::new(history.blob(device, &f.sha256)?)),
+                    })
+                };
+                if x.zip(y).is_some_and(|(x, y)| x.sha256 == y.sha256) {
+                    files.push(json!({"path":path,"status":"unchanged"}));
+                    continue;
+                }
+                // Captured by one side only: added or removed only if the
+                // other side covered the path.
+                let other = if x.is_none() { &a } else { &b };
+                if (x.is_none() || y.is_none())
+                    && let Some(why) = not_covered(other, &path)
+                {
+                    files.push(json!({"path":path,"status":"unknown","reason":format!("not covered by snapshot {} ({why})", other.id)}));
+                    continue;
+                }
+                files.push(compare(&path, &side(x)?, &side(y)?, (&format!("{path}@{}", a.id), &format!("{path}@{}", b.id)), context));
+            }
+            Ok(summarize(files, vec![]))
+        }
+        (Ref::Snapshot { snapshot }, Ref::Current { current: true }) => {
+            let snapshot = history.snapshot(device, snapshot)?;
+            let driver = driver.ok_or("INVALID_REQUEST: current needs a session")?;
+            let recorded: BTreeMap<&str, &SnapshotFile> =
+                snapshot.files.iter().map(|f| (f.path.as_str(), f)).collect();
+            let roots: Vec<String> = match filter {
+                Some(paths) => paths.to_vec(),
+                None => snapshot.roots.clone(),
+            };
+            let walked = walk(
+                driver,
+                &roots,
+                history.config.snapshot_max_files,
+                history.config.snapshot_max_bytes.max(snapshot.max_bytes),
+                history.config.max_file_bytes.max(snapshot.max_file_bytes),
+                // Added files are read too: their hash is the precondition for
+                // deleting them in a restore.
+                &|_| true,
+            )?;
+            let mut files = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for (path, _, _, bytes) in &walked.files {
+                seen.insert(path.clone());
+                let labels = (format!("{path}@{}", snapshot.id), format!("{path}@current"));
+                match recorded.get(path.as_str()) {
+                    None => {
+                        // Outside its roots, below a path it skipped, or past
+                        // a truncation, the snapshot knows nothing.
+                        if let Some(why) = not_covered(&snapshot, path) {
+                            files.push(json!({"path":path,"status":"unknown","reason":format!("not covered by the snapshot ({why})")}));
+                            continue;
+                        }
+                        let file = match bytes {
+                            Some(bytes) => {
+                                let mut file = compare(
+                                    path,
+                                    &Side::Absent,
+                                    &Side::Content(bytes.clone()),
+                                    (&labels.0, &labels.1),
+                                    context,
+                                );
+                                file["currentSha256"] = json!(sha256(bytes));
+                                file
+                            }
+                            None => json!({"path":path,"status":"added"}),
+                        };
+                        files.push(file);
+                    }
+                    Some(entry) => {
+                        let bytes = bytes.clone().ok_or("current content missing")?;
+                        let mut file = if sha256(&bytes) == entry.sha256 {
+                            json!({"path":path,"status":"unchanged"})
+                        } else {
+                            compare(
+                                path,
+                                &Side::Content(Arc::new(history.blob(device, &entry.sha256)?)),
+                                &Side::Content(bytes.clone()),
+                                (&labels.0, &labels.1),
+                                context,
+                            )
+                        };
+                        file["currentSha256"] = json!(sha256(&bytes));
+                        files.push(file);
+                    }
+                }
+            }
+            for entry in &snapshot.files {
+                let in_scope = roots.iter().any(|r| entry.path == *r || entry.path.starts_with(&format!("{}/", r.trim_end_matches('/'))));
+                if !in_scope || seen.contains(&entry.path) {
+                    continue;
+                }
+                // Not found as a regular file now: removed, or skipped or
+                // never reached by the walk. A walk root (a snapshot root, or
+                // a filtered path) that does not exist is a removal of
+                // everything captured at or below it.
+                if let Some(skip) = walked
+                    .skipped
+                    .iter()
+                    .find(|s| s.reason != ABSENT && under(&entry.path, &s.path))
+                {
+                    files.push(json!({"path":entry.path,"status":"unknown","reason":skip.reason}));
+                } else if walked.unvisited.iter().any(|p| under(&entry.path, p)) {
+                    files.push(json!({"path":entry.path,"status":"unknown","reason":ENTRY_LIMIT}));
+                } else {
+                    let mut file = compare(
+                        &entry.path,
+                        &Side::Content(Arc::new(history.blob(device, &entry.sha256)?)),
+                        &Side::Absent,
+                        (&format!("{}@{}", entry.path, snapshot.id), &format!("{}@current", entry.path)),
+                        context,
+                    );
+                    file["currentSha256"] = Value::Null;
+                    files.push(file);
+                }
+            }
+            files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+            Ok(summarize(files, walked.skipped))
+        }
+        _ => Err("INVALID_REQUEST: Supported diffs: version→version, version→current, snapshot→snapshot, snapshot→current".into()),
+    }
+}
+
+// ---------- restore ----------
+
+struct Target {
+    path: String,
+    state: State,
+    sha: Option<String>,
+    mode: Option<String>,
+    cause: String,
+    /// Deleting needs the caller's `expected` hash (files added since a snapshot).
+    require_expected: bool,
+    /// The path cannot be restored from this source; reported, never touched.
+    refuse: Option<String>,
+    /// Snapshot root the path was captured under: every directory from it
+    /// down to the path must still be a directory (not a symbolic link).
+    root: Option<String>,
+}
+/// `path` equals `base` or lies below it.
+fn under(path: &str, base: &str) -> bool {
+    path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/')))
+}
+/// Why `snapshot` says nothing about a path it did not capture: outside its
+/// roots, at or below a path it skipped (unreadable, symbolic link, limits),
+/// or the walk was truncated. `None` means the path did not exist then.
+fn not_covered(snapshot: &Snapshot, path: &str) -> Option<String> {
+    if !snapshot.roots.iter().any(|r| under(path, r)) {
+        return Some("outside its roots".into());
+    }
+    if let Some(skip) = snapshot.skipped.iter().find(|s| under(path, &s.path)) {
+        return Some(format!("{} was skipped: {}", skip.path, skip.reason));
+    }
+    snapshot
+        .truncated
+        .then(|| "the snapshot was truncated".into())
+}
+/// The outermost snapshot root containing `path`: parents are checked from
+/// it, since checking from an inner root (possibly the path itself) would
+/// skip the directories between them.
+fn root_of(snapshot: &Snapshot, path: &str) -> Option<String> {
+    snapshot
+        .roots
+        .iter()
+        .filter(|r| under(path, r))
+        .min_by_key(|r| r.len())
+        .cloned()
+}
+/// Refuse a snapshot path reached through anything but directories from its
+/// root down: the snapshot walk never followed a symbolic link there, so a
+/// link now would lead the restore outside what was captured.
+fn check_parents(driver: &Driver, root: &str, path: &str) -> Result<()> {
+    let base = root.trim_end_matches('/');
+    let Some(rest) = path.strip_prefix(base).and_then(|r| r.strip_prefix('/')) else {
+        return Ok(());
+    };
+    let mut dir = if base.is_empty() { "/" } else { base }.to_owned();
+    let mut names = rest.split('/').peekable();
+    loop {
+        let stat = driver.read.invoke(R::Stat, json!(dir))?.json()?;
+        if stat["exists"] == true && stat["type"] != "directory" {
+            return Err(format!(
+                "CONFLICT: {dir} is a {} now, not the directory the snapshot captured; {path} is not restored through it",
+                stat["type"].as_str().unwrap_or("special")
+            ));
+        }
+        match (names.next(), names.peek()) {
+            (Some(name), Some(_)) => dir = format!("{}/{name}", dir.trim_end_matches('/')),
+            _ => return Ok(()),
+        }
+    }
+}
+fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<Vec<Target>> {
+    let cause = format!("history.restore:{}", snapshot.id);
+    let target = |f: &SnapshotFile| Target {
+        path: f.path.clone(),
+        state: State::Present,
+        sha: Some(f.sha256.clone()),
+        mode: f.mode.clone(),
+        cause: cause.clone(),
+        require_expected: false,
+        refuse: None,
+        root: root_of(snapshot, &f.path),
+    };
+    let Some(paths) = paths else {
+        return Ok(snapshot.files.iter().map(target).collect());
+    };
+    let mut targets = Vec::new();
+    for path in paths {
+        let path = absolute_path(&path)?;
+        if let Some(file) = snapshot.files.iter().find(|f| f.path == path) {
+            targets.push(target(file));
+            continue;
+        }
+        // Inside the roots but not captured means "did not exist then" only
+        // when nothing at or above the path was skipped: a skipped directory
+        // (unreadable, symbolic link, limits) leaves its whole subtree unknown.
+        let refuse = not_covered(snapshot, &path)
+            .map(|why| format!("INVALID_REQUEST: {path} is not covered by the snapshot ({why})"));
+        targets.push(Target {
+            root: root_of(snapshot, &path),
+            path,
+            state: State::Absent,
+            sha: None,
+            mode: None,
+            cause: cause.clone(),
+            require_expected: true,
+            refuse,
+        });
+    }
+    Ok(targets)
+}
+fn restore(
+    history: &History,
+    device: &str,
+    driver: &Driver,
+    targets: Vec<Target>,
+    expected: &BTreeMap<String, Value>,
+) -> Result<Value> {
+    if !driver.write.intercepted() {
+        return Err(DETACHED.into());
+    }
+    let mut results = Vec::new();
+    for target in targets {
+        let mut result = json!({"path":target.path});
+        if let Some(error) = &target.refuse {
+            result["outcome"] = json!("failed");
+            result["error"] = json!(crate::api::ApiError::from(error.clone()));
+            results.push(result);
+            continue;
+        }
+        let (outcome, versions, mut warnings) = hook::recording(&target.cause, || {
+            restore_one(history, device, driver, &target, expected)
+        });
+        let mut previous_mode = None;
+        let wrote = match outcome {
+            Ok(Restored {
+                outcome,
+                mode_error,
+                mode,
+            }) => {
+                match mode_error {
+                    // The content is in place; the recorded mode was not applied.
+                    Some(error) => {
+                        result["outcome"] = json!("partial");
+                        result["error"] = json!(crate::api::ApiError::from(format!(
+                            "Content restored, but the recorded mode could not be applied: {error}"
+                        )));
+                    }
+                    None => result["outcome"] = json!(outcome),
+                }
+                previous_mode = mode;
+                outcome
+            }
+            Err(error) => {
+                result["outcome"] = json!("failed");
+                result["error"] = json!(crate::api::ApiError::from(error));
+                "failed"
+            }
+        };
+        for version in versions.iter().filter(|v| v.path == target.path) {
+            let key = match version.phase {
+                super::Phase::Before => "before",
+                super::Phase::After => "after",
+            };
+            result[key] = json!(version.id);
+            // files.write records its before content without a mode; the
+            // restore observed it, and undoing must put it back.
+            if version.phase == super::Phase::Before
+                && version.state == State::Present
+                && version.mode.is_none()
+                && previous_mode.is_some()
+                && let Err(error) = history.set_mode(device, &version.id, previous_mode.clone())
+            {
+                warnings.push(format!("history: previous mode not recorded: {error}"));
+            }
+            // The after state was recorded when the content landed; the mode
+            // fix came later. Record the mode actually on the device.
+            if wrote == "restored"
+                && version.phase == super::Phase::After
+                && version.state == State::Present
+                && let Err(error) = driver
+                    .read
+                    .invoke(R::Stat, json!(target.path))
+                    .and_then(ReadOutput::json)
+                    .and_then(|stat| {
+                        history.set_mode(
+                            device,
+                            &version.id,
+                            stat["mode"].as_str().map(str::to_owned),
+                        )
+                    })
+            {
+                warnings.push(format!("history: recorded mode not updated: {error}"));
+            }
+        }
+        // History can be detached between the last check and the write.
+        if matches!(wrote, "restored" | "deleted")
+            && result.get("before").is_none()
+            && warnings.is_empty()
+        {
+            warnings.push(
+                "history: this change was not recorded, so it cannot be undone from history".into(),
+            );
+        }
+        if !warnings.is_empty() {
+            result["historyWarning"] = json!(warnings.join("; "));
+        }
+        results.push(result);
+    }
+    Ok(json!({ "results": results }))
+}
+const DETACHED: &str = "INVALID_REQUEST: History recording is not attached to this session, so a restore could not be undone";
+/// A restore's recorded device write. History must still be attached: the
+/// desktop can detach recording at any time, and a write that ran unrecorded
+/// could not be undone.
+fn write(driver: &Driver, op: W, input: Value) -> Result<Value> {
+    if !driver.write.intercepted() {
+        return Err(DETACHED.into());
+    }
+    driver.write.invoke(op, input)
+}
+struct Restored {
+    outcome: &'static str,
+    /// The content is restored but `files.chmod` to the recorded mode failed.
+    mode_error: Option<String>,
+    /// Mode of the file before the restore wrote it, when it existed.
+    mode: Option<String>,
+}
+/// Current state of a restore target. The content hash comes from a strong
+/// `files.stat` (device-side digest, or PC-side within its budget) when the
+/// target can provide one; the file is downloaded only when needed.
+struct Now {
+    exists: bool,
+    kind: String,
+    size: Option<u64>,
+    mode: Option<String>,
+    signature: Value,
+    sha: Option<String>,
+}
+fn now_state(driver: &Driver, path: &str) -> Result<Now> {
+    let stat = driver
+        .read
+        .invoke(R::Stat, json!({"path":path,"strong":true}))?
+        .json()?;
+    Ok(Now {
+        exists: stat["exists"] == true,
+        kind: stat["type"].as_str().unwrap_or("").to_owned(),
+        size: stat["size"].as_u64(),
+        mode: stat["mode"].as_str().map(str::to_owned),
+        signature: stat["signature"].clone(),
+        sha: stat["sha256"]
+            .as_str()
+            .filter(|s| super::valid_sha(s))
+            .map(str::to_owned),
+    })
+}
+/// Current content, downloaded (bounded by `limit`); `None` when larger.
+fn download(driver: &Driver, path: &str, now: &Now, limit: u64) -> Result<Option<Vec<u8>>> {
+    if now.size.is_none_or(|s| s > limit) {
+        return Ok(None);
+    }
+    Ok(Some(driver.read.invoke(R::Download, json!(path))?.bytes()?))
+}
+fn restore_one(
+    history: &History,
+    device: &str,
+    driver: &Driver,
+    target: &Target,
+    expected: &BTreeMap<String, Value>,
+) -> Result<Restored> {
+    let path = target.path.as_str();
+    if hook::staging(path) {
+        return Err(format!(
+            "INVALID_REQUEST: {path} has the name of an internal staging file, whose changes are not recorded, so a restore could not be undone"
+        ));
+    }
+    if let Some(root) = &target.root {
+        check_parents(driver, root, path)?;
+    }
+    let mut now = now_state(driver, path)?;
+    if now.exists && now.kind != "file" {
+        return Err(format!(
+            "CONFLICT: {path} is a {} now, not a regular file",
+            now.kind
+        ));
+    }
+    // Content in hand when it had to be downloaded for the hash.
+    let mut bytes_now: Option<Vec<u8>> = None;
+    let expected = expected.get(path);
+    if let Some(expected) = expected {
+        let actual = if !now.exists {
+            Value::Null
+        } else {
+            if now.sha.is_none() {
+                bytes_now = download(driver, path, &now, READ_LIMIT)?;
+                now.sha = bytes_now.as_deref().map(sha256);
+            }
+            now.sha.clone().map(Value::String).ok_or_else(|| {
+                format!("CONFLICT: {path} is too large to compare with the expected content")
+            })?
+        };
+        if actual != *expected {
+            return Err(format!(
+                "CONFLICT: {path} no longer matches the expected content"
+            ));
+        }
+    }
+    let mode = now.exists.then(|| now.mode.clone()).flatten();
+    let done = |outcome| Restored {
+        outcome,
+        mode_error: None,
+        mode: mode.clone(),
+    };
+    match target.state {
+        State::Skipped => Err(format!(
+            "INVALID_REQUEST: content of {path} was not captured in this version"
+        )),
+        State::Absent => {
+            if !now.exists {
+                return Ok(done("unchanged"));
+            }
+            if target.require_expected && expected.is_none() {
+                return Err(format!(
+                    "CONFLICT: {path} was added after the snapshot; deleting it requires its current sha256 (currentSha256 from history.diff) in expected"
+                ));
+            }
+            // The device re-tests the observed state in the removing command.
+            write(
+                driver,
+                W::Remove,
+                json!({"path":path,"directory":false,"expected":now.signature}),
+            )?;
+            Ok(done("deleted"))
+        }
+        State::Present => {
+            let sha = target
+                .sha
+                .as_deref()
+                .ok_or("history store: version has no content")?;
+            let bytes = history.blob(device, sha)?;
+            if now.exists && now.sha.is_none() {
+                bytes_now = download(driver, path, &now, READ_LIMIT)?;
+                now.sha = bytes_now.as_deref().map(sha256);
+            }
+            if now.exists && now.sha.as_deref() == Some(sha) {
+                // Only the mode may differ. Changing it is recorded (the
+                // content is known), so it can be undone.
+                let want = target.mode.as_deref().and_then(mode_digits);
+                let changes = want.is_some() && now.mode.as_deref().and_then(mode_digits) != want;
+                let mode_error = hook::with_known(path, Arc::new(bytes), || {
+                    fix_mode(driver, path, target.mode.as_deref())
+                })
+                .err();
+                return Ok(Restored {
+                    mode_error,
+                    ..done(if changes { "restored" } else { "unchanged" })
+                });
+            }
+            let new_text = text(&bytes).filter(|t| t.len() <= MAX_FILE);
+            // Saving needs the current content to be editable text.
+            let current_text = now.exists
+                && now.sha.is_some()
+                && match &bytes_now {
+                    Some(b) => text(b).is_some_and(|t| t.len() <= MAX_FILE),
+                    None => download(driver, path, &now, MAX_FILE as u64)?
+                        .is_some_and(|b| text(&b).is_some() && Some(sha256(&b)) == now.sha),
+                };
+            let mut stage_mode_error = None;
+            match (new_text, now.exists) {
+                (Some(content), false) => {
+                    write(driver, W::Create, json!({"path":path,"content":content}))?;
+                }
+                (Some(content), true) if current_text => {
+                    let version = now.sha.clone().ok_or("current version unavailable")?;
+                    write(
+                        driver,
+                        W::Save,
+                        json!({"path":path,"content":content,"version":version}),
+                    )?;
+                }
+                _ => {
+                    stage_mode_error =
+                        install_bytes(driver, path, Arc::new(bytes), &now, target.mode.as_deref())?
+                }
+            }
+            // A recorded mode is applied (and checked) here; without one, the
+            // previous mode was to be kept by the staged copy.
+            let mode_error = match fix_mode(driver, path, target.mode.as_deref()) {
+                Err(error) => Some(error),
+                Ok(()) if target.mode.as_deref().and_then(mode_digits).is_none() => {
+                    stage_mode_error
+                }
+                Ok(()) => None,
+            };
+            Ok(Restored {
+                mode_error,
+                ..done("restored")
+            })
+        }
+    }
+}
+/// A recorded or observed mode as `files.chmod` takes it, setuid, setgid and
+/// sticky included. Leading zeros may be missing (`0`, `7`): older records
+/// of the `ls` fallback stored mode 000 as `0`.
+fn mode_digits(mode: &str) -> Option<String> {
+    crate::file_ops::canonical_mode(mode)
+}
+fn fix_mode(driver: &Driver, path: &str, mode: Option<&str>) -> Result<()> {
+    let Some(want) = mode.and_then(mode_digits) else {
+        return Ok(());
+    };
+    let stat = driver.read.invoke(R::Stat, json!(path))?.json()?;
+    if stat["mode"].as_str().and_then(mode_digits).as_deref() == Some(want.as_str()) {
+        return Ok(());
+    }
+    driver.write.invoke(
+        W::Chmod,
+        json!({"path":path,"mode":want,"signature":stat["signature"]}),
+    )?;
+    Ok(())
+}
+/// Binary or non-text replacement through the transfer primitives: stage next
+/// to the destination, install against the observed signature, verify sha256.
+/// A failed mode fix on the staged copy does not stop the install (the copy
+/// is private, 0600); it is returned so the caller can report it.
+fn install_bytes(
+    driver: &Driver,
+    path: &str,
+    bytes: Arc<Vec<u8>>,
+    now: &Now,
+    mode: Option<&str>,
+) -> Result<Option<String>> {
+    let info = driver.read.invoke(R::Info, Value::Null)?.json()?;
+    let caps = driver.capabilities(&info);
+    for op in ["files.append", "files.install"] {
+        require(&caps, op)?;
+    }
+    let parent = path
+        .rsplit_once('/')
+        .map(|(p, _)| if p.is_empty() { "/" } else { p })
+        .unwrap_or("/");
+    let stage = format!(
+        "{}/.shell-projection-restore-{}",
+        parent.trim_end_matches('/'),
+        uuid::Uuid::new_v4().simple()
+    );
+    driver
+        .write
+        .invoke(W::Create, json!({"path":stage,"content":""}))?;
+    let result = (|| -> Result<Option<String>> {
+        for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
+            driver.write.invoke(
+                W::Append,
+                json!({"path":stage,"offset":index * CHUNK,"data":STANDARD.encode(chunk)}),
+            )?;
+        }
+        let mode = mode.or(now.mode.as_deref()).and_then(mode_digits);
+        let mode_error = fix_mode(driver, &stage, mode.as_deref()).err();
+        let mut install = json!({"from":stage,"to":path,"expected":Value::Null});
+        if now.exists {
+            install["expected"] = now.signature.clone();
+            // A metadata-only signature (no device hash tool, file above the
+            // PC hashing budget) cannot see a same-size rewrite; install
+            // compares the content the PC verified again before the move.
+            if let Some(sha) = &now.sha {
+                install["expectedSha256"] = json!(sha);
+            }
+        }
+        hook::with_known(path, bytes.clone(), || write(driver, W::Install, install))?;
+        Ok(mode_error)
+    })();
+    if result.is_err() {
+        let _ = driver
+            .write
+            .invoke(W::Remove, json!({"path":stage,"directory":false}));
+    }
+    let mode_error = result?;
+    let written = driver.read.invoke(R::Download, json!(path))?.bytes()?;
+    if sha256(&written) != sha256(&bytes) {
+        return Err("Restored content failed verification; read the file again".into());
+    }
+    Ok(mode_error)
+}

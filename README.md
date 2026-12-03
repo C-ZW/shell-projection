@@ -2,40 +2,46 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A desktop interface for headless devices, powered by their command line.
+Some embedded Linux devices cannot do certain things themselves. Shell Projection lets a PC do them instead: a file manager, a text editor, search, PC-side file history and snapshots with diff and restore, and a serial console log. It reaches the device over SSH, a local shell, or a bare serial console, through a desktop app and an MCP server.
 
-Shell Projection renders a desktop on your computer and uses local shell commands, SSH, or serial connections to read device state and perform operations. The target does not need a graphical environment, a remote desktop server, or a Shell Projection daemon.
+Nothing is installed on the device. When the device lacks a tool such as `stat`, `base64`, `find`, `grep` or a checksum tool, the PC substitutes for it; see [Target support](#target-support).
 
-Built with **Rust and Tauri**, it provides a desktop, file manager, text editor, program launcher, process manager, and terminal. Reads and writes use separate sources; an implementation selects the target and handler for each operation.
+This is a personal side project. It is built with Rust and Tauri. It is developed and tested on macOS.
 
-## Project status
+## Validation status
 
-Shell Projection is under active development. The desktop application is currently developed and tested on macOS. Local macOS operations and SSH operations against an Alpine Linux/OpenSSH container have automated coverage. Physical embedded Linux devices and serial hardware have not yet been validated. Windows and Linux desktop builds are not currently verified.
+- **Serial has never been tested on physical hardware: no real UART, no USB-serial adapter, no real board.**
+- Serial is validated against stock OpenWrt 25.12.6 (armsr/armv8, BusyBox) running in QEMU, with the console on a host pseudo-terminal. A local scorecard, `npm run test:serial-qemu`, has 28 cases, all passing on the current branch, including a reconnect after a reboot. It is a local pre-merge gate and does not run in CI.
+- The serial protocol also has a pseudo-terminal test suite against a local shell, with injected corruption, drops and noise (`crates/core/tests/serial_link.rs`, macOS only).
+- SSH is tested against a disposable Alpine/OpenSSH Docker container, in CI.
+- The desktop UI is tested by scripted smoke runs of the native app on macOS.
+- Windows and Linux desktop builds are not built or tested. The MCP server and core build and run their tests on Linux in CI.
+- Other boards, BusyBox builds and distributions are untested.
 
-The current scope is a single-user application with declarative custom apps and integrated web apps. A local stdio MCP server exposes the same device API for a single agent client. An agent runtime and multi-user accounts are outside the current scope. The application supports **English and Traditional Chinese**. Change **Settings → Interface language**; the choice is remembered on this Mac. See [interface languages](docs/localization.md) for switching behavior and translated content.
+Details and commands: [testing](docs/testing.md).
 
 ## Features
 
-- **Languages:** English and Traditional Chinese for built-in controls, native menus, dialogs, and common errors; device content and user-defined apps keep their original language.
-- **Desktop workspace:** device-backed desktop icons, a compact switcher for open windows, movable and resizable tool windows, minimize/maximize controls, and keyboard navigation.
-- **File management:** browse, sort, filter, multi-select, create files/folders, copy/cut/paste, rename, inspect metadata, change permissions, and transfer files between the PC and devices.
-- **Text editing:** multiple document tabs, search/replace, undo/redo, save-as, content-version checks, and verification after saving.
-- **Program and process tools:** execute commands in a selected directory, inspect output and exit status, list processes, and send SIGTERM.
-- **Device apps:** saved SSH/serial devices appear on the desktop; local Mac tools are available under Advanced settings. Multiple local, SSH, and serial sessions can coexist; each tool window is bound to one device. SSH supports password, private-key, and agent authentication.
-- **Web apps:** turn a URL into a desktop entry that opens in a native WebView window.
-- **Custom apps:** define forms, tables, lists, buttons, and command-backed views in JSON, with separate targets for read and write operations.
-- **Session-folder search:** target-side `find` and `grep`, scoped to one session and the selected folder.
-- **Shared API and MCP:** explicit operation capabilities, versioned session requests, structured unsupported-operation errors, and a standalone local stdio MCP adapter.
+- **Files:** browse, sort, filter, create, copy/cut/paste, rename, delete, metadata and permissions, and transfers between the PC and devices, or between devices.
+- **Editor:** document tabs, search/replace, undo/redo, save-as. Saves check a SHA-256 content version and are read back.
+- **Search:** target-side `find` and `grep` in the selected folder of one session, or a PC-side substitute when the device has no such tool.
+- **Commands and processes:** run a command in a directory, see stdout, stderr and exit status; list processes and send SIGTERM; interactive terminal over SSH.
+- **File history and snapshots:** the PC records the previous and new content of files changed through the desktop or MCP (up to 1 MiB per file), keeps explicit snapshots of directory trees, and offers diffs and undoable restores. See [file history](docs/history.md).
+- **Serial console log:** console output of serial sessions is saved on the PC (5 MiB, one rotated file, mode 0600). It is captured only while the session is in console mode, not while Serial GUI mode is active. See [console log](docs/console-log.md).
+- **Devices:** saved local, SSH and serial devices appear on the desktop. Several sessions can be open at once; each tool window is bound to one device. SSH supports password, private-key and agent authentication, and requires a verified host fingerprint.
+- **MCP server:** a standalone local stdio server with the same operations for one agent client. See [MCP](docs/mcp.md).
+- **Apps:** web apps in a native WebView window, declarative custom apps ([custom apps](docs/custom-apps.md)), and HTML apps written by an agent through MCP ([HTML apps](docs/html-apps.md)).
+- **Languages:** English and Traditional Chinese for built-in controls. See [interface languages](docs/localization.md).
 
 ## Demo videos
 
-Ten freshly recorded walkthroughs from the current macOS app using disposable SSH devices. Built-in controls use English; the language demo shows switching between English and Traditional Chinese. [Recording notes and reproduction](docs/demos/README.md).
+Ten recordings of the macOS app using disposable SSH devices. None shows a serial connection. [Recording notes and reproduction](docs/demos/README.md).
 
 [![Device dashboard](docs/demos/07-html-dashboard.png)](docs/demos/07-html-dashboard.mp4)
 
 | Feature | Recording |
 | --- | --- |
-| Compact Dock | [Open, minimize, restore, and close windows](docs/demos/01-workspace.mp4) |
+| Window switcher | [Open, minimize, restore, and close windows](docs/demos/01-workspace.mp4) |
 | Files and editor | [Edit, verify a save, and switch document tabs](docs/demos/02-files-editor.mp4) |
 | Search and transfer | [Find a file and copy it to another device](docs/demos/03-search-transfer.mp4) |
 | Commands | [Device output and exit status](docs/demos/04-device-tools.mp4) |
@@ -46,33 +52,19 @@ Ten freshly recorded walkthroughs from the current macOS app using disposable SS
 | External editor | [Edit with TextEdit, explicitly write back, then verify](docs/demos/09-external-editor.mp4) |
 | Languages | [Switch between English and Traditional Chinese](docs/demos/10-language.mp4) |
 
-For MCP, see the [actual protocol walkthrough](docs/demos/mcp-transcript.txt) and [rerunnable demo script](scripts/demo-mcp.cjs).
+For MCP, see the [protocol transcript](docs/demos/mcp-transcript.txt) and the [rerunnable script](scripts/demo-mcp.cjs).
 
 ## Getting started
 
-Start from this project's GitHub repository. Choose one of these paths:
+The desktop app needs macOS. Prebuilt packages (Apple Silicon desktop ZIP and MCP archive) are produced by `npm run package:release` and attached to a release when one is published; they are not signed or notarized. GitHub's source archives contain source only. See [Install and upgrade](docs/install.md) for the complete guide, standalone MCP setup and SSH fingerprints.
 
-| Get the project | What you need | Next step |
-| --- | --- | --- |
-| **Releases → desktop ZIP** (when published) | Apple Silicon Mac; no Rust, Node.js, or Docker | Extract and move `Shell Projection.app` into Applications |
-| **Code → Download ZIP** | macOS build prerequisites below | Extract the source, open Terminal in that folder, then run the commands below |
-| **git clone** | Git and the macOS build prerequisites below | Clone the repository, then run the commands below |
+### From source
 
-GitHub's **Download ZIP** and **Source code** archives contain source files, not an installable application. If there is no published release yet, use the source ZIP or clone path. See [Install and upgrade](docs/install.md) for the complete guide, standalone MCP setup, and SSH fingerprints.
-
-### Source prerequisites
-
-For the desktop on macOS:
+Prerequisites:
 
 - Xcode Command Line Tools (`xcode-select --install`), which also provide Git.
-- Rust installed through rustup; [`rust-toolchain.toml`](rust-toolchain.toml) selects Rust 1.95.
+- Rust through rustup; [`rust-toolchain.toml`](rust-toolchain.toml) selects Rust 1.95.
 - Node.js 22 or later and npm.
-
-Docker is only needed for Docker integration tests. Ordinary desktop usage needs no `.env`, database, AI API key, or target-side Shell Projection service. MCP use requires a separate MCP-capable client configuration.
-
-### Clone or download, then run
-
-Clone the repository:
 
 ```sh
 git clone https://github.com/C-ZW/shell-projection.git shell-projection
@@ -81,289 +73,137 @@ npm ci
 npm start
 ```
 
-For **Download ZIP**, extract the archive and open Terminal in the extracted folder containing `package.json`; run only `npm ci` and `npm start` there. Keep that terminal open while using this development launch. To create a standalone `.app`, use the build command below.
-
-Open **Settings → Advanced → Open local Mac tools** to try the application without enabling SSH. Operations run on your Mac with your current user's permissions. Choose a test directory for initial exploration.
-
-For a remote Linux device, select SSH and provide the host, port, username, and authentication method. Verify the host fingerprint before accepting the first connection. A changed fingerprint is rejected on subsequent connections.
-
-A new serial connection opens the terminal with login instructions. Sign in to the device's shell, then select **Logged In — Enable Serial GUI** to probe the device and open its file manager. Serial GUI operations require an authenticated POSIX shell with `base64` and `base64 -d`.
-
-### Build the application
+For a source ZIP, extract it and run `npm ci` and `npm start` in the folder that contains `package.json`. To build a standalone app:
 
 ```sh
 npm run package -- -- --locked
 ```
 
-The macOS bundle is written to:
+The bundle is written to `target/release/bundle/macos/Shell Projection.app`. `npm run package:release` produces separate desktop and MCP archives, a manifest and SHA-256 checksums under `dist/releases/`. The GitHub Release workflow runs CI first and creates a draft release for a matching version tag.
 
-```text
-target/release/bundle/macos/Shell Projection.app
-```
+Docker is needed only for the Docker integration tests. QEMU and python3 are needed only for the serial scorecard. Ordinary use needs no `.env`, database or API key.
 
-Run `npm run package:release` to produce separate desktop and MCP archives, a build manifest, and SHA-256 checksums under `dist/releases/`. The GitHub Release workflow runs CI first and creates a draft release for a matching version tag. Developer ID signing, notarization, and automatic updates are not included.
+### First connection
 
-## Using the desktop
+- **Local:** Settings, Advanced, Open local Mac tools. Operations run on your Mac with your user's permissions; choose a test directory.
+- **SSH:** give host, port, user and an authentication method. Verify the host fingerprint before accepting it. A changed fingerprint is rejected afterwards.
+- **Serial:** the terminal opens with login instructions. Log in to the device shell, then select **Logged In — Enable Serial GUI**. The app probes the device and opens its file manager. The shell needs `printf`, `cat` or `dd`, `rm`, `mv`, `mkdir`, a writable staging directory, and one of `base64`, `od` or `hexdump`. A checksum tool (`cksum`, `sha256sum` or `md5sum`) is used for verification when present. **Back to Console** leaves GUI mode. The terminal and GUI mode are mutually exclusive.
 
-Saved SSH and serial devices appear as app entries on the desktop. Local Mac tools live under **Settings → Advanced** and do not appear as device shortcuts, including when a transfer opens a local session in the background. The normal connection dialog starts without a selected device or connection type and offers SSH/serial only. Open an entry to connect or focus its file manager. Password-based SSH connections prompt for credentials when offline; opening an already connected device reuses its session. Connections are established on demand after restarting the application.
+More on windows, files, transfers, web apps and settings files: [desktop guide](docs/desktop.md).
 
-Each device has its own file-manager, editor, command, process, and terminal windows on the shared desktop. Window titles identify the device; SSH titles include the port. Use **Device Menu** inside a device window to open another tool for that same device. The bottom switcher shows only open windows, including minimized windows, with device labels; it is hidden when no windows are open. Open settings and app managers from the top-left system menu. Changing focus never redirects a request already issued by another window.
+## Target support
 
-| Action | Behavior |
+| Capability | Local macOS | SSH Linux | Serial shell |
+| --- | --- | --- | --- |
+| Directory browsing | Supported | Supported | Supported |
+| UTF-8 text read, up to 1 MiB | Supported | Supported | Supported; slow at low baud rates |
+| Text save with content verification | Supported | Supported | Supported; slow at low baud rates |
+| Create folders, rename, remove | Supported | Supported | Supported |
+| Chunked file and folder transfer | Supported | Supported | Supported; slow at low baud rates |
+| Folder-scoped name and content search | `find` / `grep` | `find` / `grep`; without them a shell glob walk and PC-side content search (16 MiB budget) | Same substitutes; PC-side content search limited to 64 KiB |
+| Metadata and permissions | Supported | `stat` / `chmod`; without `stat`, `ls -lnd` plus content-hash signatures | Same; exercised on OpenWrt 25.12.6, which has no `stat` |
+| Command execution | Supported | Supported | Supported (staged; no line-length limit) |
+| Process list and SIGTERM | macOS `ps` | Linux `/proc` | Linux `/proc` |
+| Interactive terminal | Use the program launcher | Separate SSH PTY | Console mode only |
+
+Each operation is resolved once per connection to `native`, `shellFallback`, `hostEmulated` or `unsupported`. The capability report shows which one is used and its precision, for example mtime to the second. The minimum target is a POSIX `sh` with `printf`, `test`, `cd` and globs, plus `cat`, `ls`, `wc`, `mv`, `rm` and `mkdir`. See [drivers](docs/drivers.md#能力替代capability-substitution) (Traditional Chinese).
+
+The table describes implemented paths, not certification for any device. Available utilities, permissions, filesystems and serial speed vary.
+
+## Known limitations
+
+- **Reboot while a request is in flight.** Serial: when the device reboots or logs out, the session returns to the console. A request that was running when the shell died can leave the console unable to receive input; with the OpenWrt QEMU guest only restarting QEMU fixed it. After a reboot, wait about 10 seconds or more before sending requests, then reconnect until GUI mode works again. Reboot behaviour on a physical UART is unverified: it may not have this QEMU problem, but input sent during boot can still interrupt autoboot. Once bootloader or kernel output appears, the transport sends nothing; the check that input is being consumed measures the host's transmit queue, and a frame already in flight can still reach the device after boot output starts. SSH: fatal transport errors mark the session disconnected; a write whose result is unknown is never replayed after reconnecting. See [drivers](docs/drivers.md) (Serial details).
+- **Preconditions are not atomic.** On a POSIX shell target, preconditions are checked as late as the device shell allows and are never atomic: there is no transaction and no cross-process lock. `files.install` with `expected` re-tests the signature in the same device command as the `mv`. Guarded `files.remove` (including a restore that deletes a file) re-tests in the same command as the `rm`, and `files.rename` tests the destination in the same command as the `mv`, but each still has a race between that final check and the change. `files.chmod` checks the signature in an earlier command. Editor saves check the version as late as the shell allows, not atomically. Replacing a file's inode affects hard links; ACLs and extended attributes are not fully preserved. PID checks can race; SIGTERM does not guarantee the process exits.
+- **Metadata-only signatures.** On devices without a hash tool, the signature of a file larger than the PC hashing budget (64 KiB over serial) is metadata only. Installing over such a file is refused, and a same-size rewrite within the same second as the previous change may not be detected. See [drivers](docs/drivers.md).
+- **History limits.** 1 MiB per file and 64 MiB per device (unique content), 10,000 versions per device. Larger files are recorded as skipped. Old versions are pruned first; snapshots are not pruned but count toward the 64 MiB, so pinned snapshot content can exceed it. Diffs compare content only, so a permission-only change shows as unchanged. See [file history](docs/history.md).
+- **Serial console log** is not captured while Serial GUI mode is active.
+- **Serial line noise.** Noise that a tty reads as Ctrl-C, or Ctrl-D and Ctrl-Z when `stty` is missing (as on stock OpenWrt), can interrupt a command or log the shell out. This is detected afterwards, not prevented.
+- **Serial port sharing.** The port is opened exclusively (lock file plus `flock`). A second Shell Projection process, such as the MCP server while the desktop holds the port, is refused. Programs that do not use `flock`, such as `screen`, are not blocked.
+- **Serial output.** stdout and stderr of a command are returned separately; their relative order is not kept.
+- **Removal** does not use a trash folder; only empty directories can be removed.
+- **Packaging.** macOS Apple Silicon only. Packages are not Developer ID signed or notarized and there are no automatic updates.
+- **Languages.** Core error and capability messages are Traditional Chinese. The desktop maps common ones to English; MCP clients get the original text. See [API](docs/api.md#language-of-messages).
+
+## Development and testing
+
+Run from the repository root after `npm ci`.
+
+| Command | Purpose |
 | --- | --- |
-| Open a device again | Restore its existing file-manager window and reuse the connection |
-| Minimize a tool | Keep the tool state and connection |
-| Close a tool | Close the window while keeping the connection; an unsaved editor prompts first |
-| Disconnect from a device window | Disconnect only that device; retain editor text and mark snapshots offline |
-| Reconnect | Keep windows bound to the same profile and reject requests from the previous session |
-| Quit the main desktop | Close every device connection after the exit confirmation and settings flush |
+| `npm start` | Start the Tauri development application |
+| `npm run check` | JavaScript syntax, Rust formatting, strict Clippy |
+| `npm test` | Frontend build, frontend regressions, Rust workspace tests (includes the serial pseudo-terminal tests on macOS) |
+| `npm run test:ui` | Native Tauri/WebView integration tests on macOS |
+| `npm run test:terminal` | Terminal input ordering and session isolation |
+| `npm run test:i18n` | Translation coverage and language-switch guards |
+| `npm run test:i18n:ui` | Language switching in the native macOS app |
+| `npm run test:ssh` | Rust SSH transport and Linux driver against Docker OpenSSH |
+| `npm run test:devices` | Multiple device windows in the native app against two Docker SSH targets |
+| `npm run test:mcp` | stdio MCP protocol and device API on macOS |
+| `npm run test:mcp:ssh` | GUI-free MCP task and reconnect against Docker SSH |
+| `npm run test:serial-qemu` | Serial scorecard against OpenWrt in QEMU (local only; needs `qemu-system-aarch64` and python3) |
+| `npm run test:serial-desktop` | The native desktop driving serial OpenWrt in QEMU (local only; needs `qemu-system-aarch64`, python3 and the OpenWrt image, cached or `SP_OPENWRT_IMAGE`) |
+| `npm run test:mcp:agent` | A real Codex agent completes an MCP device task (manual; uses model quota) |
+| `npm run test:html:agent` | Agent-authored HTML apps in the native desktop (manual) |
+| `npm run build:mcp` | Build the standalone release MCP executable |
+| `npm run package` | Build the release application bundle |
+| `npm run package:release` | Build separate macOS arm64 archives and checksums |
 
-Choose **Settings → Interface language** for English or 繁體中文. Switching closes tool windows and reloads the desktop while device connections and background file jobs continue. Save open edits first; switching is blocked while edits are unsaved or an interactive operation is pending. Language is remembered in the desktop WebView’s local storage. User-authored app content, file contents, device names, and command output are not translated. See [language behavior](docs/localization.md).
-
-Tool windows can be dragged, resized, minimized, maximized, and closed. Double-click a title bar to toggle maximization. Each device currently supports one window per tool, with multiple document tabs in its editor. Web apps and custom apps share the same desktop.
-
-| Shortcut | Action |
-| --- | --- |
-| F11 | Show the desktop or restore tool windows |
-| Cmd/Ctrl + backtick | Switch tool windows |
-| Cmd/Ctrl + W | Close the active tool window |
-| Cmd/Ctrl + M | Minimize the active tool window |
-| Cmd/Ctrl + S in a device editor | Save that device's current file |
-| Enter on a file entry | Open the entry |
-
-Native web-app windows use the operating system's window controls and are not managed by F11 or tool-window switching. The existing single-session IPC interface remains available for compatibility; device apps use explicit profile IDs and session generations instead.
-
-## Files, search, and transfers
-
-Select a file with a click, extend the selection with Cmd/Ctrl-click or Shift-click, and use Cmd/Ctrl+A to select all visible entries. Cmd/Ctrl+C, X, and V copy, cut, and paste files between Shell Projection device windows. File clipboard entries retain their original device and session generation; they are not retargeted after reconnection. The file clipboard is internal to Shell Projection, separate from the operating system's text clipboard.
-
-Use the toolbar or context menu to create files/folders, rename, delete, inspect metadata, and edit octal permissions. The file list supports hidden entries, filtering, and sorting by name, type, size, or modification time. Metadata sorting reads additional information from the target. Batch deletion reports partial progress; directories must be empty.
-
-Use Upload or Upload Folder to select PC content, Download to choose a PC destination folder, or copy/paste between connected devices. Paste, upload, and folder search use the last successfully opened directory, even if the address field contains an unsubmitted edit. The transfer dialog displays the destination device and path. Transfers run in the file-jobs window with progress, cancellation, and retry controls. Closing that window does not cancel its jobs. Same-name policies are rename, skip, or overwrite ordinary files; existing directories are not merged or overwritten. Data is transferred in chunks, staged, and verified before committing. Cut removes source entries only after verification. Completed destinations remain after partial failures; source deletion is not a transaction.
-
-Search starts from the file manager's current folder in its own session and displays a folder-like result list. Choose filename or literal content search, with optional subfolders. The target executes `find`/`grep`; no global index, cross-device search, or extra target service is used. Searching and browsing never follow symlink directories. The current search timeout is 30 seconds; cancellation discards a pending command's result when it returns. See [API limits and semantics](docs/api.md).
-
-Each device editor has independent document tabs. Search/replace and undo/redo operate on the current document; unsaved buffers remain when switching tabs. Save As creates another file or asks before overwriting an existing text file. The editor becomes read-only during pending editor operations, including Reload and Save As, and restores editing after completion, cancellation, or failure. Open With offers the built-in text editor, the Mac’s default text editor, download, program launcher, or terminal; an extension association can be saved as the default. The program launcher prepares a command for review. Terminal opening prepares a quoted executable path and waits for Enter; it does not translate arbitrary GUI programs into a local GUI.
-
-Use **Open With → Default Local Editor (Copy Remote Files First)** to edit with a native Mac app (`open -t`; no additional configuration). Local files open directly. Remote text files are copied into a private folder on the Mac. Save in the external editor, then select **Write back to device** in **External editing copies**. Writes check the original content version and verify the result. Conflicts retain the local copy for manual merging; there is no automatic synchronization. Copies remain available after restarting, but an old session cannot write back: open a new copy from the reconnected device and merge your changes. Removing a record keeps its local file. The external-editor flow accepts UTF-8 text up to 1 MiB and is currently macOS-only. The built-in editor remains available without external apps.
-
-Window positions/sizes and file associations are saved on the PC. Unsupported operations display a feature-unavailable prompt using the session's capability declaration, with a backend check as well.
-
-## API and MCP
-
-New integrations use [Device API v1](docs/api.md): explicit session ID/generation, separate read and write sources, declared capabilities, and stable error codes. A custom implementation registers only the operations it implements. The default POSIX drivers translate that interface to local/SSH/serial shell operations.
-
-The [shared operation catalog](docs/operation-interface.md) supplies JSON input/output schemas, examples, source classification, availability and retry guidance. MCP clients can discover session operations with `operations_list` and inspect custom App definitions with `app_describe`.
-
-A separate single-user stdio MCP executable shares the same Rust contracts and transfer engine:
-
-```sh
-npm run build:mcp
-npm run test:mcp
-```
-
-It creates its own sessions and requires an explicitly verified SSH fingerprint. It does not reuse desktop login state or configure an agent automatically. See [MCP setup, tools, and examples](docs/mcp.md).
-
-## Web apps
-
-1. Open the web-app library from the top-left system menu and select the add action.
-2. Enter a URL and an optional name. The hostname is used when the name is empty; URLs without a scheme default to HTTPS.
-3. Launch the entry from the desktop or web-app library to open it in a native WebView window. Launching it again restores the existing window.
-
-The library supports search, editing, removal, navigation to the app's home URL, and closing windows. Close an app's window before editing or removing its entry. The native web menu provides back, forward, reload, and home actions. Links that request a new tab navigate within the existing app window.
-
-Web apps do not require a target connection. They use the computer's network and system WebView; SSH tunneling is not automatic. Entries survive restarts, but websites are not automatically reopened. This feature integrates websites inside Shell Projection; it does not export a separate `.app` bundle for each website.
-
-Website login data is managed by the system WebView and is separate from Safari's data. Web apps use the same default WebView data store, so same-origin sites can share login state. Session lifetime depends on the website. Removing an entry does not clear website data.
-
-Sites that require additional login popups, custom URL schemes, browser extensions, or a supported standalone browser may not complete every flow. A download manager is not currently provided.
-
-## Custom apps
-
-Agents can also create personal **HTML Apps** through MCP, using ordinary HTML/CSS/JavaScript for arbitrary layouts and an explicit device bridge for local and remote information. Installed Apps appear on the desktop and in the app library; sources and bindings survive restart. See [HTML App authoring and runtime API](docs/html-apps.md).
-
-Open the custom-app library and create an app from the log viewer, test notes, or blank template. Edit its name, icon, and JSON definition, apply the preview, select targets and parameters, and try its operations before saving. Saved apps appear on the desktop; open apps appear in the bottom window switcher.
-
-Custom apps support text, forms, lists, tables, buttons, and output views. Each read or write operation selects its own target alias. The library supports editing, duplication, removal, import, and export. Advanced editing currently uses JSON; a drag-and-drop layout editor is not available.
-
-Each installed app remembers ordinary form values, target bindings, and automatic-refresh settings. Multiple connected targets can be used by different operations in the same app. Offline targets remain selected and are never silently replaced by another connection. After restarting, the app reads fresh data when its target is available. Sensitive fields, passwords, and execution results are not persisted. Use the reset-preferences action to clear an app's remembered settings.
-
-Custom commands are user-authored code. Classifying a command as a read does not make the shell a read-only sandbox. Only run definitions whose commands you understand and trust.
-
-See the [custom-app reference](docs/custom-apps.md) and [example definitions](examples/custom-apps) for the schema and execution rules. The detailed reference is currently in Traditional Chinese.
+[CI](.github/workflows/ci.yml) runs on GitHub-hosted runners with no secrets. The macOS job runs `check`, `npm test`, `test:ui` and `test:mcp`. The Linux job runs the core and MCP tests, `test:ssh` and `test:mcp:ssh`. `test:devices`, `test:i18n:ui`, `test:serial-qemu`, `test:serial-desktop` and the agent runs are not in CI. Both QEMU runners skip with success when QEMU is missing unless `SP_REQUIRE_QEMU=1`. See [CI and releases](docs/releasing.md) and [testing](docs/testing.md).
 
 ## Architecture
 
 ```text
-Desktop UI / Tauri IPC
+Desktop UI (Tauri IPC) or MCP server
   ├─ ReadSource  ── implementation.read[operation]  ── target
   └─ WriteSource ── implementation.write[operation] ── target
                                                         │
-                                              Shell or other adapter
+                                              Shell target (POSIX)
                                                         │
                                               Local / SSH / Serial
 ```
 
 | Layer | Responsibility | Source |
 | --- | --- | --- |
-| Operation | Typed intent, such as `files.read` or `files.write` | [`operations.rs`](crates/core/src/operations.rs) |
-| Source | Separate read and write interfaces and target registries | [`operations.rs`](crates/core/src/operations.rs) |
-| Implementation | Per-operation `{ target, execute }` bindings | [`operations.rs`](crates/core/src/operations.rs) |
-| Driver / target | Translate operations into platform-specific commands | [`target.rs`](crates/core/src/target.rs) |
-| Transport | Execute commands and return bytes, stderr, and exit status | [`transport/`](crates/core/src/transport) |
+| Operation and source | Typed intents and separate read and write interfaces | [`operations.rs`](crates/core/src/operations.rs) |
+| Capability | Per-connection strategy for each operation | [`capability.rs`](crates/core/src/capability.rs), [`substitute.rs`](crates/core/src/substitute.rs) |
+| Target | Translate operations into shell commands | [`target.rs`](crates/core/src/target.rs) |
+| Transport | Run commands; return bytes, stderr and exit status | [`transport/`](crates/core/src/transport): `local.rs`, `ssh.rs`, `serial/` |
 
-Linux and macOS currently share `ShellTarget`, with platform differences selected through `Platform`. File operations use POSIX commands, macOS process inspection uses `ps`, and Linux process inspection uses `/proc`. Connection implementations live in [`local.rs`](crates/core/src/transport/local.rs), [`ssh.rs`](crates/core/src/transport/ssh.rs), and [`serial.rs`](crates/core/src/transport/serial.rs).
-
-Read and write sources may use different targets. Individual operations may override the default routing. Additional target types can implement the read and write traits without inheriting the shell adapter. The core crate does not depend on Tauri or the desktop UI.
-
-```rust
-use serde_json::Value;
-use shell_projection_core::{operations::ReadOperation, target::Driver};
-
-fn list_home() -> shell_projection_core::Result<()> {
-    let driver = Driver::macos()?;
-    let info = driver.read.invoke(ReadOperation::Info, Value::Null)?.json()?;
-    let files = driver
-        .read
-        .invoke(ReadOperation::List, info["home"].clone())?
-        .json()?;
-    println!("{files}");
-    // Mutations use driver.write.invoke(WriteOperation::..., input).
-    driver.disconnect();
-    Ok(())
-}
-```
-
-See the [driver reference](docs/drivers.md) for routing examples and operation contracts, and the [architecture notes](docs/architecture.md) for design details. These documents are currently in Traditional Chinese.
-
-## Target support
-
-| Capability | Local macOS | SSH Linux | Serial shell |
-| --- | --- | --- | --- |
-| Directory browsing and desktop mapping | Supported | Supported | Supported |
-| UTF-8 text reading, up to 1 MiB | Supported | Supported | Baud-rate dependent |
-| Text saving with content verification | Supported | Supported | Disabled |
-| Create folders, rename, remove | Supported | Supported | Supported |
-| Chunked file/folder transfers | Supported | Supported | Not available; legacy downloads remain throughput limited |
-| Folder-scoped filename/content search | `find` / `grep` | Requires `find` / `grep` | Depends on available tools and throughput |
-| File metadata / permissions | Supported | Requires `stat` / `chmod` | Metadata only |
-| Command execution | Supported | Supported | Command-length limited |
-| Process listing and SIGTERM | macOS `ps` | Linux `/proc` | Linux `/proc` |
-| Interactive terminal | Use the program launcher | Separate SSH PTY | Login mode; mutually exclusive with GUI mode |
-
-This table describes implemented paths, not certification for every device. Available shell utilities, permissions, filesystem behavior, and serial performance vary by target.
-
-## Configuration and migration
-
-Settings are stored on the computer in Tauri's application-data directory. On macOS:
-
-```text
-~/Library/Application Support/dev.shell-projection.desktop/
-```
-
-| File | Contents |
-| --- | --- |
-| `connections.json` | Connection profiles and trusted host fingerprints |
-| `web-apps.json` | Web-app names and URLs |
-| `custom-apps.json` | Custom-app definitions |
-| `app-state.json` | Per-app target bindings, ordinary form values, and refresh preferences |
-| `desktop-settings.json` | Window geometry and file-extension associations |
-
-To migrate custom apps together with their preferences, close the application and copy `custom-apps.json`, `app-state.json`, and `connections.json` together. Copy `web-apps.json` to move website entries and `desktop-settings.json` to move window geometry and file associations as well. These files may contain private paths and form values; keep backups private.
-
-Exporting an individual custom app includes its definition only. Importing it creates a new app identity and does not transfer private runtime preferences. A local target always refers to the computer running Shell Projection. Connection profiles may also contain machine-specific paths, such as a private-key path, that need updating after migration.
-
-SSH passwords, private-key contents, and passphrases are not stored. WebView cookies and login data are managed separately and are not included in these JSON files. Older Electron settings are not imported automatically. There is no one-click backup or migration workflow yet.
-
-## Development and testing
-
-Run commands from the repository root after `npm ci`:
-
-| Command | Purpose |
-| --- | --- |
-| `npm start` | Start the Tauri development application |
-| `npm run check` | Check JavaScript syntax, Rust formatting, and strict Clippy diagnostics |
-| `npm test` | Build frontend assets and run frontend regressions and Rust workspace tests |
-| `npm run test:ui` | Run native Tauri/WebView integration tests on macOS |
-| `npm run test:terminal` | Verify ordered terminal input, failure handling, and session isolation |
-| `npm run test:i18n` | Verify translation coverage, data preservation, and language-switch guards |
-| `npm run test:i18n:ui` | Switch languages and verify persistence in the native macOS app |
-| `npm run test:ssh` | Test the Rust SSH transport and Linux driver against Docker OpenSSH |
-| `npm run test:devices` | Test multiple device windows in the native macOS app against two Docker SSH targets |
-| `npm run package` | Build the release application bundle |
-| `npm run build:mcp` | Build the standalone release MCP executable |
-| `npm run test:mcp` | Exercise the stdio MCP protocol and device API on macOS |
-| `npm run test:mcp:ssh` | Run a GUI-free MCP task and reconnect test against disposable Docker SSH |
-| `npm run test:mcp:agent` | Let a real Codex agent complete and verify an isolated MCP device task (manual; consumes model quota) |
-| `npm run package:release` | Build separate macOS arm64 archives and checksums |
-
-Rust tests cover source routing, real macOS file and process operations, content conflicts, SSH loopback transport, serial framing, configuration persistence, and custom-app validation and execution.
-
-Native UI tests exercise actual Rust IPC, tool windows, editing, command execution, web-app lifecycle and permission isolation, and custom-app workflows. They also exit and restart the application to verify preference restoration, offline bindings, sensitive-value exclusion, and saving before exit. The report is written to `artifacts/tauri-smoke.json`. Tests use isolated temporary data; process-termination tests target their own `sleep` process.
-
-### GitHub CI
-
-[CI](.github/workflows/ci.yml) uses GitHub-hosted macOS and Ubuntu runners. It requires no developer Mac, self-hosted runner, private SSH device, or secrets. macOS covers the desktop/local integration; Ubuntu covers the headless packages and disposable Docker SSH/MCP tasks. See [CI and releases](docs/releasing.md) and the [physical-target and agent acceptance plan](docs/testing.md).
-
-### Docker SSH integration
-
-Start Docker Desktop, then run:
-
-```sh
-npm run test:ssh
-```
-
-The test builds [`tests/ssh/Dockerfile`](tests/ssh/Dockerfile), starts an Alpine Linux/BusyBox container with a real OpenSSH server, and publishes a random SSH port only on `127.0.0.1`. It exercises the project's Rust transport and driver, including:
-
-- Password authentication, incorrect-password rejection, fingerprint rejection, and reconnection.
-- Device discovery, unusual filenames, read/save/download, conflict detection, rename, and removal.
-- Working directories, stdout, stderr, exit status, binary data, and `/proc` process listing.
-- Interactive PTY execution, resize requests, timeouts, output limits, and disconnect behavior.
-
-The fixture uses the test-only account `fixture` with password `test-only`, mounts no host directories, and removes the container after the test completes or fails. The built image is retained for reuse. Personal desktop settings are not modified. Docker tests are opt-in and are not started by `npm test`.
-
-`test:ssh` covers the transport and driver layers. For the full multi-device GUI workflow, run:
-
-```sh
-npm run test:devices
-```
-
-This starts two independent OpenSSH containers and the native Tauri application with an isolated profile. It verifies concurrent sessions, independent editors, saving to a device while another is focused, PTY output isolation, custom-app routing, window close/minimize behavior, failed connections, and stale requests after reconnection. The runner also tests file paste, scoped search, editor tabs, save-as, permissions, unsupported-feature prompts, window preferences, and MCP SSH sessions. It reads both containers directly to verify that only the intended file changed. The report is saved to `artifacts/device-smoke.json`; containers and temporary settings are removed afterward.
-
-## Safety and limitations
-
-- Fatal SSH transport errors mark the session disconnected. Reconnect creates a new session generation without requiring a manual disconnect first; ordinary command failures and command timeouts do not invalidate a healthy connection.
-- The UI displays queried device state. Disconnected snapshots are marked stale, and write commands are not automatically replayed after reconnection.
-- Text saving checks a SHA-256 content version, prepares a temporary file in the same directory, uses `cp -p` to retain ordinary attributes, replaces the file, and reads it back for verification. Direct editing of symlinks, binary files, and invalid UTF-8 is rejected.
-- Version checking and replacement are not an atomic transaction or a cross-process lock. Replacing an inode affects hard links. Complete ACL and extended-attribute preservation is not guaranteed; the editor is intended for ordinary text files.
-- Rename checks and PID identity checks can race with other processes. Process termination sends SIGTERM; it does not guarantee that the process has exited.
-- Removal does not use a trash folder. Only empty directories can be removed.
-- Local operations follow macOS permissions and privacy controls. The application does not automatically elevate privileges.
-- Serial commands execute sequentially. A timeout closes the connection to avoid protocol desynchronization.
-- Only the trusted local desktop can invoke native device operations. External web-app windows have no Tauri capabilities and do not receive connection or terminal events. External navigation is limited to HTTP/HTTPS URLs without embedded credentials.
+The core crate does not depend on Tauri or the desktop UI. See the [driver reference](docs/drivers.md) and [architecture notes](docs/architecture.md), both in Traditional Chinese, and the English [API](docs/api.md) and [operation interface](docs/operation-interface.md).
 
 ## Repository layout
 
 ```text
-crates/core/           Rust API, sources, targets, transports, transfers, and stores
-crates/mcp/            Standalone stdio MCP adapter
-src-tauri/             Native application, device sessions, IPC, and dialogs
-src/renderer/          Desktop UI, window management, window switcher, and app views
-scripts/               Frontend build and integration-test runners
+crates/core/           Rust API, sources, targets, transports, transfers, history, stores
+crates/mcp/            Standalone stdio MCP server
+src-tauri/             Native application, device sessions, IPC, dialogs
+src/renderer/          Desktop UI
+scripts/               Frontend build, test runners, demo scripts
 tests/ssh/             Docker OpenSSH fixture
 examples/custom-apps/  Importable custom-app definitions
-docs/                  Architecture, driver, and custom-app references
+docs/                  Reference documents
 ```
 
-`Cargo.lock` and `package-lock.json` are retained for reproducible dependency resolution. Build output, generated schemas, and test artifacts are excluded by `.gitignore`.
+## Documentation
+
+| Document | Language | Content |
+| --- | --- | --- |
+| [Install and upgrade](docs/install.md) | English | Packages, MCP setup, fingerprints |
+| [Desktop guide](docs/desktop.md) | English | Windows, files, transfers, web apps, settings files |
+| [MCP](docs/mcp.md) | English | Tools and examples |
+| [API](docs/api.md) | English | Device API v1 |
+| [Operation interface](docs/operation-interface.md) | English | Descriptors and discovery |
+| [File history](docs/history.md) | English | History, snapshots, diff, restore |
+| [Console log](docs/console-log.md) | English | Serial console log |
+| [Testing](docs/testing.md) | English | Validation status and acceptance plans |
+| [CI and releases](docs/releasing.md), [release notes](docs/release-notes.md) | English | |
+| [HTML apps](docs/html-apps.md), [interface languages](docs/localization.md) | English | |
+| [Drivers](docs/drivers.md), [architecture](docs/architecture.md), [custom apps](docs/custom-apps.md) | Traditional Chinese | Driver, design and custom-app references |
 
 ## Contributing
 
-See [Contributing](CONTRIBUTING.md) for setup and pull requests, and [Security](SECURITY.md) for vulnerability reporting. Use [GitHub Issues](https://github.com/C-ZW/shell-projection/issues) for bugs and feature requests.
-
-For bug reports, include the host OS, connection type, target OS and shell, steps to reproduce, and expected versus actual behavior. Remove credentials and private device data from logs before sharing them.
-
-Keep changes focused and preserve the separation between operations, sources, targets, and transports. Add relevant coverage when changing behavior, run `npm run check` and `npm test`, and run the native UI or Docker SSH tests when those paths are affected. Describe the change and validation results in the pull request.
+See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md). Use [GitHub Issues](https://github.com/C-ZW/shell-projection/issues) for bugs. Include host OS, connection type, target OS and shell, steps, and expected versus actual behavior, and remove credentials and private data from logs.
 
 ## License
 

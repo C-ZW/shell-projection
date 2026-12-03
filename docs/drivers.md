@@ -74,7 +74,7 @@ fn example() -> shell_projection_core::Result<()> {
 }
 ```
 
-`ShellTarget` 根據 `Platform::Mac`／`Platform::Linux` 選擇平台實作。檔案操作共用 POSIX 命令；macOS 程序使用 `ps` 的 RSS 與啟動資訊，Linux 使用 `/proc`。
+`ShellTarget` 根據 `Platform::Mac`／`Platform::Linux` 選擇程序管理實作；檔案操作共用 POSIX 命令，並依探測結果選擇替代做法（見下方「能力替代」）；macOS 程序使用 `ps` 的 RSS 與啟動資訊，Linux 使用 `/proc`。
 
 新增 HTTP、資料庫或其他 target 只需實作 trait，不需要繼承 Shell adapter。
 
@@ -98,11 +98,69 @@ fn example() -> shell_projection_core::Result<()> {
 
 檔案 `version` 是原始 bytes 的 SHA-256。文字讀取保留 UTF-8 BOM 與換行；不同的 reader 和 writer 不需要共用記憶體中的檔案版本表。
 
+## 能力替代（Capability substitution）
+
+嵌入式裝置缺少的工具由本專案補上，而不是回報「不支援」。`ShellTarget::probe` 在連線時實際試用工具（不只看 `command -v`），再由 `crates/core/src/capability.rs` 為每個操作選定**一種**策略，存入 `DeviceInfo.strategies`。`system.info`、`capabilities`（`api.rs`）與實際執行（`file_ops.rs`、`substitute.rs`、`target.rs`）讀的是同一份結果，探索與執行不會不一致。
+
+| 策略 | 意義 |
+| --- | --- |
+| `native` | 使用 Target 本身的工具 |
+| `shellFallback` | 以 Target 具備的基本命令組出等效做法 |
+| `hostEmulated` | 經基本命令取回資料，由 PC 完成（有位元組上限） |
+| `unsupported` | 無法提供；`reason` 說明缺少什麼 |
+
+### 最低需求（primitive floor）
+
+核心只要求：POSIX `sh`（含 `printf` 可輸出 `\000`、`test`／`[`、`cd`、`command -v`、glob、函式與 `$((…))`），`cat`、`ls`（`-lnd`）、`wc`、`mv`、`rm`、`mkdir`。其他工具都是選用並可替代：
+
+| 操作 | native | shellFallback | hostEmulated | 無替代時 |
+| --- | --- | --- | --- | --- |
+| `files.stat` | `stat -c`（GNU／BusyBox）或 `stat -f`（BSD） | `ls -lnid` + 型別測試 + `date -r`（實測可用時）+ `readlink` + `sha256sum`／`md5sum` | 同左，但檔案雜湊在 PC 端計算 | `ls -lnd` 無法解析 |
+| `files.chmod`、`files.install` | `chmod`／`mv` + native stat | `chmod`／`mv` + stat 替代 | 同左 | 缺少 `chmod`／`mv` |
+| `files.search`（name） | `find -name` | glob 遞迴走訪 | — | — |
+| `files.search`（content） | `find` + `grep -F` | glob 走訪 + `grep -F` | glob 走訪 + `cat`，PC 端字面搜尋 | — |
+| `files.chunk` | `dd` | `tail -c +N \| head -c` | — | 缺少 `dd` 與 `tail`／`head` |
+| `files.read`、`files.download` | `head -c` | `wc -c` 檢查 + `cat` | — | — |
+| `files.write` | `cp -p` 保留屬性 | `chmod` 僅保留權限位元 | — | 缺少 `cp` 且無法 chmod（`files.create`、`files.append` 只需 `cat`／`wc`，不受影響） |
+| `files.remove` | `rm`、`rmdir` | — | — | 缺少 `rmdir`（空資料夾刪除需要） |
+
+檔案傳輸另需 `chmod`（目前沒有替代）。新增替代做法 = 在 `RULES` 加一個 candidate 函式、在執行端依 `Resolution::method` 加一個分支，並在 `crates/core/tests/substitution.rs` 的工具組合表加上預期策略。
+
+### 各替代的精度與限制
+
+- **stat 替代**：一次只處理一個路徑；只解析 `ls -lnd[i]` 開頭的欄位（inode、權限、連結數、UID、GID、大小），檔名絕不從 `ls` 輸出取得，因此空白、換行、開頭 `-`、Unicode 都安全。型別由 `[ -L ]`、`[ -d ]`、`[ -f ]` 判斷，不跟隨符號連結。`modified` 只有秒（`date -r`）；無法取得時省略並標示 `precision.modified: "unknown"`。裝置檔不回報大小（`precision.size: "unknown"`）；沒有 `readlink` 時連結目標標示 unknown。輸出包含 `strategy` 與 `precision`。
+- **簽章安全**：文字儲存的衝突偵測使用內容 SHA-256（PC 端計算），不依賴任何 Target 工具或 metadata。stat 替代只有秒級時間，因此內容雜湊改為**按需計算**：一般的 `files.stat`（列表、檔案資訊）不讀取檔案內容，一般檔案的簽章只有 metadata（`precision.signature: "metadata"`）；需要強簽章的操作以 `{path, strong: true}` 呼叫，簽章才加入內容雜湊（Target 的 `sha256sum`／`md5sum`，或 PC 端 SHA-256；Local／SSH 上限 1 MiB、Serial 64 KiB），並在可得時附上 `sha256`。符號連結一律加入目標字串雜湊。強簽章的使用者：`files.install` 覆寫檢查、傳輸（`file_jobs.rs`）、歷史還原的前置條件。PC 端雜湊以 `wc -c` 前後大小、`cat` 結束狀態與實際位元組數框住；讀取失敗、長度不符或讀取期間檔案變大，一律降級為 metadata 簽章而非錯誤，絕不把部分內容當成完整簽章。metadata 簽章的限制：`files.install` 拒絕以此覆寫（請改為重新命名或略過）；傳輸則重新讀取來源比對內容；`files.chmod` 接受（只改權限，且仍比對 inode、大小、權限、擁有者、連結數與型別）。原生 `stat` 的簽章本身已足夠嚴格；`strong` 只在有 `sha256sum` 時附上 `sha256`。
+- **名稱搜尋替代**：shell 函式遞迴展開 `*`、`.[!.]*`、`..?*`，不進入符號連結資料夾，最深 32 層，最多 2,000 筆（及 1.5 MiB 的路徑輸出），NUL 分隔；任何上限（深度、筆數、位元組）截斷走訪時輸出標記並回報 `truncated: true`；無權讀取的資料夾寫入 `warning`。遞迴不需要 `local`：深度存在函式自己的位置參數中，迴圈清單在進入迴圈前即展開，遞迴返回後不再讀取 `$f`。
+- **內容搜尋（PC 端）**：在同一個命令中走訪並以 `cat` 取回一般檔案，每個檔案前後各附 `wc -c` 大小作為框架；大小不符（讀取期間被修改）即停止並標示 `budget.changed`，不會把內容算到別的檔案。預算：Local／SSH 每次 16 MiB、Serial 64 KiB（較慢的連線，於 capability `reason` 說明）；單檔上限 1 MiB；`budget` 輸入只能調低。超過單檔上限（`budget.skippedLarge`）或放不進剩餘預算（`budget.skippedBudget`、`budget.exhausted`）的檔案會被略過，走訪繼續，之後較小的檔案仍會被搜尋；只要有檔案被略過或走訪被截斷，即標示 `truncated: true`。不會取回無上限的目錄樹。
+- **chunk 替代**：`tail -c +N` 在部分 BusyBox 版本上會從頭讀取，大型檔案較慢。
+- **儲存替代**：沒有 `cp` 時以 `chmod` 套用原檔權限位元；擁有者與時間不保留（`owner-not-preserved`、`times-not-preserved`）。
+
+### BusyBox／GNU 與 macOS（BSD）差異
+
+- `stat`：GNU／BusyBox 使用 `-c`，BSD 使用 `-f`；探測時兩種都實際執行並驗證欄位，GNU 的 `stat -f` 是檔案系統資訊，因此先試 `-c`。BusyBox 可能未編入 `stat` 格式功能，此時改用 `ls` 替代。
+- `ls -lnd`：BSD 在權限字串後附加 `@`（延伸屬性）或 `+`（ACL），解析只取前 10 個字元；BSD 的裝置檔顯示 `0x…`，BusyBox／GNU 顯示 `major, minor`，兩者都視為大小未知。
+- `date -r FILE`：GNU、BusyBox 與新版 macOS 支援；舊版 BSD 的 `-r` 代表秒數，因此以實際輸出是否為數字判斷（`0` 也有效：initramfs 或沒有時鐘的裝置上 `/` 的 mtime 可能是 0），不只看工具存在。GNU／BusyBox 的 `date -r` 會跟隨符號連結，故連結的 mtime 一律為 unknown。
+- `wc -c` 在 BSD 會補空白；腳本以 `$((n+0))` 正規化。
+- 測試：`crates/core/tests/substitution.rs` 以本機 shell 搭配只含特定工具符號連結的 PATH 模擬 Full、OpenWrt、Minimal 與 Floor 工具組合，同一套契約在每種組合執行並檢查回報的策略。在 macOS 上執行時 `ls`／`date`／`stat` 是 BSD 版本；真實 OpenWrt（BusyBox）則以 QEMU 驗證。
+
 ## Transport
 
 - `LocalTransport`：Rust 啟動 `/bin/sh -c`；以非阻塞 pipe 收集輸出，限制大小與執行期限。逾時或中斷時停止自行建立的程序群組。
 - `SshTransport`：Rust `ssh2`／libssh2。驗證主機 SHA-256 指紋後才做密碼、私鑰或 agent 驗證。CLI 和 PTY 使用不同 channel；保留 stdout、stderr 與退出狀態。
-- `SerialTransport`：Rust `serialport`，單一命令佇列；base64 包裹輸出，使用隨機完成標記，避免 echo 與 CRLF 破壞資料。
+- `SerialTransport`：Rust `serialport`（pty 則以 raw fd 開啟），單一命令佇列。啟用 GUI 模式時同步 shell、實際試用（非僅檢查名稱）以協商編碼（上傳 `base64 -d` 或 `printf` 八進位跳脫；下載 `base64`、`od` 或 `hexdump`）與校驗工具（`cksum`、`sha256sum`、`md5sum`，皆無時改為讀回比對，並確認檔案在預期長度處結束，較長的檔案不算相符），並使用可寫入的暫存目錄。命令與 stdin 以每行不超過 300 字元、每次往返不超過約 900 bytes 的短框分段上傳、逐段確認，驗證後才執行；輸出寫入暫存檔後分段校驗取回；沒有 `dd` 且只能以 `base64` 下載時無法分段，整個檔案在單一回覆框內取回（上限 512 KiB），仍以校驗或兩次相同讀取驗證。可寫入檔案，命令長度不受單行限制；逾時依鮑率與資料量計算。
+
+### Serial 細節
+
+- **獨占開啟**：開啟前先在使用者的 runtime／暫存目錄（`$XDG_RUNTIME_DIR` 或 `$TMPDIR` 下的 `shell-projection-<uid>/`，0700）取得以裝置正規路徑命名的鎖檔 `flock`（macOS 的 `/dev/cu.X` 與 `/dev/tty.X` 共用同一把），再對裝置描述元本身 `flock(LOCK_EX|LOCK_NB)`；實體埠另有 `serialport` 設定的 TIOCEXCL。macOS 上 TIOCEXCL 擋不住同一使用者再次開啟 pty，但 pty slave 的 `flock` 有效。第二個開啟者（同程序或其他程序，例如桌面與 MCP）立即失敗：「Serial 連接埠正由另一個 Shell Projection 程序使用（PID n）」。中斷連線時立即關閉描述元；drop 與程序結束（含 SIGKILL）也會由核心釋放鎖。不使用 `flock` 的其他程式（如 `screen`）不受此限制。
+- **暫存目錄**：`<候選目錄>/.shell-projection-serial-<session>`，內含擁有者標記 `o`（shell PID 與 Linux boot id）。接管時只清除可證明已失效的其他 session 目錄：不同 boot、同一個 shell 的舊 session、或擁有者 PID 已不存在（Linux 用 `/proc/<pid>`，否則 `kill -0`）；只刪除名稱完全符合產生格式（前綴加八個小寫字母、不是符號連結）、有數字擁有者標記、且內容只有暫存檔名之一般檔案的目錄；沒有標記或名稱只是相近的目錄（例如使用者自己的 `.shell-projection-serial-notes`）不論多舊都不刪除；目前的目錄永不刪除。PID 重用只會讓失效目錄被保留（安全方向）。
+- **執行**：腳本的 stdout 與 stderr 直接重導到兩個暫存檔（不經管線），shell 只等待腳本本身；背景子程序（如 `sleep 30 &`、daemon）繼承這些檔案也不會延遲結束狀態。腳本結束時各取最多 `max_bytes + 1` bytes 的快照；`max_bytes` 限制 stdout 與 stderr 的**合計**（與 Local／SSH 相同），超過時回報「Serial 命令輸出超過限制」。stderr 為空時不需額外往返（狀態回覆含兩個串流的長度；沒有 `wc` 時至少回報是否為空）。兩個串流各自完整，但彼此間的輸出先後順序不保留。逾時時送出 Ctrl-C，執行中的子 shell 一併結束，回報「Serial 命令逾時，已中斷命令」。
+- **失敗分級**：(1) *軟性失敗*：重試用盡但 shell 仍回應重新同步時，只讓該操作失敗、維持連線與 GUI 模式，並說明命令是否執行過（「操作未完成也未執行命令」可直接重試；「命令結果未知」需先查證；「命令已執行，但輸出未能完整取回」）。損壞的回覆框（框界錯誤或無法解析）會立即重送，不必等逾時；損壞與逾時分開計算次數。每個 staged 命令仍以 high-water mark 保證最多執行一次：命令編號先寫入暫存檔、再改名覆蓋 `h` 並讀回確認，確認成功才執行；寫入失敗（例如空間不足）時舊的 `h` 不會被截斷，命令不執行，回報「無法寫入執行編號，命令未執行」或空間不足訊息。失敗後會把該命令編號封存，遲到的副本不會執行。(2) *回到主控台*：每次重新同步都核對 session 標記（`$_spd`；探測回覆中標記送兩次，兩份不同即視為雜訊損壞，且須連續兩次得到同一個不同標記才判定）；標記消失或改變表示 shell 已登出或被取代；若期間出現開機訊息或登入提示（`[    0.000000]`、`Linux version`、`Please press Enter to activate this console`、`login:`、`Password:` 等），則判定為重新開機。兩者都離開 GUI 模式、發出通知並恢復主控台串流，連線保持。一旦看到 bootloader 或 kernel 輸出（`U-Boot`、`Booting Linux`、`Linux version`、`[    0.000000]`、`reboot: Restarting system`），transport 不再送出任何輸入（同步探測、逾時中斷用的 Ctrl-C 都不送），直接回到主控台：開機期間的輸入可能中斷 autoboot，或落入早期開機提示（OpenWrt QEMU 實測：開機中送入的輸入會讓 console 停在「Please press Enter to activate this console」後再也沒有 shell）。接管（`gui_mode(true)`）前也會先觀察約 100 ms 的輸出，若仍是開機訊息則回報「Target 正在開機」，不送任何輸入；這只能攔住正在輸出的開機過程，開機中的長時間靜默期仍無法分辨；這 100 ms 內出現兩行以上開機後 30 秒內的 kernel 時間戳（`[    5.123456] ...`）也視為開機中。每個請求開始前也會先讀取已到達的輸出，若其中已有上述重新開機訊息，同樣不送任何輸入、直接回到主控台。(3) *中斷連線*：連結本身失敗，或重新同步失敗且沒有開機／登入跡象。
+- **Target 不讀取輸入**：送進沒人讀的 console 的輸入不會消失，而是等著被下一個讀 console 的程式收到（bootloader、早期開機）。因此：(a) target 超過 0.5 秒沒有任何輸出後，新的一行只在 target 回應 1 byte 的 ping（Enter）後才送出（最多 ping 兩次）。接管時記下 shell 對 Enter 的回應結尾（提示字元，例如 `:~# `），之後只有含它或以續行提示 `> ` 結尾的回應才算數，其間的 kernel 訊息（例如關機時）不算。接管時在送出任何探測前也先 ping（此時還不知道提示字元，任何回應都算）。重新同步的探測不 ping：讀取 console 的程式在 Ctrl-C 之前可能什麼都不回應。echo 關閉且提示字元為空的 shell 不回應 Enter，這種 session 不 ping（沒有這層保護）。(b) 輸入分段寫出（16 bytes 起，倍增到 128），每段之後以 `TIOCOUTQ` 確認 target 已取走；2.5 秒毫無進展（QEMU 在 pty 重新開啟後約 1 秒才開始讀）就以 `tcflush` 丟棄尚未送達的部分。(a) 或 (b) 失敗時回報「Target 沒有讀取 Serial 輸入（可能正在關機或重新開機）……」，回到主控台模式，之後 10 秒內、或在 target 印出任何東西之前，不再送出任何輸入。
+- **QEMU 重新開機的限制**（OpenWrt 25.12.6 armsr、QEMU 11.1.4 `-accel hvf`、PL011 接 host pty 實測）：`reboot` 立即返回，舊 shell 再活幾秒，console 靜默約 4 秒後才出現 `reboot: Restarting system`。guest 關閉 console 之後只再收 2 bytes；若有更多輸入在等，QEMU 從此不再把 console 輸入交給這個 guest：重新開機後、`tcflush` 丟棄等待中的輸入後、重新開啟 pty 後都一樣，只有重啟 QEMU 才恢復（1 byte 則無影響）。上面的保護涵蓋在 shell 消失**之後**才開始的請求；shell 被終止時**正在進行**的請求，當前這一段剩下的輸入與隨後重新同步送出的 Ctrl-C／探測行仍會送出，console 輸入就此失去。所以 `reboot` 之後，client 應先等 target 重新開機完成（約 10 秒以上；`npm run test:serial-qemu` 的「reconnect after reboot」等 12 秒）再送請求，然後重複 `session_connect` 直到新開機的 shell 重新進入 GUI 模式。實體 UART 的重新開機行為尚未驗證：不一定有這個 QEMU 問題，但開機中送入的輸入仍可能中斷 autoboot。另外，上述 `TIOCOUTQ` 檢查量測的是 host 的傳送佇列，不是 target 實際讀取的位元組；已經在傳輸途中的框，在開機輸出開始後仍可能到達 target。
+- **工具旗標**：輸出擷取用的 `head -c` 與編碼、校驗工具一樣以實際執行測試（`printf ABC|head -c 2` 須得到 `AB`），不是只看 `head` 是否存在；不支援 `-c` 的 `head`（部分 BusyBox）改用 `dd`，沒有 `dd` 時用 `cat`。
+- **暫存空間不足**：暫存檔寫入失敗（shell 回報寫入狀態，且兩次寫入 4 KiB 測試檔都失敗）時回報暫存目錄與 `df -k` 的可用空間，刪除本次暫存的檔案（保留 session 標記），連線保持。若連輸出擷取檔都無法建立，命令不會執行。命令結束後複製輸出時若空間不足（複製失敗或比原始輸出短），不會回傳被截斷的輸出，而是回報同一個暫存空間不足錯誤；此時命令已經執行過，重試前應先查證。
+- **回到主控台**：`gui_mode(false)` 會等待執行中的操作，還原接管時修改的 tty 設定（`stty -g` 快照；沒有快照但有 `stty` 時用 `stty sane`），刪除暫存目錄，恢復主控台事件串流；之後可再次 `gui_mode(true)`。桌面裝置視窗以「回到主控台」提供；MCP 沒有主控台，若 session 已回到主控台（例如裝置重開機後自動登入），再次 `session_connect` 會重新接管。
+- **限制**：線路雜訊仍可能在沒有 `stty` 的 target（例如 OpenWrt）上被 tty 解讀成 Ctrl-C／Ctrl-D／Ctrl-Z，中斷命令或登出 shell；本實作不防止，只在之後偵測（回到主控台）。執行中的命令遇到重新同步會被 Ctrl-C 中斷。
 
 連線設定採欄位白名單寫入，排除密碼、密語與私鑰內容。修改操作在連線內排隊，執行前重新檢查 session generation；重連不會把舊操作送到新 Target。
 

@@ -4,6 +4,7 @@ const {spawn, execFileSync} = require('node:child_process');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { printSmokeProgress } = require('./smoke-progress.cjs');
 (async () => {
   if (process.platform !== 'darwin') throw new Error('Native i18n tests require macOS 14+ for isolated WKWebView storage.');
   execFileSync(process.execPath, ['scripts/build-frontend.cjs'], {stdio:'inherit'});
@@ -37,5 +38,6 @@ const path = require('node:path');
       await fs.unlink(path.join(testRoot, 'result.json'));
     }
     console.log('Native i18n passed:', reports.flatMap(report=>report.tests).join(', '));
+  } catch (error) {printSmokeProgress(root);printSmokeProgress(probeRoot);throw error;
   } finally {await fs.rm(root,{recursive:true,force:true});await fs.rm(probeRoot,{recursive:true,force:true});}
 })().catch(error => {console.error(error);process.exitCode=1;});

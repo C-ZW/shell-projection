@@ -1,5 +1,5 @@
 (async () => {
-  const wait = async (predicate, label) => { const end = Date.now() + 20000; while (Date.now() < end) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 40)); } throw new Error(`Timed out: ${label}`); };
+  const wait = async (predicate, label) => { window.__smokeStep?.(label); const end = Date.now() + 20000; while (Date.now() < end) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 40)); } throw new Error(`Timed out: ${label}`); };
   const check = (value, message) => { if (!value) throw new Error(message); };
   const clickText = (node, text) => { const found = [...node.querySelectorAll('button')].find(node => node.textContent === text); check(found, `Button ${text}`); found.click(); };
   try {
@@ -151,14 +151,13 @@
     await wait(()=>!ar.pending.has('editor'),'failed reload');ar.rpc=savedRpc;
     check(!ar.editorText.readOnly && ar.editorText.value===beforeReload,'failed reload retains content and unlocks');
     // A serial-login session needs a terminal immediately, before any file reads.
-    const serialEntry={profile:{id:'smoke-serial',type:'serial',label:'Serial fixture',path:'/dev/test'},state:'serial-login',generation:1,info:null};
-    const serialRuntime=new DeviceApp(serialEntry);serialRuntime.rpc=async()=>{};deviceApps.runtimes.set(serialRuntime.id,serialRuntime);
-    openDevice(serialEntry);
+    const {entry:serialEntry,runtime:serialRuntime}=window.openSmokeSerial();
     check(serialRuntime.tools.has('terminal')&&!serialRuntime.tools.has('files'),'Serial login opens terminal first');
     check(serialRuntime.tools.get('terminal').connection.textContent==='等待登入'&&!serialRuntime.serialLoginHelp.hidden&&!serialRuntime.serialProbe.hidden,'Serial login guidance and state');
     serialRuntime.update({...serialEntry,state:'connected',info:{home:'/tmp',writable:true}});
     check(serialRuntime.serialLoginHelp.hidden&&serialRuntime.serialProbe.hidden,'Serial login guidance clears after probe');
-    serialRuntime.observer.disconnect();serialRuntime.term.dispose();await windows.close(serialRuntime.tools.get('terminal').id);deviceApps.runtimes.delete(serialRuntime.id);
+    await window.closeSmokeSerial(serialRuntime);
+    await window.consoleLogSmoke({local,rpc,wait,check});
     const info=await rpc(a,'stat',`${base}/saved.txt`);await ar.rpc('chmod',{path:`${base}/saved.txt`,mode:'755',signature:info.signature});check((await rpc(a,'stat',`${base}/saved.txt`)).mode==='755','permissions');
     // Exercise external editing through Open With and the recoverable-copy panel.
     const externalPath=`${base}/external.txt`;
@@ -189,10 +188,13 @@
     check(unavailable,'unsupported operation has stable code');await wait(()=>document.querySelector('#action-dialog').open,'unsupported feature prompt');document.querySelector('#action-confirm').click();
     const editorWindow=windows.windows.get(ar.editorId);editorWindow.rect={x:30,y:40,width:700,height:440};editorWindow.node.dispatchEvent(new Event('pointerup'));await flushDesktopSettings();check((await api['preferences-load']()).windows[ar.editorId].width===700,'window geometry persisted');
     ar.discardDocuments();ar.updateEditor();
+    window.__smokeStep?.('history scenario');
+    const historyRun=await window.historySmoke({runtime:ar,entry:a,local,rpc,wait,check,base});
     const pending = rpc(a, 'run', { cwd: '/home/fixture', command: 'sleep 1; printf old' }).then(() => false, () => true);
     await new Promise(resolve => setTimeout(resolve, 100));
     await api['device-disconnect']({ id: a.profile.id, generation: a.generation });
     check(await pending, 'in-flight disconnected result rejected');
+    await window.historyOfflineSmoke({runtime:ar,entry:a,check,path:historyRun.path});
     check((await rpc(b, 'read', path)).content === 'B original\n', 'disconnect A preserves B');
     let failed = false;
     try { await api['device-connect']({ ...configs[0], password: 'wrong' }); } catch { failed = true; }
@@ -207,8 +209,9 @@
     await refreshExternalCopies();check(document.querySelector(`#external-copies-list [data-copy="${externalCopy.id}"] [data-external-action="save"]`).disabled,'stale external copy writeback disabled');
     await externalAction('remove');check(!externalCopies.entries.some(entry=>entry.id===externalCopy.id)&&(await rpc(local,'read',externalCopy.localPath)).content==='local work preserved\n','untracking external copy preserves local work');
     await flushDevicePreferences();
-    await window.__TAURI__.core.invoke('smoke_report', { result: { ok: true, tests: ['compact open-window Dock', 'device labels in Dock', 'external Open With', 'manual external writeback', 'external conflict recovery', 'external stale session guard', 'external copy removal preserves file', 'shared operation discovery', 'three simultaneous devices', 'duplicate open reuses session', 'independent device editors', 'write target independent of focus', 'dirty close preserves text', 'minimize and restore', 'close keeps connection', 'PTY output isolation', 'custom apps route multiple sessions', 'in-flight disconnect rejection', 'disconnect isolates one device', 'failed connection preserves others', 'reconnect generation guard', 'bound windows survive reconnect', 'multi-selection and clipboard', 'range selection across sorting, filtering and directories', 'cross-device paste with conflict policy', 'session-folder search', 'navigation and search response ordering', 'editor replace and undo', 'multiple document buffers', 'save as', 'editor pending operation locks and recovery', 'committed transfer destination', 'Serial login guidance', 'permissions', 'unsupported feature prompt', 'window position persistence'] } });
+    await window.__TAURI__.core.invoke('smoke_report', { result: { ok: true, tests: ['compact open-window Dock', 'device labels in Dock', 'external Open With', 'manual external writeback', 'external conflict recovery', 'external stale session guard', 'external copy removal preserves file', 'file history editor save, restore and undelete', 'snapshot create, diff, restore and delete', 'history readable offline', 'shared operation discovery', 'three simultaneous devices', 'duplicate open reuses session', 'independent device editors', 'write target independent of focus', 'dirty close preserves text', 'minimize and restore', 'close keeps connection', 'PTY output isolation', 'custom apps route multiple sessions', 'in-flight disconnect rejection', 'disconnect isolates one device', 'failed connection preserves others', 'reconnect generation guard', 'bound windows survive reconnect', 'multi-selection and clipboard', 'range selection across sorting, filtering and directories', 'cross-device paste with conflict policy', 'session-folder search', 'navigation and search response ordering', 'editor replace and undo', 'multiple document buffers', 'save as', 'editor pending operation locks and recovery', 'committed transfer destination', 'Serial login guidance', 'serial console log panel: path, size, Refresh and Clear', 'permissions', 'unsupported feature prompt', 'window position persistence'] } });
   } catch (error) {
+    window.__smokeStep?.(`failed: ${error.message || error}`);
     await window.__TAURI__.core.invoke('smoke_report', { result: { ok: false, error: `${error.message || error}\n${error.stack || ''}` } });
   }
 })();

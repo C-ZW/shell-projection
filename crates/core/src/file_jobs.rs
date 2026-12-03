@@ -18,11 +18,17 @@ pub struct TransferOptions {
     #[serde(default)]
     pub cut: bool,
 }
+/// Transfers compare signatures to detect conflicts and source changes, so
+/// they ask for content-strength signatures.
 fn stat(driver: &Driver, path: &str) -> Result<Value> {
-    driver.read.invoke(R::Stat, json!(path))?.json()
+    driver
+        .read
+        .invoke(R::Stat, json!({"path":path,"strong":true}))?
+        .json()
 }
 fn chmod(driver: &Driver, path: &str, mode: &str) -> Result<()> {
-    let metadata = stat(driver, path)?;
+    // chmod accepts a metadata signature; no content digest is needed.
+    let metadata = driver.read.invoke(R::Stat, json!(path))?.json()?;
     driver.write.invoke(
         W::Chmod,
         json!({"path":path,"mode":mode,"signature":metadata["signature"]}),
@@ -192,7 +198,12 @@ pub fn transfer(
                         return Err("無法找到可用名稱".into());
                     }
                 }
-                "overwrite" if existing["type"] == "file" => {}
+                "overwrite" if existing["type"] == "file" => {
+                    // Fail before copying: install would refuse this token anyway.
+                    if crate::substitute::weak_signature(&existing["signature"]) {
+                        return Err(crate::substitute::WEAK_OVERWRITE.into());
+                    }
+                }
                 _ => return Err("CONFLICT: 目的項目已存在；資料夾請選擇重新命名或略過".into()),
             }
         }
@@ -265,8 +276,12 @@ pub fn transfer(
                 progress(
                     json!({"path":item.path,"bytes":bytes_done,"total":total,"phase":"verifying"}),
                 );
+                // A metadata-only fallback signature cannot see same-second,
+                // same-size edits; re-read the source so the copy stays content-verified.
                 if stat(source, &item.path)?["signature"] != item.metadata["signature"]
                     || hash(destination, &path, size, check)? != expected
+                    || (crate::substitute::weak_signature(&item.metadata["signature"])
+                        && hash(source, &item.path, size, check)? != expected)
                 {
                     return Err("CONFLICT: 傳輸驗證失敗，來源保留".into());
                 }

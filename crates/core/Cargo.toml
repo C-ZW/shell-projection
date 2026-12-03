@@ -18,6 +18,9 @@ serialport = "4"
 libc = "0.2"
 zeroize = "1"
 url = "2"
+similar = "3"
+md-5 = "0.10"
+crc = "3"
 
 [dev-dependencies]
 tempfile = "3"

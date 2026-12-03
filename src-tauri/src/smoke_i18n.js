@@ -44,6 +44,11 @@
     await runtime.openEntry({path,name:filename,type:'file'}, 'editor');
     await wait(() => !runtime.pending.size && runtime.editorText?.value === content, 'Chinese file contents remain intact');
     check(runtime.save.textContent.includes(english ? 'Save' : '儲存'), 'editor save action is localized');
+    // Serial console log panel strings on a simulated serial-login device with no log yet.
+    const serial = window.openSmokeSerial();
+    const consoleLog = await window.consoleLogPanelSmoke({runtime:serial.runtime,wait,check,english});
+    await wait(() => consoleLog.view.textContent === consoleLog.empty, 'console log empty state is localized');
+    await window.closeSmokeSerial(serial.runtime);
     return runtime;
   };
   try {
@@ -93,7 +98,7 @@
       check(uiLocale() === 'en' && !document.querySelector('#action-dialog').open && runtime.editorText.value === edited, 'blocked language change keeps all unsaved text');
       runtime.editorText.value = content;runtime.editorText.dispatchEvent(new Event('input', {bubbles:true}));
       await wait(() => !languageChangeBlocked() && !api.pendingRequests(), 'editor restored before restart');
-      await report({ok:true,phase:'english-before-restart',tests:['Traditional Chinese to English via settings and confirmation','Native sessions survive language reload','English static menus and dynamic device controls','Chinese filenames, device labels and contents preserved','English native validation error retains its code','Dirty editor blocks language switch without losing text']});
+      await report({ok:true,phase:'english-before-restart',tests:['Traditional Chinese to English via settings and confirmation','Native sessions survive language reload','English static menus and dynamic device controls','Serial console log panel in English','Chinese filenames, device labels and contents preserved','English native validation error retains its code','Dirty editor blocks language switch without losing text']});
       return;
     }
     if (phase === 'restart-en') {
@@ -111,7 +116,7 @@
       check(document.querySelector('#menubar-files').textContent === '檔案' && document.querySelector('#interface-language').getAttribute('aria-label') === '介面語言', 'Traditional Chinese menus and accessible labels restored');
       await verifyDevice(await connectedFromReload(), false);
       localStorage.removeItem(phaseKey);localStorage.removeItem(sessionKey);
-      await report({ok:true,phase:'restored-traditional-chinese',tests:['English persists across process restart','Language preference does not reconnect devices','English to Traditional Chinese via settings and confirmation','Restored Chinese dynamic device UI and untouched file data']});
+      await report({ok:true,phase:'restored-traditional-chinese',tests:['English persists across process restart','Language preference does not reconnect devices','English to Traditional Chinese via settings and confirmation','Restored Chinese dynamic device UI and untouched file data','Serial console log panel in Traditional Chinese']});
       return;
     }
     throw new Error(`Unexpected i18n smoke phase: ${phase}`);

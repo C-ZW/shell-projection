@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod console_log;
 mod custom_apps;
 mod devices;
 mod external_editor;
 mod file_jobs;
+mod history;
 mod html_apps;
 mod locale;
 mod preferences;
@@ -31,8 +33,19 @@ struct Session {
     driver: Driver,
     generation: u64,
     writes: Mutex<()>,
+    /// Serial sessions: the transport, to tell GUI mode from console mode
+    /// (it can fall back to the console on its own after a reboot/logout).
+    serial: Option<Arc<SerialTransport>>,
+}
+impl Session {
+    /// A serial session whose GUI mode is not (or no longer) active.
+    fn serial_console(&self) -> bool {
+        self.serial.as_ref().is_some_and(|s| !s.gui_active())
+    }
 }
 struct DesktopState {
+    console_log: console_log::ConsoleLog,
+    history: history::DesktopHistory,
     locale: locale::Locale,
     external_editor: Mutex<external_editor::Store>,
     html_apps: shell_projection_core::html_apps::Store,
@@ -166,6 +179,9 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         let legacy = session(&events_app).is_ok_and(|s| s.generation == generation);
         match event {
             TransportEvent::Terminal(data) => {
+                if current.profile["type"] == "serial" {
+                    state.console_log.append(&event_id, &data);
+                }
                 let _ = events_app.emit_to(
                     "main",
                     "device-terminal",
@@ -176,6 +192,19 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
                 }
             }
             TransportEvent::Notice(message) => {
+                // A serial transport that fell back to its console (device
+                // rebooted, shell logged out) is waiting for login again.
+                if current.serial_console()
+                    && let Ok(mut info) = current.info.lock()
+                    && !info.is_null()
+                {
+                    *info = Value::Null;
+                    drop(info);
+                    let _ = events_app.emit_to("main", "devices-changed", ());
+                    if legacy && let Ok(described) = devices::describe(&current) {
+                        let _ = events_app.emit_to("main", "session", described);
+                    }
+                }
                 let _ = events_app.emit_to(
                     "main",
                     "notice",
@@ -191,6 +220,7 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         }
     });
     let kind = input_text(&config, "type", 16)?;
+    let mut serial = None;
     let (transport, platform, mut profile): (Arc<dyn Transport>, Platform, Value) = match kind {
         "local" => {
             if !cfg!(target_os = "macos") {
@@ -268,8 +298,16 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         "serial" => {
             let path = input_text(&config, "path", 4096)?;
             let baud = number(&config, "baudRate", 115200)?;
+            let transport = Arc::new(SerialTransport::connect(path, baud, events)?);
+            state.console_log.start_session(
+                &profile_id,
+                label.as_deref().unwrap_or(path),
+                path,
+                baud,
+            );
+            serial = Some(transport.clone());
             (
-                Arc::new(SerialTransport::connect(path, baud, events)?),
+                transport,
                 Platform::Linux,
                 json!({"type":"serial","path":path,"baudRate":baud,"label":path}),
             )
@@ -300,12 +338,10 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         driver,
         generation,
         writes: Mutex::new(()),
+        serial,
     });
-    state
-        .sessions
-        .lock()
-        .map_err(|_| "連線鎖錯誤")?
-        .insert(current.profile_id.clone(), current.clone());
+    let warning = history::register_session(&state.history, &state.sessions, &current)?;
+    history::report_attach(app, &current, warning);
     if legacy {
         *state.session.lock().map_err(|_| "連線鎖錯誤")? = Some(current.clone());
         let _ = app.emit_to("main", "session", devices::describe(&current)?);
@@ -337,8 +373,14 @@ fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Val
         app.exit(0);
         return Ok(Value::Null);
     }
+    if command.starts_with("console-log-") {
+        return console_log::dispatch(app, command, payload);
+    }
     if command.starts_with("preferences-") {
         return preferences::dispatch(app, command, payload);
+    }
+    if command.starts_with("history-") {
+        return history::dispatch(app, command, payload);
     }
     if command.starts_with("device-job-")
         || matches!(command, "device-pick-files" | "device-pick-folder")
@@ -437,9 +479,22 @@ fn dispatch_session(
         if !valid_session(app, current) {
             return Err("連線已變更，請重新操作".into());
         }
-        return current.driver.write.invoke(op, payload);
+        let result = current.driver.write.invoke(op, payload)?;
+        history::notify_warning(app, current, &result);
+        return Ok(result);
     }
     match command {
+        // `false`: back to the console (release the takeover). Waits for an
+        // operation in flight; GUI mode can be enabled again afterwards.
+        "serial-probe" if payload == json!(false) => {
+            current.driver.transport.gui_mode(false)?;
+            *current.info.lock().map_err(|_| "裝置資訊鎖錯誤")? = Value::Null;
+            let _ = app.emit_to("main", "devices-changed", ());
+            if session(app).is_ok_and(|s| s.generation == current.generation) {
+                let _ = app.emit_to("main", "session", devices::describe(current)?);
+            }
+            Ok(Value::Null)
+        }
         "serial-probe" => {
             current.driver.transport.gui_mode(true)?;
             match current
@@ -535,6 +590,21 @@ async fn request(
         state.active.fetch_sub(1, Ordering::SeqCst);
         return Err("操作過多，請稍候".into());
     }
+    // Test runs log each request's name (never its payload) so a hung call is visible.
+    #[cfg(debug_assertions)]
+    let (label, started) = {
+        let inner = payload.as_ref().and_then(|p| {
+            p.get("operation")
+                .or_else(|| p.get("command"))
+                .and_then(Value::as_str)
+        });
+        let label = match inner {
+            Some(inner) => format!("{command} {}", inner.chars().take(40).collect::<String>()),
+            None => command.clone(),
+        };
+        smoke_log(&app, &format!("> {label}"));
+        (label, std::time::Instant::now())
+    };
     let worker = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         dispatch(&worker, &command, payload.unwrap_or(Value::Null))
@@ -542,7 +612,51 @@ async fn request(
     .await
     .map_err(|e| e.to_string());
     state.active.fetch_sub(1, Ordering::SeqCst);
+    #[cfg(debug_assertions)]
+    smoke_log(
+        &app,
+        &format!(
+            "< {label} {} {}ms",
+            if matches!(result, Ok(Ok(_))) {
+                "ok"
+            } else {
+                "error"
+            },
+            started.elapsed().as_millis()
+        ),
+    );
     result?.map_err(Into::into)
+}
+/// Appends one line to `<smoke root>/progress.log`; a no-op outside test runs.
+#[cfg(debug_assertions)]
+fn smoke_log(app: &tauri::AppHandle, line: &str) {
+    use std::io::Write;
+    let state = app.state::<DesktopState>();
+    let Some(root) = state.smoke.as_ref() else {
+        return;
+    };
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("progress.log"))
+    {
+        let line: String = line.chars().take(2000).collect();
+        // One write per line keeps concurrent appends from interleaving.
+        let _ = file.write_all(format!("{millis} {}\n", line.replace('\n', " | ")).as_bytes());
+    }
+}
+#[cfg(debug_assertions)]
+#[tauri::command]
+fn smoke_progress(app: tauri::AppHandle, window: tauri::WebviewWindow, line: String) -> Result<()> {
+    if window.label() != "main" {
+        return Err("未授權的視窗".into());
+    }
+    smoke_log(&app, &line);
+    Ok(())
 }
 #[cfg(debug_assertions)]
 #[tauri::command]
@@ -552,6 +666,7 @@ fn smoke_report(app: tauri::AppHandle, window: tauri::WebviewWindow, result: Val
     }
     let state = app.state::<DesktopState>();
     let root = state.smoke.as_ref().ok_or("僅限測試模式")?;
+    smoke_log(&app, &format!("report ok={}", result["ok"] == true));
     std::fs::write(
         root.join("result.json"),
         serde_json::to_vec_pretty(&result).map_err(|e| e.to_string())?,
@@ -717,7 +832,11 @@ fn main() {
             }
         });
     #[cfg(debug_assertions)]
-    let builder = builder.invoke_handler(tauri::generate_handler![request, smoke_report]);
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        request,
+        smoke_report,
+        smoke_progress
+    ]);
     #[cfg(not(debug_assertions))]
     let builder = builder.invoke_handler(tauri::generate_handler![request]);
     builder
@@ -730,7 +849,40 @@ fn main() {
                 .as_ref()
                 .map(|r| r.join("profile"))
                 .unwrap_or(directory);
+            let console_log = {
+                let notice_app = app.handle().clone();
+                console_log::ConsoleLog::new(
+                    directory.join("serial-logs"),
+                    console_log::MAX_LOG_BYTES,
+                    move |message| {
+                        let _ = notice_app.emit_to("main", "notice", message);
+                    },
+                )
+            };
+            if let Ok(prefs) = preferences::Preferences::new(&directory).read() {
+                console_log.enabled.store(
+                    prefs["serialConsoleLog"].as_bool().unwrap_or(true),
+                    Ordering::Relaxed,
+                );
+            }
+            let history_enabled = preferences::Preferences::new(&directory)
+                .read()
+                .map(|prefs| prefs["historyRecording"].as_bool().unwrap_or(true))
+                .unwrap_or(true);
+            #[cfg(debug_assertions)]
+            let history_smoke = smoke.is_some();
+            #[cfg(not(debug_assertions))]
+            let history_smoke = false;
             app.manage(DesktopState {
+                console_log,
+                history: history::DesktopHistory::new(
+                    history::history_directory(
+                        &directory,
+                        std::env::var_os("SHELL_PROJECTION_APP_DIR"),
+                        history_smoke,
+                    ),
+                    history_enabled,
+                ),
                 locale: locale::Locale::default(),
                 external_editor: Mutex::new(external_editor::Store::new(&directory)),
                 html_apps: shell_projection_core::html_apps::Store(
@@ -775,6 +927,9 @@ fn main() {
                 tauri::WebviewWindowBuilder::from_config(app, config)?
                     .data_store_identifier(identifier)
                     .data_directory(root.join("webview"))
+                    // WebKit suspends an inactive (covered or background) web view on macOS 14+,
+                    // which stalls an unattended test run until the window is shown again.
+                    .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
                     .build()?;
             }
             Ok(())
@@ -789,8 +944,10 @@ fn main() {
                 if let Some(root) = &state.smoke
                     && !root.join("demo-mode").exists()
                 {
+                    // Evaluated separately so a scenario that fails to parse is still reported.
+                    let _ = window.eval(include_str!("smoke_progress.js"));
                     let script = format!(
-                        "window.__smokeRoot = {}; window.__smokeWebUrl = {}; window.__smokeI18nIsolationProbe = {};\n{}\n{}",
+                        "window.__smokeRoot = {}; window.__smokeWebUrl = {}; window.__smokeI18nIsolationProbe = {};\n{}\n{}\n{}\n{}\nwindow.__smokeLoaded = true;",
                         serde_json::to_string(&root.to_string_lossy()).unwrap(),
                         serde_json::to_string(
                             &std::fs::read_to_string(root.join("web-url.txt")).unwrap_or_default()
@@ -798,10 +955,14 @@ fn main() {
                         .unwrap(),
                         root.join("i18n-isolation-probe").exists(),
                         include_str!("smoke_html.js"),
+                        include_str!("smoke_history.js"),
+                        include_str!("smoke_console_log.js"),
                         if root.join("i18n-mode").exists() {
                             include_str!("smoke_i18n.js")
                         } else if root.join("html-agent.json").exists() {
                             include_str!("smoke_html_agent.js")
+                        } else if root.join("serial-desktop.json").exists() {
+                            include_str!("smoke_serial_desktop.js")
                         } else if root.join("devices.json").exists() {
                             include_str!("smoke_devices.js")
                         } else if root.join("restore-phase").exists() {

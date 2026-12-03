@@ -2,6 +2,12 @@
 
 The desktop and stdio MCP adapters share the Rust contracts in `crates/core/src/api.rs` and the typed sources in `operations.rs`. Implementations map each operation independently to a named target and handler. A transport does not select the target.
 
+## Language of messages
+
+Structure, field names and error codes are English and stable. Human-readable text produced by the core is Traditional Chinese: capability `reason` strings and error `message` strings. The `recovery` text is English. The JSON examples below show a placeholder in angle brackets where the core would emit Chinese text.
+
+The desktop maps common core error messages to English at the UI boundary (`src/renderer/error-i18n.js`), by exact match or anchored patterns. A message without a mapping is shown in its original Chinese. MCP clients receive the original text. Branch on `code`, not on message text.
+
 ## Request envelope
 
 ```json
@@ -15,27 +21,57 @@ The desktop and stdio MCP adapters share the Rust contracts in `crates/core/src/
 
 Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection. Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. The desktop's older unversioned request shape remains available for compatibility, but new clients must use v1.
 
-A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the target's detected tools, and connection restrictions:
+A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the strategy resolved for each operation when the target was probed, and connection restrictions:
 
 ```json
 {
   "apiVersion": 1,
   "operations": {
-    "files.list": { "supported": true, "reason": null },
-    "files.write": { "supported": false, "reason": "This connection does not provide file writes" }
+    "files.list": { "supported": true, "reason": null, "strategy": "native" },
+    "files.stat": {
+      "supported": true, "reason": null, "strategy": "shellFallback",
+      "via": "ls -lnid + date -r + readlink + sha256sum",
+      "precision": ["mtime-seconds", "signature-content", "device-size-unknown"]
+    },
+    "files.search": {
+      "supported": true, "reason": null, "strategy": "native", "via": "find",
+      "modes": {
+        "name": { "supported": true, "reason": null, "strategy": "native", "via": "find" },
+        "content": {
+          "supported": true, "strategy": "hostEmulated", "via": "sh glob walk + cat → PC literal search",
+          "precision": ["max-bytes:65536", "max-file-bytes:65536", "max-depth:32"],
+          "reason": "<Traditional Chinese: the device has no grep, so content search runs on the PC; serial reads at most 64 KiB per search>"
+        }
+      }
+    },
+    "files.chunk": { "supported": false, "reason": "<Traditional Chinese: dd is missing, and so is tail or head>", "strategy": "unsupported" },
+    "files.write": { "supported": false, "reason": "<Traditional Chinese text>", "strategy": "unsupported" }
   },
   "limits": {
     "textBytes": 1048576,
     "chunkBytes": 262144,
     "searchResults": 2000,
     "searchContent": true,
+    "searchContentBytes": 65536,
     "searchScope": "session-folder",
     "followSymlinks": false
-  }
+  },
+  "strategies": { "files.stat": { "strategy": "shellFallback", "method": "ls", "via": "…", "precision": ["…"] } }
 }
 ```
 
-An absent operation is unsupported. Custom implementations should register only their implemented bindings. Missing read/write bindings return `UNSUPPORTED_OPERATION`; the desktop shows a feature-unavailable dialog. The backend checks capabilities as well, so hiding or disabling a control is not the enforcement mechanism. No fallback to another target occurs.
+`strategy` is one of:
+
+| Strategy | Meaning |
+| --- | --- |
+| `native` | The target's own tool does the work (or a non-shell implementation provides the binding). |
+| `shellFallback` | A substitute built from primitive shell commands the target does have (for example `ls -lnid` instead of `stat`). |
+| `hostEmulated` | The PC does the work from data pulled through primitives (for example hashing or literal search on the PC). Budgets are listed in `precision`. |
+| `unsupported` | Not available; `reason` names what is missing. |
+
+`via` lists the commands used; `precision` lists machine-readable markers such as `mtime-seconds`, `mtime-unknown`, `signature-native`, `signature-content`, `signature-content-up-to:<bytes>`, `link-target-unknown`, `device-size-unknown`, `no-inode`, `owner-not-preserved`, `max-bytes:<n>`, `max-depth:<n>`. A supported capability may still carry a `reason` explaining a reduced mode (for example the smaller serial budget). `strategies` is the full resolution (also returned in `system.info`), including the internal `content.hash` and `files.search.content` entries. The resolution is chosen once at probe time and is the same object the backend uses to execute; discovery and execution cannot disagree. The probe also tests the options used, not only that a tool exists: `head -c`, `tail -c`, `find -print0` and `find -exec … +`. A tool that rejects an option counts as missing for the strategies that need it, so a fallback is chosen, or `unsupported` with a `reason` (for example, no `dd` and a `tail` or `head` that rejects `-c`). `limits.searchContentBytes` is present only when content search is PC-side.
+
+An absent operation is unsupported. Custom implementations should register only their implemented bindings; their capabilities report `strategy: "native"`. Missing read/write bindings return `UNSUPPORTED_OPERATION`; the desktop shows a feature-unavailable dialog. The backend checks capabilities as well, so hiding or disabling a control is not the enforcement mechanism. Substitution never switches to another target or session; it only changes how the same target is driven. See [drivers](drivers.md#能力替代capability-substitution) for the primitive floor and each substitution.
 
 ## Operation discovery
 
@@ -48,15 +84,15 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Source | Operation | Input | Result |
 | --- | --- | --- | --- |
 | Read | `files.list` | Absolute folder path | `{path, entries, fetchedAt}` |
-| Read | `files.stat` | Absolute path | `{path, exists, type, size, modified, mode, uid, gid, signature, link}`; missing paths have `exists: false` |
+| Read | `files.stat` | Absolute path, or `{path, strong}` | `{path, exists, type, size, modified, mode, uid, gid, signature, link, strategy, precision, sha256?}`; missing paths have `exists: false`; fields a fallback cannot determine are omitted and marked `unknown` in `precision`. A plain stat never reads content: on stat-less targets a regular file then has a metadata-only signature (`precision.signature: "metadata"`). `strong: true` adds a content digest to the signature and `sha256` when computable; `files.install` over an existing file needs a strong signature |
 | Read | `files.read` | Absolute file path | `{path, content, version, bytes}` |
-| Read | `files.search` | `{root, query, mode, recursive}` | Folder-shaped result with `entries`, `root`, `query`, `mode`, `search`, `truncated`, `warning`, `fetchedAt` |
+| Read | `files.search` | `{root, query, mode, recursive, budget?}` | Folder-shaped result with `entries`, `root`, `query`, `mode`, `search`, `truncated`, `warning`, `fetchedAt`, `strategy`; PC-side content search adds `budget` |
 | Write | `files.create` | `{path, content}` | New text file; fails if the path exists |
-| Write | `files.write` | `{path, content, version}` | Verified file with its new version |
+| Write | `files.write` | `{path, content, version}` | Verified file with its new version; `CONFLICT` when the content no longer has `version`, re-tested in the same device command as the final move (with the device's `sha256sum`; without one, the metadata signature observed before the content was read) |
 | Write | `files.mkdir` | Absolute path | `null` |
 | Write | `files.rename` | `{from, to}` | `null`; destination must not exist |
 | Write | `files.remove` | `{path, directory}` | `null`; directories must be empty |
-| Write | `files.chmod` | `{path, mode, signature}` | Updated file information; mode is three octal digits |
+| Write | `files.chmod` | `{path, mode, signature}` | Updated file information; mode is three octal digits, or four with setuid/setgid/sticky |
 | Read | `processes.list` | `null` | `{rows, fetchedAt, memory}` |
 | Write | `processes.terminate` | `{pid, startTime}` | `null` after SIGTERM |
 | Write | `programs.run` | `{cwd, command}` | `{stdout, stderr, code, finishedAt}` |
@@ -65,15 +101,17 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Session | `terminal.resize` | `{cols, rows}` | `null` |
 | Session | `serial.probe` | `null` | Device information after switching to GUI mode |
 
+PC-side file history and snapshots use a separate envelope addressed by device id (`history.devices`, `history.files`, `history.versions`, `history.get`, `history.snapshots`, `history.snapshot.get`, `history.diff`, `history.snapshot.create`, `history.restore`, `history.snapshot.delete`). When history is attached to a session, `files.write`/`files.create` results may include `historyWarning`, and `files.rename`/`files.remove`/`files.install` return `{historyWarning}` instead of `null` when a previous state could not be stored. See [file history](history.md).
+
 The transfer engine also uses typed `files.chunk`, `files.append`, and `files.install` primitives. The desktop does not expose those primitives as arbitrary device commands. Binary transfer uses the job API below rather than loading a whole file into a WebView.
 
-File content versions are SHA-256 hashes. Metadata signatures are opaque equality tokens, not content hashes. `modified` is Unix time in seconds; `mode` is octal text; UID/GID are numeric identifiers. Neither metadata checks nor shell replacement provide an atomic cross-process transaction.
+File content versions are SHA-256 hashes computed on the PC from the bytes read; they never depend on target tools or on metadata. Metadata signatures are opaque equality tokens. With native `stat` they combine size, inode, mode, owner and sub-second mtime/ctime; a strong native signature also includes the content digest, so it changes when the content does. A native token without a digest whose times have whole-second resolution (all sub-second parts zero, as on a seconds-resolution filesystem or with an older BusyBox `stat`) is treated as metadata-only, like the substitute tokens described below. `files.install` and `files.chmod` compare a token in the form it was given (plain or strong); `files.install` re-tests `expected` in the same device command as the move, and claims an absent destination with `ln` where hard links work, so two installs to one absent path cannot both succeed. A `stat` substitute has only one-second mtime (or none), so for regular files it adds a content digest (target `sha256sum`/`md5sum`, or SHA-256 on the PC up to `signature-content-up-to` bytes) and for symbolic links a digest of the link target; `precision.signature` is `content`. Above the PC budget the token is metadata-only (`precision.signature: "metadata"`): `files.install` refuses to overwrite through such a token (`UNSUPPORTED_OPERATION`; choose rename or skip), and transfers re-read the source to verify content instead of trusting it. `files.chmod` accepts it (metadata-only change; inode, size, mode, owner, link count and type are still compared). `modified` is Unix time in seconds; `mode` is octal text with at least three digits and a fourth for setuid/setgid/sticky (`000`, `007`, `644`, `4755`), the same with every stat strategy; UID/GID are numeric identifiers. Neither metadata checks nor shell replacement provide an atomic cross-process transaction.
 
 ## Session-folder search
 
-`root` is an explicit absolute folder in exactly one session. The GUI captures the current folder when starting a search and renders results as that folder's search view. Navigating elsewhere cancels/discards its old search. There is no cross-session search or global index.
+`root` is an explicit absolute folder in exactly one session. A `root` that does not exist, is not a directory, or is a symbolic link fails with `INVALID_REQUEST`; it is not an empty result. The GUI captures the current folder when starting a search and renders results as that folder's search view. Navigating elsewhere cancels/discards its old search. There is no cross-session search or global index.
 
-`mode` is `name` (literal substring of a basename) or `content` (literal text using `grep -F`). `recursive` defaults to true. POSIX drivers use target-side `find` and NUL-delimited paths, and do not follow symbolic-link directories. Content search requires the additional `grep` capability. No target installation is performed. A different driver may implement the same operation without using shell commands.
+`mode` is `name` (literal substring of a basename) or `content` (literal text, as `grep -F`). `recursive` defaults to true. POSIX drivers use target-side `find` and NUL-delimited paths, and do not follow symbolic-link directories. Without `find`, a shell glob walk (no symlink traversal, at most 32 levels, same 2,000-result cap) replaces it. Without `grep`, content search is `hostEmulated`: regular files are pulled with `cat` and searched on the PC under an explicit byte budget (16 MiB per search over Local/SSH, 64 KiB over serial; at most 1 MiB per file; the optional `budget` input can only lower it). When the budget runs out, the result has `truncated: true` and `budget.exhausted: true`; `budget` also reports `limitBytes`, `scannedBytes`, `skippedLarge`, `skippedUnreadable` and `changed` (a file changed while it was read; the search stopped there). The path records of pulled and skipped files count toward the response limit; when it is reached the result is `truncated` rather than an error. PC-side search matches the query anywhere in the file, including across line breaks. No target installation is performed. A different driver may implement the same operation without using shell commands.
 
 The current shell implementation has a 30-second timeout, a 2 MiB response limit, and a 2,000-result display limit. Permission failures may produce partial results and a warning. A cancelled search discards the result when the bounded remote command returns; cancellation does not disconnect other sessions. BusyBox builds differ in their included commands and options; unsupported configurations must be reported rather than silently treated as an empty result.
 
@@ -107,7 +145,7 @@ The current shell implementation has a 30-second timeout, a 2 MiB response limit
 
 The response is `{id}`. `device-job-list` returns snapshots. `device-job` events carry updates only to the trusted main desktop. `device-job-cancel` takes `{id}`. Jobs have `running`, `completed`, `failed`, or `cancelled` state; transfer snapshots include `bytes`, `total`, `completedPaths`, `skippedPaths`, and an error/code on failure. Totals refer to the current top-level item. At most four jobs run concurrently and the latest 64 are retained in memory.
 
-Transfers use 256 KiB chunks, verify destination SHA-256, and stage each top-level item beside its destination before committing it. Source and destination generations are checked throughout. Files and directories are supported; symbolic links and special files are rejected. Current limits are 256 selected roots, 10,000 entries per root, and 64 GiB per file. Local uploads/downloads use a local Mac session and the same engine.
+Transfers use 256 KiB chunks, verify destination SHA-256, and stage each top-level item beside its destination before committing it. Source and destination generations are checked throughout. Files and directories are supported; symbolic links and special files are rejected, and the device-side read re-checks this (`files.download` refuses a symbolic link even if the path became one after it was listed). Current limits are 256 selected roots, 10,000 entries per root, and 64 GiB per file. Local uploads/downloads use a local Mac session and the same engine.
 
 Conflict policies are `error`, `skip`, `rename` (generate a new name), and `overwrite` (ordinary files only). Existing directories are not merged or overwritten. Cut verifies originals again before deleting only the enumerated files and then empty directories. Partial jobs keep completed destinations; cancellation and failures are not rolled back as a transaction. A failed cut may leave both copies, or partially removed originals if deletion has already started. Do not blindly replay failed writes; refresh state and resolve conflicts before retrying. Retries retain the original session references and omit completed roots.
 
@@ -118,7 +156,7 @@ Cut checks each file's digest and metadata immediately before removal, including
 Desktop IPC rejects with a JSON object:
 
 ```json
-{ "code": "UNSUPPORTED_OPERATION", "message": "This session has not implemented files.search", "recovery": "Discover operations for this session and choose a supported operation." }
+{ "code": "UNSUPPORTED_OPERATION", "message": "<Traditional Chinese: this device does not support files.search, plus the capability reason>", "recovery": "Discover operations for this session and adapter. Choose a supported operation or report the missing capability." }
 ```
 
 Stable codes currently include `UNSUPPORTED_OPERATION`, `STALE_SESSION`, `INVALID_REQUEST`, `CANCELLED`, `CONFLICT`, `LIMIT_EXCEEDED`, and the fallback `OPERATION_FAILED`. Clients must branch on `code`, not localized messages. Some legacy driver errors still use the fallback code. A missing capability is always reported explicitly by the v1 adapter.

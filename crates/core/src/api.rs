@@ -1,4 +1,5 @@
 //! Versioned device API. Drivers declare operations; transports do not choose targets.
+use crate::capability::{Resolution, Strategies, Strategy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -19,21 +20,51 @@ pub struct DeviceRequest {
     pub input: Value,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Capability {
     pub supported: bool,
     pub reason: Option<String>,
+    /// How this session performs the operation (see `capability.rs`).
+    pub strategy: Strategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precision: Vec<String>,
+    /// Per-mode resolutions, e.g. `files.search` name/content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<BTreeMap<String, Capability>>,
 }
 impl Capability {
     pub fn available() -> Self {
         Self {
             supported: true,
             reason: None,
+            strategy: Strategy::Native,
+            via: None,
+            precision: Vec::new(),
+            modes: None,
         }
     }
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             supported: false,
             reason: Some(reason.into()),
+            strategy: Strategy::Unsupported,
+            via: None,
+            precision: Vec::new(),
+            modes: None,
+        }
+    }
+}
+impl From<&Resolution> for Capability {
+    fn from(r: &Resolution) -> Self {
+        Self {
+            supported: r.supported(),
+            reason: r.reason.clone(),
+            strategy: r.strategy,
+            via: (!r.via.is_empty()).then(|| r.via.clone()),
+            precision: r.precision.clone(),
+            modes: None,
         }
     }
 }
@@ -132,33 +163,27 @@ impl crate::target::Driver {
                 operations.insert(op.to_string(), Capability::available());
             }
         }
-        let tools: Vec<_> = info["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        for (op, required) in [
-            ("files.stat", vec!["stat"]),
-            ("files.chunk", vec!["dd"]),
-            ("files.append", vec!["cat", "wc"]),
-            ("files.create", vec!["cat", "head"]),
-            ("files.chmod", vec!["chmod", "stat"]),
-            ("files.search", vec!["find"]),
-            ("files.mkdir", vec!["mkdir"]),
-            ("files.rename", vec!["mv"]),
-            ("files.remove", vec!["rm", "rmdir"]),
-        ] {
-            if operations.contains_key(op)
-                && let Some(missing) = required.iter().find(|tool| !tools.contains(tool))
-            {
-                operations.insert(
-                    op.into(),
-                    Capability::unavailable(format!("缺少必要工具 {missing}")),
-                );
+        // Shell targets resolve one strategy per operation at probe time.
+        // Other implementations report their bindings as native.
+        let strategies: Strategies =
+            serde_json::from_value(info["strategies"].clone()).unwrap_or_default();
+        for (op, capability) in operations.iter_mut() {
+            if let Some(resolution) = strategies.get(op) {
+                *capability = resolution.into();
             }
         }
-        if info["type"] == "serial" || info["writable"] == false {
+        if let (Some(search), Some(content)) = (
+            operations.get_mut("files.search"),
+            strategies.get("files.search.content"),
+        ) {
+            search.modes = Some(BTreeMap::from([
+                ("name".to_string(), search.clone()),
+                ("content".to_string(), content.into()),
+            ]));
+        }
+        // Shell targets decide per operation through their resolved strategy;
+        // the coarse `writable` flag only gates implementations without one.
+        if info["writable"] == false {
             for op in [
                 "files.write",
                 "files.create",
@@ -166,6 +191,9 @@ impl crate::target::Driver {
                 "files.install",
                 "files.chmod",
             ] {
+                if strategies.contains_key(op) {
+                    continue;
+                }
                 operations.insert(
                     op.into(),
                     Capability::unavailable("此連線未提供檔案寫入能力"),
@@ -195,8 +223,15 @@ impl crate::target::Driver {
                 Capability::unavailable("僅供 Serial 登入後使用")
             },
         );
-        let content =
-            operations.get("files.search").is_some_and(|c| c.supported) && tools.contains(&"grep");
-        json!({"apiVersion":VERSION,"operations":operations,"limits":{"textBytes":crate::target::MAX_FILE,"chunkBytes":crate::file_ops::CHUNK,"searchResults":2000,"searchContent":content,"searchScope":"session-folder","followSymlinks":false}})
+        let content_strategy = strategies.get("files.search.content");
+        let content = operations.get("files.search").is_some_and(|c| c.supported)
+            && content_strategy.is_none_or(|r| r.supported());
+        let mut limits = json!({"textBytes":crate::target::MAX_FILE,"chunkBytes":crate::file_ops::CHUNK,"searchResults":2000,"searchContent":content,"searchScope":"session-folder","followSymlinks":false});
+        if content_strategy.is_some_and(|r| r.strategy == Strategy::HostEmulated) {
+            limits["searchContentBytes"] = json!(crate::capability::content_search_budget(
+                info["type"] == "serial"
+            ));
+        }
+        json!({"apiVersion":VERSION,"operations":operations,"limits":limits,"strategies":strategies})
     }
 }

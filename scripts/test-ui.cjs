@@ -3,9 +3,11 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const { printSmokeProgress } = require('./smoke-progress.cjs');
 (async () => {
   if (process.platform !== 'darwin') throw new Error('Native UI smoke currently uses the macOS driver');
   execFileSync(process.execPath, ['scripts/build-frontend.cjs'], { stdio: 'inherit' });
+  execFileSync(process.execPath, ['scripts/test-device-editor-races.cjs'], { stdio: 'inherit' });
   execFileSync('cargo', ['build', '--locked', '-p', 'shell-projection'], { stdio: 'inherit' });
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'projection-tauri-'));
   await fs.writeFile(path.join(root, 'device.conf'), 'mode=headless\n');
@@ -61,5 +63,6 @@ const http = require('node:http');
     report.tests.push('HTML App source and bindings survive restart without automatic connections');
     await fs.writeFile('artifacts/tauri-smoke.json', JSON.stringify(report, null, 2));
     console.log(`Native Tauri UI passed: ${report.tests.join(', ')}`);
+  } catch (error) { printSmokeProgress(root); throw error;
   } finally { await new Promise(resolve => server.close(resolve)); await fs.rm(root, { recursive: true, force: true }); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

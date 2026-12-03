@@ -3,7 +3,7 @@ use shell_projection_core::{
     operations::*,
     store::ConnectionStore,
     target::{absolute_path, parse_linux_processes, parse_macos_processes},
-    transport::decode_frame,
+    transport::{DigestTool, posix_cksum},
 };
 use std::{collections::HashMap, sync::Arc};
 struct Reader;
@@ -132,23 +132,14 @@ fn parsers_preserve_process_names_and_driver_identity() {
     assert_eq!(linux[0]["virtualBytes"], 9876);
 }
 #[test]
-fn serial_frame_handles_echo_crlf_fragmentation_and_invalid_status() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let id = "fixture";
-    let encoded = STANDARD.encode(b"a\0b\n\0fixture:7");
-    let frame = format!(
-        "echo \\036fixture:START\\037\r\n\x1efixture:START\x1f{}\r\n\x1efixture:END\x1f",
-        encoded
+fn serial_checksums_match_posix_cksum_and_sha256sum() {
+    // Reference values from POSIX cksum / sha256sum.
+    assert_eq!(posix_cksum(b""), 4294967295);
+    assert_eq!(posix_cksum(b"abc"), 1219131554);
+    assert_eq!(posix_cksum(b"123456789"), 930766865);
+    assert_eq!(
+        DigestTool::Sha256.digest(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    for length in 0..frame.len() {
-        assert!(
-            decode_frame(&frame.as_bytes()[..length], id)
-                .unwrap()
-                .is_none()
-        );
-    }
-    let result = decode_frame(frame.as_bytes(), id).unwrap().unwrap();
-    assert_eq!(result.stdout, b"a\0b\n");
-    assert_eq!(result.code, 7);
-    assert!(decode_frame(b"\x1efixture:START\x1f***\x1efixture:END\x1f", id).is_err());
+    assert_eq!(DigestTool::Cksum.digest(b"abc"), "1219131554");
 }

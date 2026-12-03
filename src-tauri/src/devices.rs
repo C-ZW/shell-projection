@@ -17,7 +17,7 @@ pub fn session(app: &tauri::AppHandle, id: &str) -> Result<Arc<Session>> {
 pub fn describe(current: &Session) -> Result<Value> {
     let info = current.info.lock().map_err(|_| "裝置資訊鎖錯誤")?.clone();
     Ok(
-        json!({"profile":current.profile,"info":info,"generation":current.generation,"capabilities":current.driver.capabilities(&info),"state":if !current.driver.transport.connected() {"disconnected"} else if info.is_null() {"serial-login"} else {"connected"}}),
+        json!({"profile":current.profile,"info":info,"generation":current.generation,"capabilities":current.driver.capabilities(&info),"state":if !current.driver.transport.connected() {"disconnected"} else if info.is_null() || current.serial_console() {"serial-login"} else {"connected"}}),
     )
 }
 pub fn disconnect(app: &tauri::AppHandle, id: &str) -> Result<()> {

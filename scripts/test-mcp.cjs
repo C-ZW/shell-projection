@@ -12,7 +12,7 @@ const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:pa
  const check=(ok,msg)=>{if(!ok)throw new Error(msg);};
  try{
   const init=await call('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'test',version:'1'}});check(init.result.protocolVersion==='2025-11-25','protocol negotiation');child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
-  const tools=(await call('tools/list')).result.tools;check(tools.length===15,'tool discovery');check(tools.find(t=>t.name==='device_read').inputSchema.oneOf.length>0,'operation-specific request schemas');
+  const tools=(await call('tools/list')).result.tools;check(tools.length===17,'tool discovery');check(tools.find(t=>t.name==='history_read').annotations.readOnlyHint&&!tools.find(t=>t.name==='history_write').annotations.readOnlyHint,'history read/write separation');check(tools.find(t=>t.name==='device_read').inputSchema.oneOf.length>0,'operation-specific request schemas');
   check((await tool('app_schema',{})).structuredContent.data.runtime.includes('shellProjection'),'HTML App SDK discovery');
   const htmlDefinition={name:'MCP HTML',html:'<h1>Test</h1>',targets:{device:'Device'}};
   const installed=(await tool('app_install',{definition:htmlDefinition})).structuredContent.data;
@@ -46,6 +46,21 @@ const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:pa
   check((await fs.readFile(path.join(root,'created.txt'),'utf8'))==='updated','actual write state');
   const conflict=await tool('device_write',{...request,operation:'files.write',input:{path:path.join(root,'created.txt'),content:'must not replace',version:created.structuredContent.data.version}});check(conflict.structuredContent.error.code==='CONFLICT','stale version has a conflict code');
   check((await fs.readFile(path.join(root,'created.txt'),'utf8'))==='updated','conflicting write did not change data');
+  const createdPath=path.join(root,'created.txt');check(local.history.enabled&&local.history.device===local.session.id,'history attached to session');
+  check(catalog.history.some(op=>op.descriptor.operation==='history.restore'&&op.requires==='session'&&op.capability.supported),'history descriptors in discovery');
+  const hist=(operation,input,extra={})=>tool(operation.startsWith('history.restore')||operation.startsWith('history.snapshot.c')||operation.startsWith('history.snapshot.d')?'history_write':'history_read',{apiVersion:1,operation,device:local.session.id,input,...extra});
+  const versions=(await hist('history.versions',{path:createdPath})).structuredContent.data.versions;
+  check(versions.map(v=>`${v.phase}:${v.state}:${v.outcome}`).join()==='before:present:failed,after:present:completed,before:present:completed,after:present:completed,before:absent:completed','history recorded create, write and failed write');
+  const original=versions.find(v=>v.phase==='after'&&v.operation==='files.create');check((await hist('history.get',{version:original.id})).structuredContent.data.content==='created','history content');
+  check((await hist('history.diff',{from:{version:original.id},to:{current:true}})).structuredContent.error.code==='INVALID_REQUEST','current diff needs a session');
+  const diff=(await hist('history.diff',{from:{version:original.id},to:{current:true}},{device:undefined,session:local.session})).structuredContent.data;check(diff.files[0].status==='changed'&&diff.files[0].diff.includes('-created'),'diff against current device content');
+  check((await tool('history_read',{apiVersion:1,operation:'history.restore',device:local.session.id,input:{version:original.id}})).structuredContent.error.code==='UNSUPPORTED_OPERATION','history read/write sources are separate');
+  const restored=(await hist('history.restore',{version:original.id,expected:{[createdPath]:diff.files[0].currentSha256}},{device:undefined,session:local.session})).structuredContent.data.results[0];check(restored.outcome==='restored'&&(await fs.readFile(createdPath,'utf8'))==='created','restore through verified write');
+  const undone=(await hist('history.restore',{version:restored.before},{device:undefined,session:local.session})).structuredContent.data.results[0];check(undone.outcome==='restored'&&(await fs.readFile(createdPath,'utf8'))==='updated','undo restore');
+  const snapshot=(await hist('history.snapshot.create',{roots:[path.join(root,'folder')],name:'mcp'},{device:undefined,session:local.session})).structuredContent.data;check(snapshot.files===1,'snapshot through MCP');
+  await fs.writeFile(path.join(root,'folder','test.txt'),'changed\n');
+  const snapDiff=(await hist('history.diff',{from:{snapshot:snapshot.id},to:{current:true}},{device:undefined,session:local.session})).structuredContent.data;check(snapDiff.changed.length===1,'snapshot diff through MCP');
+  check((await hist('history.restore',{snapshot:snapshot.id},{device:undefined,session:local.session})).structuredContent.data.results[0].outcome==='restored'&&(await fs.readFile(path.join(root,'folder','test.txt'),'utf8'))==='mcp original\n','snapshot restore through MCP');
   const bad=await tool('device_read',{...request,apiVersion:9});check(bad.structuredContent.error.code==='INVALID_REQUEST','API version rejection');
   const transferDir=path.join(root,'copied');await fs.mkdir(transferDir);const binaryPath=path.join(root,'binary.bin');const bytes=Buffer.from([0,1,255,128,10]);await fs.writeFile(binaryPath,bytes);
   const transferred=await tool('files_transfer',{source:local.session,destination:local.session,input:{paths:[binaryPath],directory:transferDir,conflict:'error',cut:false}});check(!transferred.isError,'binary transfer remains supported through transfer tool');check((await fs.readFile(path.join(transferDir,'binary.bin'))).equals(bytes),'MCP transfer preserves binary bytes');
@@ -70,6 +85,6 @@ const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:pa
    }finally{for(const socket of sockets)socket.destroy();await new Promise(resolve=>proxy.close(resolve));}
   }
   await tool('session_disconnect',{session:local.session});const renewed=(await tool('session_connect',{type:'local'})).structuredContent.data;check(renewed.session.generation!==local.session.generation,'fresh generation');const stale=await tool('device_read',request);check(stale.structuredContent.error.code==='STALE_SESSION'&&stale.structuredContent.error.recovery.includes('Do not retarget'),'stale request recovery');check((await tool('operations_list',{session:local.session})).structuredContent.error.code==='STALE_SESSION','stale discovery rejected');
-  console.log(`MCP passed: initialize, discovery, operation schemas, custom App descriptors, versioned writes, binary transfers, capabilities, typed reads, folder search, unsupported errors, source separation, version checks, reconnect${fixtures.length?', Docker SSH sessions and abrupt-disconnect recovery':''}`);
+  console.log(`MCP passed: initialize, discovery, operation schemas, custom App descriptors, versioned writes, file history, snapshots, diff and restore, binary transfers, capabilities, typed reads, folder search, unsupported errors, source separation, version checks, reconnect${fixtures.length?', Docker SSH sessions and abrupt-disconnect recovery':''}`);
  }finally{child.stdin.end();child.kill();lines.close();for(const request of pending.values())clearTimeout(request.timer);await fs.rm(root,{recursive:true,force:true});}
 })().catch(error=>{console.error(error);process.exitCode=1;});

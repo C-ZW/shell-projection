@@ -8,7 +8,7 @@
   "scripts": {
     "start": "tauri dev",
     "build:frontend": "node scripts/build-frontend.cjs",
-    "test": "npm run build:frontend && npm run test:i18n && npm run test:terminal && cargo test --locked --workspace",
+    "test": "npm run build:frontend && npm run test:i18n && npm run test:terminal && node scripts/test-device-editor-races.cjs && cargo test --locked --workspace",
     "check": "npm run build:frontend && node scripts/check.cjs && cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings",
     "package": "tauri build",
     "test:ui": "node scripts/test-ui.cjs",
@@ -20,6 +20,8 @@
     "build:mcp": "cargo build --locked --release -p shell-projection-mcp",
     "package:release": "node scripts/package-release.cjs",
     "test:mcp:ssh": "node scripts/test-mcp-ssh.cjs",
+    "test:serial-qemu": "node scripts/test-serial-qemu.cjs",
+    "test:serial-desktop": "node scripts/test-serial-desktop.cjs",
     "test:i18n": "node scripts/test-i18n.cjs && node scripts/test-error-i18n.cjs",
     "test:i18n:ui": "node scripts/test-i18n-ui.cjs",
     "test:terminal": "node scripts/test-terminal-input.cjs"

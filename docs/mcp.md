@@ -39,6 +39,10 @@ For agent-authored HTML Apps, `app_schema`, `app_validate`, `app_install`, `app_
 | `device_read` | Invoke a typed read operation using the [API v1 envelope](api.md) |
 | `device_write` | Invoke a typed write operation using the same envelope |
 | `files_transfer` | Copy/cut files or directories between explicit sessions using the shared transfer engine |
+| `history_read` | Read PC-side file history: `history.devices`, `history.files`, `history.versions`, `history.get`, `history.snapshots`, `history.snapshot.get`, `history.diff` |
+| `history_write` | `history.snapshot.create`, `history.restore` (writes the device; recorded and undoable), `history.snapshot.delete` |
+
+Every session created by this server records file history on the PC under its session id, which is stable across reconnects; `session_connect` reports `history.enabled`. History tools take `{apiVersion: 1, operation, device | session, input}`: PC-side operations need only `device`, while snapshot creation, restore and diffs against `{current: true}` need a live `session`. `operations_list` lists history descriptors under `history`. See [file history](history.md).
 
 Tool definitions include operation-specific JSON input schemas and read-only/destructive annotations. The schemas for `device_read` and `device_write` are generated from the Rust core operation catalog. Call `operations_list` after connecting; use its optional `operation` filter to inspect a single operation, or `includeUnsupported: true` to see missing capabilities and adapter alternatives. Applications should use capability discovery before choosing an operation. Operation failures use MCP `isError: true` with a structured `{error: {code, message, recovery}}` payload; success returns `{data: ...}`. Both also include a JSON text content block for clients without structured-content support.
 
@@ -92,7 +96,7 @@ Send this to `device_read`. Searches remain in that session and folder; there is
 
 SSH agent, key-file, and password authentication are supported. For key files, use `keyPath` and an optional `passphrase`; for passwords, use `password`. Verify a fingerprint through a trusted device-management channel. The server requires the expected fingerprint and rejects a mismatch; it never automatically trusts an unknown host. Passwords and key passphrases are not written to disk by the server. Avoid putting secrets in committed client configuration or logs.
 
-See [the shared operation interface](operation-interface.md) for descriptor fields, custom App introspection, and planned HTTP provider boundaries.
+See [the shared operation interface](operation-interface.md) for descriptor fields and custom App introspection.
 
 ## Scope and execution
 
@@ -100,7 +104,7 @@ The MCP server uses the same Rust operation/source/target interfaces as the desk
 
 Calls execute sequentially in this stdio process. The desktop's asynchronous progress/cancellation UI is not exposed as a separate MCP job service; `files_transfer` is a bounded synchronous tool call. Session lists identify disconnected sessions and mark their capabilities unavailable. Fatal SSH transport errors mark sessions disconnected, so `session_connect` can reconnect directly without a preceding `session_disconnect`. Reconnecting a dead session returns a new generation; disconnecting a dead session still requires its matching generation. Neither action replays device writes. Ending the process closes its connections. Completed destination items may remain after a partial transfer; inspect state before retrying. Interactive PTY rendering belongs to the desktop terminal; MCP clients should use `programs.run` for non-interactive commands and `files_transfer` for binary files.
 
-Serial use requires a shell that is already authenticated; this adapter does not perform an interactive login conversation. Local operation currently uses the macOS driver.
+Serial use requires a shell that is already authenticated; this adapter does not perform an interactive login conversation. Serial through MCP is tested against OpenWrt in QEMU (`npm run test:serial-qemu`), not on physical hardware; see [testing](testing.md#validation-status). Local operation currently uses the macOS driver.
 
 ## Validation
 

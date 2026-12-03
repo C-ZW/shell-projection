@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 pub const MAX_FILE: usize = 1024 * 1024;
+const SAVE_CONFLICT: &str = "CONFLICT: 檔案已被其他程序修改。請重新開啟並合併变更後再儲存。";
 pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -69,6 +70,10 @@ pub struct DeviceInfo {
     pub process_memory: String,
     #[serde(rename = "type")]
     pub kind: String,
+    /// One resolved strategy per operation; shared by discovery and execution.
+    pub strategies: crate::capability::Strategies,
+    #[serde(skip)]
+    pub(crate) facts: crate::capability::Facts,
 }
 pub struct ShellTarget {
     pub transport: Arc<dyn Transport>,
@@ -102,7 +107,7 @@ impl ShellTarget {
         Ok(result.stdout)
     }
     pub fn probe(&self) -> Result<DeviceInfo> {
-        let raw = self.checked("printf '%s\\000' \"$HOME\"; uname -s; uname -r; uname -m; id -un; hostname; for c in cat head wc cp mv rm mkdir rmdir stat chmod dd find grep; do command -v \"$c\" >/dev/null 2>&1 && printf 'tool:%s\\n' \"$c\"; done; if [ -r /proc/self/stat ]; then printf 'cap:proc\\n'; fi; :", ExecOptions::default())?;
+        let raw = self.checked(&format!("printf '%s\\000' \"$HOME\"; uname -s; uname -r; uname -m; id -un; uname -n; {}if [ -r /proc/self/stat ]; then printf 'cap:proc\\n'; fi; :", crate::capability::probe_script()), ExecOptions::default())?;
         let zero = raw.iter().position(|b| *b == 0).ok_or("裝置資訊格式無效")?;
         let home = absolute_path(&utf8(raw[..zero].to_vec())?)?;
         let text = utf8(raw[zero + 1..].to_vec())?;
@@ -113,10 +118,9 @@ impl ShellTarget {
         if self.platform == Platform::Mac && lines[0] != "Darwin" {
             return Err("MacOSDriver 需要 macOS Target".into());
         }
-        let tools: Vec<String> = lines
-            .iter()
-            .filter_map(|s| s.strip_prefix("tool:").map(str::to_string))
-            .collect();
+        let facts = crate::capability::Facts::parse(&lines, self.kind == "serial");
+        let strategies = crate::capability::resolve(&facts);
+        let tools = facts.tools.clone();
         let info = DeviceInfo {
             home,
             os: if self.platform == Platform::Mac {
@@ -129,10 +133,10 @@ impl ShellTarget {
             user: lines[3].into(),
             hostname: lines[4].into(),
             processes: self.platform == Platform::Mac || lines.contains(&"cap:proc"),
-            writable: self.kind != "serial"
-                && ["cat", "head", "wc", "cp", "mv", "rm"]
-                    .iter()
-                    .all(|c| tools.iter().any(|s| s == c)),
+            writable: ["cat", "wc", "mv", "rm"]
+                .iter()
+                .all(|c| tools.iter().any(|s| s == c))
+                && strategies["files.write"].supported(),
             terminal: self.kind != "local",
             driver: if self.platform == Platform::Mac {
                 "macos".into()
@@ -146,6 +150,8 @@ impl ShellTarget {
             },
             kind: self.kind.clone(),
             tools,
+            strategies,
+            facts,
         };
         *self.info.write().map_err(|_| "裝置資訊鎖錯誤")? = Some(info.clone());
         Ok(info)
@@ -186,7 +192,14 @@ impl ShellTarget {
     pub(crate) fn read_file(&self, value: &str) -> Result<Value> {
         let path = absolute_path(value)?;
         let p = quote(&path);
-        let data = self.checked(&format!("[ -f {p} ] && [ ! -L {p} ] || {{ printf '僅支援一般檔案，不直接編輯符號連結' >&2; exit 1; }}; head -c {} {p}", MAX_FILE+1), ExecOptions { max_bytes: MAX_FILE+8192, ..Default::default() })?;
+        let take = if self.plan("files.read")?.method == "head" {
+            format!("head -c {} {p}", MAX_FILE + 1)
+        } else {
+            format!(
+                "n=$(wc -c < {p}) || exit; [ \"$((n+0))\" -le {MAX_FILE} ] || {{ printf '文字編輯器上限為 1 MiB' >&2; exit 1; }}; cat {p}"
+            )
+        };
+        let data = self.checked(&format!("[ -f {p} ] && [ ! -L {p} ] || {{ printf '僅支援一般檔案，不直接編輯符號連結' >&2; exit 1; }}; {take}"), ExecOptions { max_bytes: MAX_FILE+8192, ..Default::default() })?;
         if data.len() > MAX_FILE {
             return Err("文字編輯器上限為 1 MiB".into());
         }
@@ -224,9 +237,29 @@ impl ShellTarget {
             return Err("INVALID_REQUEST: 文字內容或版本無效".into());
         }
         let path = absolute_path(&save.path)?;
+        // The version is re-tested in the moving command below, so an edit
+        // made while the new content is uploaded is not overwritten. With
+        // `sha256sum` the device re-tests the content itself; without it, the
+        // metadata signature observed before the content was read.
+        let device_hash = self.facts()?.has("sha256sum");
+        let observed = if device_hash {
+            Value::Null
+        } else {
+            self.stat_file(&json!(path))?["signature"].clone()
+        };
         if self.read_file(&path)?["version"] != save.version {
-            return Err("CONFLICT: 檔案已被其他程序修改。請重新開啟並合併变更後再儲存。".into());
+            return Err(SAVE_CONFLICT.into());
         }
+        let guard = if device_hash {
+            let p = quote(&path);
+            format!(
+                "[ -f {p} ] && [ ! -L {p} ] && d=$(sha256sum < {p}) && [ \"${{d%% *}}\" = {} ] || {{ printf '%s' {} >&2; exit 1; }}; ",
+                quote(&save.version.to_ascii_lowercase()),
+                quote(SAVE_CONFLICT)
+            )
+        } else {
+            self.retest(&path, &observed)?
+        };
         let temp = join(
             parent(&path),
             &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
@@ -234,8 +267,19 @@ impl ShellTarget {
         let p = quote(&path);
         let t = quote(&temp);
         let cleanup = quote(&format!("rm -f {t}"));
+        let preserve = if self.plan("files.write")?.method == "cp" {
+            format!("cp -p {p} {t}")
+        } else {
+            // Substitute for cp -p: keep the permission bits only.
+            let mode = self.stat_file(&json!(path))?["mode"]
+                .as_str()
+                .filter(|m| !m.is_empty() && m.bytes().all(|b| (b'0'..=b'7').contains(&b)))
+                .ok_or("無法取得檔案權限")?
+                .to_owned();
+            format!("chmod {mode} {t}")
+        };
         let script = format!(
-            "set -e; [ -f {p} ] && [ ! -L {p} ]; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; cp -p {p} {t}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; mv -f {t} {p}; trap - 0",
+            "set -e; [ -f {p} ] && [ ! -L {p} ]; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; trap - 0",
             save.content.len()
         );
         self.checked(
@@ -322,8 +366,13 @@ impl ReadTarget for ShellTarget {
             ReadOperation::Processes => self.processes()?,
             ReadOperation::Download => {
                 let path = quote(&absolute_path(string_input(&input)?)?);
+                let take = if self.plan("files.download")?.method == "head" {
+                    "head -c 16777217"
+                } else {
+                    "cat"
+                };
                 let bytes = self.checked(
-                    &format!("[ -f {path} ] || exit 1; head -c 16777217 {path}"),
+                    &format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; {take} {path}"),
                     ExecOptions {
                         max_bytes: 16777216,
                         timeout: Duration::from_secs(60),
@@ -377,13 +426,19 @@ impl WriteTarget for ShellTarget {
                 if path == "/" || Some(&path) == home.as_ref() {
                     return Err("不能刪除根目錄或家目錄".into());
                 }
-                let command = if input["directory"].as_bool().unwrap_or(false) {
-                    "rmdir"
-                } else {
-                    "rm"
+                let directory = input["directory"].as_bool().unwrap_or(false);
+                let command = if directory { "rmdir" } else { "rm" };
+                // Optional `expected`: a files.stat signature the file must
+                // still have, re-tested by the removing command itself.
+                let guard = match &input["expected"] {
+                    Value::Null => String::new(),
+                    _ if directory => {
+                        return Err("INVALID_REQUEST: expected applies to files only".into());
+                    }
+                    expected => self.unchanged_guard(&path, expected)?,
                 };
                 self.checked(
-                    &format!("{command} {}", quote(&path)),
+                    &format!("{guard}{command} {}", quote(&path)),
                     ExecOptions::default(),
                 )?;
                 Ok(Value::Null)

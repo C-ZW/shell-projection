@@ -26,8 +26,11 @@ pub mod custom_apps;
 pub mod app_state;
 
 pub mod api;
+pub mod capability;
 pub mod file_jobs;
 pub mod file_ops;
+mod substitute;
 
+pub mod history;
 pub mod html_apps;
 pub mod operation_catalog;
