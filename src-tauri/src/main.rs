@@ -32,6 +32,15 @@ struct Session {
     driver: Driver,
     generation: u64,
     writes: Mutex<()>,
+    /// Serial sessions: the transport, to tell GUI mode from console mode
+    /// (it can fall back to the console on its own after a reboot/logout).
+    serial: Option<Arc<SerialTransport>>,
+}
+impl Session {
+    /// A serial session whose GUI mode is not (or no longer) active.
+    fn serial_console(&self) -> bool {
+        self.serial.as_ref().is_some_and(|s| !s.gui_active())
+    }
 }
 struct DesktopState {
     console_log: console_log::ConsoleLog,
@@ -181,6 +190,19 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
                 }
             }
             TransportEvent::Notice(message) => {
+                // A serial transport that fell back to its console (device
+                // rebooted, shell logged out) is waiting for login again.
+                if current.serial_console()
+                    && let Ok(mut info) = current.info.lock()
+                    && !info.is_null()
+                {
+                    *info = Value::Null;
+                    drop(info);
+                    let _ = events_app.emit_to("main", "devices-changed", ());
+                    if legacy && let Ok(described) = devices::describe(&current) {
+                        let _ = events_app.emit_to("main", "session", described);
+                    }
+                }
                 let _ = events_app.emit_to(
                     "main",
                     "notice",
@@ -196,6 +218,7 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         }
     });
     let kind = input_text(&config, "type", 16)?;
+    let mut serial = None;
     let (transport, platform, mut profile): (Arc<dyn Transport>, Platform, Value) = match kind {
         "local" => {
             if !cfg!(target_os = "macos") {
@@ -273,15 +296,16 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         "serial" => {
             let path = input_text(&config, "path", 4096)?;
             let baud = number(&config, "baudRate", 115200)?;
-            let transport = SerialTransport::connect(path, baud, events)?;
+            let transport = Arc::new(SerialTransport::connect(path, baud, events)?);
             state.console_log.start_session(
                 &profile_id,
                 label.as_deref().unwrap_or(path),
                 path,
                 baud,
             );
+            serial = Some(transport.clone());
             (
-                Arc::new(transport),
+                transport,
                 Platform::Linux,
                 json!({"type":"serial","path":path,"baudRate":baud,"label":path}),
             )
@@ -312,6 +336,7 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         driver,
         generation,
         writes: Mutex::new(()),
+        serial,
     });
     state
         .sessions
@@ -455,6 +480,17 @@ fn dispatch_session(
         return current.driver.write.invoke(op, payload);
     }
     match command {
+        // `false`: back to the console (release the takeover). Waits for an
+        // operation in flight; GUI mode can be enabled again afterwards.
+        "serial-probe" if payload == json!(false) => {
+            current.driver.transport.gui_mode(false)?;
+            *current.info.lock().map_err(|_| "裝置資訊鎖錯誤")? = Value::Null;
+            let _ = app.emit_to("main", "devices-changed", ());
+            if session(app).is_ok_and(|s| s.generation == current.generation) {
+                let _ = app.emit_to("main", "session", devices::describe(current)?);
+            }
+            Ok(Value::Null)
+        }
         "serial-probe" => {
             current.driver.transport.gui_mode(true)?;
             match current

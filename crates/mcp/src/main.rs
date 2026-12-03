@@ -234,9 +234,21 @@ impl Server {
                     None
                 };
                 let id = profile_id(&args)?;
-                if let Some(s) = self.sessions.get(&id)
+                if let Some(s) = self.sessions.get_mut(&id)
                     && s.driver.transport.connected()
                 {
+                    // A serial session falls back to console mode when the
+                    // device reboots or its shell is logged out: connecting
+                    // again takes the (auto-)logged-in console over anew.
+                    // A no-op while GUI mode is still active.
+                    if args["type"] == "serial" {
+                        s.driver.transport.gui_mode(true)?;
+                        s.info = s
+                            .driver
+                            .read
+                            .invoke(ReadOperation::Info, Value::Null)?
+                            .json()?;
+                    }
                     if s.fingerprint != fingerprint {
                         return Err("INVALID_REQUEST: SSH host fingerprint does not match the connected session".into());
                     }

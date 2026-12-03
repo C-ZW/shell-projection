@@ -124,6 +124,7 @@ class DeviceApp {
     const connection = element('span', deviceConnectionLabel(this.entry), 'device-connection');
     toolbar.append(badge, identity, connection, button(t("裝置選單 ▾","Device Menu ▾"), event => deviceMenu(event, [
       ...['files', 'editor', 'launcher', 'processes', 'terminal'].filter(tool => tool !== view).map(tool => [names[tool], () => this.open(tool)]),
+      ...(this.entry.profile.type === 'serial' && this.online ? [[t("回到主控台","Back to Console"), () => this.backToConsole()]] : []),
       [t("連線…","Connect…"), () => openConnect(this.entry.profile)], [t("中斷連線","Disconnect"), () => this.disconnect()]
     ])));
     const status = element('div', deviceConnectionLabel(this.entry), 'fetch-time device-status'); status.setAttribute('role', 'status');
@@ -160,6 +161,13 @@ class DeviceApp {
     const generation = this.entry.generation;
     if (!await ask(t("中斷 {device}？","Disconnect {device}?",{device:this.entry.profile.label}), t("其他裝置保持連線。未儲存的文字保留在視窗中，遠端程序可能繼續執行。","Other devices will stay connected. Unsaved text will remain in this window. Remote processes may keep running."), { confirm: t("中斷連線","Disconnect") })) return;
     await work(t("中斷裝置…","Disconnecting device…"), async () => { await api['device-disconnect']({ id: this.id, generation }); await refreshDevices(); });
+  }
+  async backToConsole() {
+    // Serial only: release GUI mode without reconnecting. The transport waits for an operation in flight.
+    const busy = [...this.pending].filter(tool => tool !== 'terminal');
+    if (busy.length && !await ask(t("回到主控台？","Return to the console?"), t("{device} 仍有操作執行中。將等待它們完成，再還原終端機設定並移除裝置上的暫存目錄；之後可再次啟用 Serial GUI。","Operations are still running on {device}. They finish first; then the terminal settings are restored and the staging folder on the device is removed. You can enable Serial GUI again afterwards.",{device:this.entry.profile.label}), { confirm: t("回到主控台","Back to Console") })) return;
+    this.open('terminal');
+    await this.task('terminal', async rpc => { await rpc('serial-probe', false); await refreshDevices(); this.fit?.fit(); });
   }
   buildFiles(body) {
     const bar = element('form', undefined, 'pathbar'); this.path = element('input'); this.path.setAttribute('aria-label', t("裝置目錄","Device folder")); this.path.value = this.entry.info?.home || '/';
@@ -267,6 +275,7 @@ class DeviceApp {
     const waiting = this.entry.state === 'serial-login';
     this.serialLoginHelp.hidden = !waiting;
     this.serialProbe.hidden = !waiting;
+    this.serialConsole.hidden = !(this.entry.profile.type === 'serial' && this.online);
   }
   buildConsoleLog() {
     const panel = element('div', undefined, 'console-log-panel'); panel.hidden = true;
@@ -305,6 +314,7 @@ class DeviceApp {
     bar.append(button(t("開啟 Shell","Open Shell"), () => this.task('terminal', async rpc => { await rpc('terminal-open'); this.fit.fit(); this.term.focus(); })), button(t("已登入，啟用 Serial GUI","Logged In — Enable Serial GUI"), () => this.task('terminal', async rpc => { await rpc('serial-probe'); await refreshDevices(); if (this.online) this.open('files'); })));
     bar.children[0].disabled = this.entry.profile.type === 'local';
     this.serialProbe = bar.children[1];
+    this.serialConsole = button(t("回到主控台","Back to Console"), () => this.backToConsole()); bar.append(this.serialConsole);
     this.serialLoginHelp = element('p', t("Serial 已連接，等待登入。請在下方終端機登入裝置（若沒有提示，可按 Enter）；看到 Shell 提示符後，按「已登入，啟用 Serial GUI」。","Serial connected. Log in using the terminal below (press Enter if no prompt appears). At the shell prompt, select “Logged In — Enable Serial GUI”."), 'serial-login-help');
     this.serialLoginHelp.setAttribute('role', 'status');
     this.updateTerminalLogin();

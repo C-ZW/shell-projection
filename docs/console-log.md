@@ -12,7 +12,7 @@ A device's boot messages and its last kernel error disappear on reset. The attac
 
 ## Known limitation
 
-The stream stops when Serial GUI mode takes over the port, so the log covers the console/login phase only. Output sent before the connection is registered in the app (the first moments after opening the port) may be missed.
+The stream stops while Serial GUI mode owns the port, so the log covers console phases only; it resumes after **Back to Console** or an automatic return to the console (device reboot or logout). Output sent before the connection is registered in the app (the first moments after opening the port) may be missed.
 
 ## Privacy
 
@@ -22,4 +22,4 @@ The log can contain anything the device prints, including secrets echoed during 
 
 序列埠裝置重置後，開機訊息與最後的核心錯誤會消失，由連接的 PC 保留。每個裝置一個檔案：`serial-logs/<profile-id>.log`（目錄 0700、檔案 0600），每次連線寫入含 UTC 時間的標頭，每行輸出加 UTC 時間前綴（僅加在行首，不破壞跳脫序列；不移除 ANSI 序列）。單檔上限 5 MiB，超過時輪替為 `.log.1`（僅保留一份）。寫入在獨立執行緒進行，負載過高時丟棄並記錄。在序列埠終端視窗按「主控台紀錄」可唯讀檢視最後 256 KiB，並可重新整理、清除（需確認）、在 Finder 顯示，或關閉「保留主控台紀錄」（預設開啟）。
 
-限制：啟用 Serial GUI 後串流即停止，因此只涵蓋主控台／登入階段。紀錄可能包含裝置印出的任何內容（含機敏資訊），僅儲存在本機、權限 0600，不會傳送到任何地方。
+限制：Serial GUI 模式期間串流停止，因此只涵蓋主控台階段；「回到主控台」或裝置重新開機／登出後自動回到主控台時會繼續記錄。紀錄可能包含裝置印出的任何內容（含機敏資訊），僅儲存在本機、權限 0600，不會傳送到任何地方。

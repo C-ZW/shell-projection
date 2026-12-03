@@ -11,7 +11,7 @@ use shell_projection_core::{
     operations::{ReadOperation as R, WriteOperation as W},
     target::{Driver, Platform},
     transport::{
-        ExecOptions, FdLink, SerialConfig, SerialLink, SerialTransport, Transport, silent_events,
+        ExecOptions, FdLink, SerialConfig, SerialLink, SerialTransport, Transport, TransportEvent,
     },
 };
 use std::{
@@ -23,7 +23,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -43,6 +43,10 @@ struct Faults {
     drop_s: AtomicU32,
     /// Drop the next guarded frame written by the host (the run request).
     drop_guarded: AtomicBool,
+    /// Damage the next N target frames of this kind (inserts ESC after the
+    /// kind byte, so the frame no longer parses).
+    mangle_kind: AtomicU8,
+    mangle_count: AtomicU32,
     injected: AtomicU64,
     rng: Mutex<u64>,
 }
@@ -80,6 +84,8 @@ struct TestLink {
     // A write of the guarded line is being discarded (the transport writes
     // a line in several pieces).
     dropping_tx: bool,
+    // 1 right after a frame start byte (for `mangle_kind`).
+    mangle: u8,
 }
 impl TestLink {
     fn rx_filter(&mut self, data: &[u8]) {
@@ -106,6 +112,7 @@ impl TestLink {
                     continue;
                 }
                 self.backlog.push_back(0x1e);
+                self.mangle = 1;
             }
             if byte == 0x1e
                 && (f.drop_b.load(Ordering::SeqCst) > 0 || f.drop_s.load(Ordering::SeqCst) > 0)
@@ -128,6 +135,17 @@ impl TestLink {
                 b ^= 1 << (f.rand() % 8);
             }
             self.backlog.push_back(b);
+            let kind = f.mangle_kind.load(Ordering::SeqCst);
+            if self.mangle == 1
+                && kind != 0
+                && b == kind
+                && f.mangle_count
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                    .is_ok()
+            {
+                self.backlog.push_back(0x1b);
+            }
+            self.mangle = u8::from(b == 0x1e);
         }
     }
 }
@@ -176,7 +194,7 @@ impl SerialLink for TestLink {
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let f = self.faults.clone();
-        if data.starts_with(b"base64 -d>${_spd:?}/g")
+        if data.starts_with(b"w=0;base64 -d>${_spd:?}/g")
             && f.drop_guarded.swap(false, Ordering::SeqCst)
         {
             self.dropping_tx = true;
@@ -223,29 +241,70 @@ impl SerialLink for TestLink {
 struct Rig {
     driver: Driver,
     transport: Arc<SerialTransport>,
-    /// The pty master must be closed before the shell can exit cleanly.
-    closed: bool,
     faults: Arc<Faults>,
     child: Child,
+    /// Kept open for the lifetime of the rig.
+    _slave: OwnedFd,
     dir: PathBuf,
-    _tmp: tempfile::TempDir,
+    events: Arc<Mutex<Vec<String>>>,
+    _tmp: Option<tempfile::TempDir>,
 }
 impl Drop for Rig {
     fn drop(&mut self) {
         self.transport.disconnect();
         let _ = self.child.kill();
-        // Do not wait: the shell may block in tty close until the master (held
-        // by the transport) is gone. Reap it in the background.
-        if !self.closed {
-            let mut child = std::mem::replace(
-                &mut self.child,
-                Command::new("/usr/bin/true").spawn().unwrap(),
-            );
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        // Do not wait here: the shell may block in tty close. Reap it in the
+        // background.
+        let mut child = std::mem::replace(
+            &mut self.child,
+            Command::new("/usr/bin/true").spawn().unwrap(),
+        );
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+impl Rig {
+    /// Kills the login shell behind the pty; the rig's init starts a new one
+    /// on the same tty, printing `banner` first if given (a reboot). The
+    /// transport keeps its descriptor and only sees different bytes.
+    fn replace_shell(&mut self, banner: Option<&str>) {
+        if let Some(banner) = banner {
+            fs::write(self.dir.join(".next-banner"), banner).unwrap();
         }
-        let _ = self.child.wait();
+        let status = Command::new("/usr/bin/pkill")
+            .args(["-KILL", "-P", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "no login shell to replace");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    fn terminal_text(&self) -> String {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.strip_prefix("T:"))
+            .collect()
+    }
+    fn notices(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.strip_prefix("N:").map(str::to_string))
+            .collect()
+    }
+    /// Waits until the console stream shows `needle`.
+    fn wait_terminal(&self, needle: &str, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        while Instant::now() < end {
+            if self.terminal_text().contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
     }
 }
 
@@ -282,21 +341,22 @@ fn path_for(dir: &Path, profile: Profile) -> String {
     if profile.hidden().is_empty() {
         return system.into();
     }
-    let bin = dir.join(".bin");
-    fs::create_dir(&bin).unwrap();
-    for source in system.split(':') {
-        for entry in fs::read_dir(source).unwrap().flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !profile.hidden().contains(&name.as_ref()) && !bin.join(name.as_ref()).exists() {
-                let _ = std::os::unix::fs::symlink(entry.path(), bin.join(name.as_ref()));
+    let bin = dir.join(format!(".bin-{profile:?}"));
+    if fs::create_dir(&bin).is_ok() {
+        for source in system.split(':') {
+            for entry in fs::read_dir(source).unwrap().flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !profile.hidden().contains(&name.as_ref()) && !bin.join(name.as_ref()).exists() {
+                    let _ = std::os::unix::fs::symlink(entry.path(), bin.join(name.as_ref()));
+                }
             }
         }
     }
     bin.to_string_lossy().into_owned()
 }
 
-fn spawn_shell(dir: &Path, profile: Profile) -> (OwnedFd, Child) {
+fn open_pty() -> (OwnedFd, OwnedFd) {
     let (mut master, mut slave) = (0, 0);
     // SAFETY: openpty writes two descriptors; null name/termios/winsize.
     unsafe {
@@ -311,9 +371,22 @@ fn spawn_shell(dir: &Path, profile: Profile) -> (OwnedFd, Child) {
             0
         );
         libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     }
-    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+}
+
+/// Starts an interactive `/bin/sh` with `slave` as its controlling tty.
+fn spawn_on(slave: &OwnedFd, dir: &Path, tmpdir: &Path, profile: Profile) -> Child {
+    // The session leader is a tiny "init" that respawns the login shell,
+    // printing a banner first if one was left in `$HOME/.next-banner`. Only
+    // the inner shell is ever killed: on macOS the death of the session
+    // leader revokes the tty for everyone. Job control (`set -m`) hands the
+    // terminal to each new shell.
     let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("set -m; while :; do /bin/sh; if [ -f \"$HOME/.next-banner\" ]; then /bin/cat \"$HOME/.next-banner\"; /bin/rm -f \"$HOME/.next-banner\"; fi; done");
     command
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -321,7 +394,7 @@ fn spawn_shell(dir: &Path, profile: Profile) -> (OwnedFd, Child) {
         .env_clear()
         .env("PATH", path_for(dir, profile))
         .env("HOME", dir)
-        .env("TMPDIR", dir)
+        .env("TMPDIR", tmpdir)
         .env("PS1", "test$ ")
         .env("TERM", "dumb")
         .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
@@ -334,9 +407,21 @@ fn spawn_shell(dir: &Path, profile: Profile) -> (OwnedFd, Child) {
             Ok(())
         });
     }
-    let child = command.spawn().unwrap();
-    drop(slave);
-    (unsafe { OwnedFd::from_raw_fd(master) }, child)
+    command.spawn().unwrap()
+}
+
+fn test_link(master: OwnedFd, faults: Arc<Faults>) -> TestLink {
+    TestLink {
+        inner: FdLink::from_fd(master).unwrap(),
+        faults,
+        backlog: VecDeque::new(),
+        tokens: 0.0,
+        last: Instant::now(),
+        pending_rs: false,
+        dropping: false,
+        dropping_tx: false,
+        mangle: 0,
+    }
 }
 
 fn rig(baud: u32, latency: Duration, faults: Arc<Faults>) -> Rig {
@@ -344,41 +429,98 @@ fn rig(baud: u32, latency: Duration, faults: Arc<Faults>) -> Rig {
 }
 
 fn rig_with(profile: Profile, baud: u32, latency: Duration, faults: Arc<Faults>) -> Rig {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = fs::canonicalize(tmp.path()).unwrap();
-    let (master, child) = spawn_shell(&dir, profile);
-    faults.baud.store(baud, Ordering::SeqCst);
-    let link = TestLink {
-        inner: FdLink::from_fd(master).unwrap(),
-        faults: faults.clone(),
-        backlog: VecDeque::new(),
-        tokens: 0.0,
-        last: Instant::now(),
-        pending_rs: false,
-        dropping: false,
-        dropping_tx: false,
-    };
-    let config = SerialConfig {
-        baud: if baud == 0 { 115200 } else { baud },
+    build(Opts {
+        profile,
+        baud,
         latency,
+        faults,
+        ..Opts::default()
+    })
+}
+
+struct Opts {
+    profile: Profile,
+    baud: u32,
+    latency: Duration,
+    faults: Arc<Faults>,
+    /// Share an existing directory (HOME and default TMPDIR) instead of a
+    /// fresh one, e.g. two shells on one "device".
+    dir: Option<PathBuf>,
+    /// TMPDIR (staging candidate) other than `dir`.
+    tmpdir: Option<PathBuf>,
+    takeover: bool,
+}
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            profile: Profile::Full,
+            baud: 0,
+            latency: Duration::from_secs(2),
+            faults: Faults::new(),
+            dir: None,
+            tmpdir: None,
+            takeover: true,
+        }
+    }
+}
+
+fn build(opts: Opts) -> Rig {
+    let (tmp, dir) = match opts.dir {
+        Some(dir) => (None, dir),
+        None => {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = fs::canonicalize(tmp.path()).unwrap();
+            (Some(tmp), dir)
+        }
     };
-    let transport =
-        Arc::new(SerialTransport::with_link(Box::new(link), config, silent_events()).unwrap());
-    let started = Instant::now();
-    transport.gui_mode(true).unwrap();
-    eprintln!(
-        "{profile:?}: takeover at {baud} baud: {:?}",
-        started.elapsed()
+    let tmpdir = opts.tmpdir.unwrap_or_else(|| dir.clone());
+    let profile = opts.profile;
+    let (master, slave) = open_pty();
+    let child = spawn_on(&slave, &dir, &tmpdir, profile);
+    let faults = opts.faults;
+    faults.baud.store(opts.baud, Ordering::SeqCst);
+    let config = SerialConfig {
+        baud: if opts.baud == 0 { 115200 } else { opts.baud },
+        latency: opts.latency,
+    };
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = events.clone();
+        Arc::new(move |event: TransportEvent| {
+            events.lock().unwrap().push(match event {
+                TransportEvent::Terminal(text) => format!("T:{text}"),
+                TransportEvent::Notice(text) => format!("N:{text}"),
+                TransportEvent::Disconnected => "D".into(),
+            })
+        })
+    };
+    let transport = Arc::new(
+        SerialTransport::with_link(Box::new(test_link(master, faults.clone())), config, sink)
+            .unwrap(),
     );
+    if opts.takeover {
+        // Let the shell print its first prompt.
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        transport.gui_mode(true).unwrap();
+        eprintln!(
+            "{profile:?}: takeover at {} baud: {:?}",
+            opts.baud,
+            started.elapsed()
+        );
+    }
     let driver = Driver::new(transport.clone(), Platform::Mac, "serial").unwrap();
-    driver.read.invoke(R::Info, Value::Null).unwrap();
+    if opts.takeover {
+        driver.read.invoke(R::Info, Value::Null).unwrap();
+    }
     Rig {
         driver,
         transport,
-        closed: false,
         faults,
         child,
+        _slave: slave,
         dir,
+        events,
         _tmp: tmp,
     }
 }
@@ -535,7 +677,9 @@ fn functional(profile: Profile) {
         .unwrap();
     assert_eq!(result["code"], 3);
     let out = result["stdout"].as_str().unwrap();
-    assert!(out.contains("5000") && out.contains("err"), "{out}");
+    // stderr is captured separately (it used to be merged into stdout).
+    assert!(out.contains("5000") && !out.contains("err"), "{out}");
+    assert_eq!(result["stderr"], "err\n");
     let long = format!("v='{}'; printf '%s' \"${{#v}}\"", "y".repeat(20000));
     let raw = r.transport.exec(&long, ExecOptions::default()).unwrap();
     assert_eq!(raw.stdout, b"20000");
@@ -592,6 +736,88 @@ fn functional(profile: Profile) {
     );
     assert_eq!(fs::read(dest.join("src/big.bin")).unwrap(), big);
     assert_eq!(fs::read(dest.join("src/small.txt")).unwrap(), b"small");
+
+    // stdout and stderr come back separately, like local and SSH.
+    let split = r
+        .transport
+        .exec(
+            "echo to-stdout; echo to-stderr >&2; exit 3",
+            ExecOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(split.stdout, b"to-stdout\n");
+    assert_eq!(split.stderr, b"to-stderr\n");
+    assert_eq!(split.code, 3);
+    // Interleaved writes: each stream is exact, their relative order is not kept.
+    let mixed = r
+        .transport
+        .exec(
+            "echo a; echo b >&2; echo c; echo d >&2",
+            ExecOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        (mixed.stdout.as_slice(), mixed.stderr.as_slice()),
+        (&b"a\nc\n"[..], &b"b\nd\n"[..])
+    );
+    // stderr only, larger than one pull.
+    let lines = if matches!(profile, Profile::Full) {
+        3000
+    } else {
+        600
+    };
+    let big_err = r
+        .transport
+        .exec(
+            &format!(
+                "i=0; while [ $i -lt {lines} ]; do echo \"stderr line $i\" >&2; i=$((i+1)); done"
+            ),
+            ExecOptions::default(),
+        )
+        .unwrap();
+    let expected: String = (0..lines).map(|i| format!("stderr line {i}\n")).collect();
+    assert!(big_err.stdout.is_empty());
+    assert_eq!(String::from_utf8(big_err.stderr).unwrap(), expected);
+    // max_bytes bounds stdout + stderr together.
+    let over = r
+        .transport
+        .exec(
+            "printf 1234567890; printf abcdefghij >&2",
+            ExecOptions {
+                max_bytes: 15,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(over, "Serial 命令輸出超過限制");
+    let fits = r
+        .transport
+        .exec(
+            "printf 12345; printf abcde >&2",
+            ExecOptions {
+                max_bytes: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        (fits.stdout.as_slice(), fits.stderr.as_slice()),
+        (&b"12345"[..], &b"abcde"[..])
+    );
+
+    // A background child holding stdout/stderr open does not delay the run.
+    let started = Instant::now();
+    let daemon = r
+        .transport
+        .exec("sleep 30 & echo foreground; exit 4", ExecOptions::default())
+        .unwrap();
+    assert_eq!(daemon.stdout, b"foreground\n");
+    assert_eq!(daemon.code, 4);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "background child delayed the run: {:?}",
+        started.elapsed()
+    );
 
     // Leaving GUI mode removes staging; re-entering works again.
     r.transport.gui_mode(false).unwrap();
@@ -662,14 +888,9 @@ fn serial_faults_bare_toolset() {
 
 fn faults_case(profile: Profile) {
     let faults = Faults::new();
-    // Without a checksum tool every reply is long (echoed hex) and must be
-    // read twice, so 100 ppm per byte exhausts retries now and then (the
-    // failure is reported, never silent). Use a lower rate for that profile.
-    let (rate, noise) = if matches!(profile, Profile::Bare) {
-        (30, 50)
-    } else {
-        (100, 150)
-    };
+    // The same rates for every profile, including the one without any
+    // checksum tool (long hex replies, read twice).
+    let (rate, noise) = (100, 150);
     faults.rx_noise.store(noise, Ordering::SeqCst);
     // 1.5 s latency: the suite runs many shells in parallel, and a loaded
     // machine must not turn slow replies into consecutive timeouts.
@@ -688,13 +909,7 @@ fn faults_case(profile: Profile) {
     fs::write(&text, "initial\n").unwrap();
     let (mut ok, mut failed) = (0, 0);
     let started = Instant::now();
-    // Without a checksum tool every byte is read back, which is slow; fewer
-    // rounds keep the suite within a few minutes.
-    let rounds = if matches!(profile, Profile::Bare) {
-        4
-    } else {
-        8
-    };
+    let rounds = 8;
     for i in 0..rounds {
         if !r.transport.connected() {
             break;
@@ -855,4 +1070,500 @@ fn serial_command_timeout_interrupts_and_keeps_session() {
         .exec("echo alive", ExecOptions::default())
         .unwrap();
     assert_eq!(out.stdout, b"alive\n");
+}
+
+// ---- exclusive access ---------------------------------------------------
+
+const BUSY: &str = "Serial 連接埠正由另一個 Shell Projection 程序使用";
+
+fn pty_name(slave: &OwnedFd) -> String {
+    use std::os::fd::AsRawFd;
+    // SAFETY: ttyname on a valid descriptor; the result is copied at once.
+    unsafe {
+        std::ffi::CStr::from_ptr(libc::ttyname(slave.as_raw_fd()))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Child-process side of the cross-process tests (a no-op in a normal run).
+#[test]
+fn serial_lock_helper() {
+    let Some(path) = std::env::var_os("SP_LOCK_HELPER") else {
+        return;
+    };
+    let result = SerialTransport::connect(
+        path.to_str().unwrap(),
+        115200,
+        shell_projection_core::transport::silent_events(),
+    );
+    match &result {
+        Ok(_) => println!("LOCK-RESULT:OPEN"),
+        Err(e) => println!("LOCK-RESULT:BUSY:{e}"),
+    }
+    if result.is_ok() && std::env::var_os("SP_LOCK_HOLD").is_some() {
+        std::thread::sleep(Duration::from_secs(120));
+    }
+}
+
+fn helper(path: &str, hold: bool) -> Child {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "serial_lock_helper",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("SP_LOCK_HELPER", path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if hold {
+        command.env("SP_LOCK_HOLD", "1");
+    }
+    command.spawn().unwrap()
+}
+
+fn helper_result(child: &mut Child) -> String {
+    use std::io::BufRead;
+    let stdout = child.stdout.take().unwrap();
+    for line in io::BufReader::new(stdout).lines() {
+        let line = line.unwrap();
+        // The harness may print "test name ... " on the same line.
+        if let Some(at) = line.find("LOCK-RESULT:") {
+            return line[at + "LOCK-RESULT:".len()..].to_string();
+        }
+    }
+    panic!("helper printed no result");
+}
+
+#[test]
+fn serial_port_is_exclusive_in_process_and_across_processes() {
+    let (_master, slave) = open_pty();
+    let path = pty_name(&slave);
+    let silent = shell_projection_core::transport::silent_events;
+
+    // Two transports in one process.
+    let first = SerialTransport::connect(&path, 115200, silent()).unwrap();
+    let started = Instant::now();
+    let second = SerialTransport::connect(&path, 115200, silent())
+        .err()
+        .unwrap();
+    assert!(second.starts_with(BUSY), "{second}");
+    assert!(
+        second.contains(&format!("PID {}", std::process::id())),
+        "{second}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1), "must fail fast");
+
+    // Another process is refused while this one holds the port.
+    let mut child = helper(&path, false);
+    let result = helper_result(&mut child);
+    let _ = child.wait();
+    assert!(result.starts_with(&format!("BUSY:{BUSY}")), "{result}");
+
+    // disconnect() releases the locks even while the object lives on.
+    first.disconnect();
+    let third = SerialTransport::connect(&path, 115200, silent()).unwrap();
+    // ... and so does drop.
+    drop(third);
+    drop(first);
+
+    // A process holding the port blocks this one; its death releases it.
+    let mut holder = helper(&path, true);
+    assert_eq!(helper_result(&mut holder), "OPEN");
+    let refused = SerialTransport::connect(&path, 115200, silent())
+        .err()
+        .unwrap();
+    assert!(refused.starts_with(BUSY), "{refused}");
+    assert!(
+        refused.contains(&format!("PID {}", holder.id())),
+        "{refused}"
+    );
+    // SIGKILL: no cleanup code runs in the holder.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let after = SerialTransport::connect(&path, 115200, silent()).unwrap();
+    after.disconnect();
+}
+
+// ---- stale staging --------------------------------------------------------
+
+#[test]
+fn serial_stale_staging_cleanup_spares_live_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let prefix = ".shell-projection-serial-";
+    // A session whose owner shell is alive, one whose owner is gone, and one
+    // without a marker (just created by someone else): only the dead one goes.
+    let mut alive = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+    let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+    let gone_pid = gone.id();
+    gone.wait().unwrap();
+    for (name, owner) in [
+        ("aliveaaa", Some(alive.id())),
+        ("goneaaaa", Some(gone_pid)),
+        ("freshaaa", None),
+    ] {
+        let d = dir.join(format!("{prefix}{name}"));
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("payload"), "x").unwrap();
+        if let Some(pid) = owner {
+            fs::write(d.join("o"), format!("{pid} -\n")).unwrap();
+        }
+    }
+    let a = build(Opts {
+        dir: Some(dir.clone()),
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let names = staging_dirs(&dir);
+    assert!(names.contains(&format!("{prefix}aliveaaa")), "{names:?}");
+    assert!(names.contains(&format!("{prefix}freshaaa")), "{names:?}");
+    assert!(!names.contains(&format!("{prefix}goneaaaa")), "{names:?}");
+    assert_eq!(names.len(), 3, "{names:?}");
+
+    // The same device reached through a second port: a second live session
+    // must not remove the first one's staging directory.
+    let b = build(Opts {
+        dir: Some(dir.clone()),
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    assert_eq!(staging_dirs(&dir).len(), 4);
+    let out = a
+        .transport
+        .exec("echo a-alive", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"a-alive\n");
+    let out = b
+        .transport
+        .exec("echo b-alive", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"b-alive\n");
+
+    // Once the owner of "alive" dies, the next takeover removes it.
+    alive.kill().unwrap();
+    alive.wait().unwrap();
+    b.transport.gui_mode(false).unwrap();
+    b.transport.gui_mode(true).unwrap();
+    let names = staging_dirs(&dir);
+    assert!(!names.contains(&format!("{prefix}aliveaaa")), "{names:?}");
+    assert!(names.contains(&format!("{prefix}freshaaa")), "{names:?}");
+    assert_eq!(names.len(), 3, "a, b and the fresh one: {names:?}");
+    let out = a
+        .transport
+        .exec("echo still", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"still\n");
+}
+
+// ---- soft failures --------------------------------------------------------
+
+const E_RETRY: &str = "Serial 傳輸錯誤過多，操作未完成也未執行命令；連線仍可使用，請重試";
+const E_OUTPUT_LOST: &str = "Serial 命令已執行，但輸出未能完整取回；連線仍可使用";
+
+#[test]
+fn serial_exhausted_retries_fail_softly_and_keep_the_session() {
+    let faults = Faults::new();
+    let r = rig_with(Profile::Full, 0, Duration::from_millis(700), faults.clone());
+    let counter = r.dir.join("counter");
+    let cmd = format!("echo x >> {}; cat", counter.display());
+    let input: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+    let options = || ExecOptions {
+        input: input.clone(),
+        ..Default::default()
+    };
+    // Every upload acknowledgement is damaged: staging cannot complete. The
+    // shell still answers a resync, so the operation fails softly and the
+    // command does not run.
+    faults.mangle_kind.store(b'A', Ordering::SeqCst);
+    faults.mangle_count.store(1000, Ordering::SeqCst);
+    let error = r.transport.exec(&cmd, options()).unwrap_err();
+    assert_eq!(error, E_RETRY);
+    assert!(r.transport.connected() && r.transport.gui_active());
+    assert!(!counter.exists(), "the command must not have run");
+    faults.mangle_count.store(0, Ordering::SeqCst);
+    let out = r.transport.exec(&cmd, options()).unwrap();
+    assert_eq!(out.stdout, input);
+    assert_eq!(fs::read_to_string(&counter).unwrap(), "x\n");
+
+    // Every download reply is damaged: the command ran (exactly once) but
+    // its output cannot be fetched; the error says so.
+    faults.mangle_kind.store(b'D', Ordering::SeqCst);
+    faults.mangle_count.store(1000, Ordering::SeqCst);
+    let error = r
+        .transport
+        .exec(
+            &format!("echo x >> {}; echo hello", counter.display()),
+            ExecOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error, E_OUTPUT_LOST);
+    assert_eq!(fs::read_to_string(&counter).unwrap(), "x\nx\n");
+    faults.mangle_count.store(0, Ordering::SeqCst);
+    assert!(r.transport.connected() && r.transport.gui_active());
+    let out = r
+        .transport
+        .exec("echo next", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"next\n");
+    assert_eq!(fs::read_to_string(&counter).unwrap(), "x\nx\n");
+}
+
+// ---- full staging area ------------------------------------------------------
+
+/// A 16 MiB HFS+ disk image mounted for the test (detached on drop).
+struct SmallDisk {
+    mount: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+impl SmallDisk {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("staging.dmg");
+        let mount = tmp.path().join("mnt");
+        fs::create_dir(&mount).unwrap();
+        let ok = Command::new("hdiutil")
+            .args([
+                "create",
+                "-quiet",
+                "-size",
+                "16m",
+                "-fs",
+                "HFS+",
+                "-volname",
+                "spstaging",
+            ])
+            .arg(&image)
+            .status()
+            .unwrap()
+            .success()
+            && Command::new("hdiutil")
+                .args(["attach", "-quiet", "-nobrowse", "-noverify", "-mountpoint"])
+                .arg(&mount)
+                .arg(&image)
+                .status()
+                .unwrap()
+                .success();
+        assert!(ok, "hdiutil could not create the size-limited disk");
+        Self {
+            mount: fs::canonicalize(&mount).unwrap(),
+            _tmp: tmp,
+        }
+    }
+    /// Fills the disk until about `leave` bytes are free.
+    fn fill(&self, name: &str, leave: u64) -> PathBuf {
+        let filler = self.mount.join(name);
+        let size = available(&self.mount).saturating_sub(leave);
+        let _ = fs::write(&filler, vec![0u8; size as usize]);
+        filler
+    }
+}
+impl Drop for SmallDisk {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.mount)
+            .status();
+    }
+}
+
+fn available(path: &Path) -> u64 {
+    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: statvfs on a valid path into a zeroed struct.
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        assert_eq!(libc::statvfs(c.as_ptr(), &mut s), 0);
+        s.f_bavail as u64 * s.f_frsize
+    }
+}
+
+const E_FULL: &str = "Target 暫存目錄無法寫入（空間不足？）";
+
+#[test]
+fn serial_full_staging_area_is_reported_and_keeps_the_session() {
+    let disk = SmallDisk::new();
+    let r = build(Opts {
+        tmpdir: Some(disk.mount.clone()),
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let staging = staging_dirs(&disk.mount);
+    assert_eq!(staging.len(), 1, "staging must live on the small disk");
+    let staging = disk.mount.join(&staging[0]);
+    let filler = disk.fill("filler", 96 * 1024);
+    eprintln!("free after fill: {} bytes", available(&disk.mount));
+    let data = random_bytes(&r.faults, 300 * 1024);
+    let target = r.dir.join("big.bin");
+    let error = write_binary(&r.driver, target.to_str().unwrap(), &data).unwrap_err();
+    assert!(
+        error.starts_with(E_FULL)
+            && error.contains(staging.to_str().unwrap())
+            && error.contains("KiB"),
+        "{error}"
+    );
+    assert!(r.transport.connected() && r.transport.gui_active());
+    // What was staged for the failed operation is gone again.
+    let left: Vec<String> = fs::read_dir(&staging)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        left.iter()
+            .all(|n| ["h", "o", "q", "y"].contains(&n.as_str())),
+        "{left:?}"
+    );
+    // Completely full: even a small command (one guarded frame) reports it.
+    let filler2 = disk.fill("filler2", 0);
+    let error = r
+        .transport
+        .exec("echo hi", ExecOptions::default())
+        .unwrap_err();
+    assert!(error.starts_with(E_FULL), "{error}");
+    assert!(r.transport.connected() && r.transport.gui_active());
+    let _ = fs::remove_file(filler2);
+    let _ = fs::remove_file(filler);
+    // With space again, the same write succeeds (to a new file: the failed
+    // attempt had already created the first one, empty).
+    assert!(fs::read(&target).unwrap_or_default().is_empty());
+    let target = r.dir.join("big2.bin");
+    write_binary(&r.driver, target.to_str().unwrap(), &data).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), data);
+}
+
+// ---- shell replaced, reboot, console round trip ----------------------------
+
+const E_SHELL_REPLACED: &str =
+    "Target shell 已登出或被取代，已返回主控台模式；請重新登入後再啟用 Serial GUI";
+const E_REBOOTED: &str =
+    "Target 已重新開機或回到登入提示，已返回主控台模式；請重新登入後再啟用 Serial GUI";
+
+#[test]
+fn serial_replaced_shell_returns_to_console() {
+    let mut r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    // Logout and a fresh login: a new shell on the same tty, no banner.
+    r.replace_shell(None);
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    let error = r
+        .transport
+        .exec("echo hi", ExecOptions::default())
+        .unwrap_err();
+    assert_eq!(error, E_SHELL_REPLACED);
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(r.transport.connected(), "the link stays up");
+    assert!(!r.transport.gui_active(), "back in console mode");
+    assert!(r.notices().iter().any(|n| n == E_SHELL_REPLACED));
+    // The console works again, and GUI mode can be re-enabled.
+    r.transport
+        .terminal_write("echo console-$((6*7))\r")
+        .unwrap();
+    assert!(r.wait_terminal("console-42", Duration::from_secs(5)));
+    r.transport.gui_mode(true).unwrap();
+    let out = r
+        .transport
+        .exec("echo again", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"again\n");
+}
+
+#[test]
+fn serial_reboot_during_command_returns_to_console() {
+    let mut r = build(Opts {
+        profile: Profile::OpenWrt,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let transport = r.transport.clone();
+    let started = Instant::now();
+    let running = std::thread::spawn(move || {
+        transport.exec(
+            "sleep 20; echo late",
+            ExecOptions {
+                timeout: Duration::from_secs(40),
+                ..Default::default()
+            },
+        )
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    r.replace_shell(Some(
+        "\r\n[    0.000000] Booting Linux on physical CPU 0x0\r\n[    0.000000] Linux version 6.12.0 (builder@buildhost)\r\nPlease press Enter to activate this console.\r\n",
+    ));
+    let error = running.join().unwrap().unwrap_err();
+    assert_eq!(error, E_REBOOTED);
+    assert!(
+        started.elapsed() < Duration::from_secs(18),
+        "noticed before the command could have finished: {:?}",
+        started.elapsed()
+    );
+    assert!(r.transport.connected() && !r.transport.gui_active());
+    assert!(r.notices().iter().any(|n| n == E_REBOOTED));
+    r.transport.terminal_write("echo after-$((1+1))\r").unwrap();
+    assert!(r.wait_terminal("after-2", Duration::from_secs(5)));
+    r.transport.gui_mode(true).unwrap();
+    let out = r
+        .transport
+        .exec("echo booted", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"booted\n");
+}
+
+#[test]
+fn serial_gui_console_gui_round_trip() {
+    let r = build(Opts {
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let before = r.dir.join("stty-before");
+    let after = r.dir.join("stty-after");
+    std::thread::sleep(Duration::from_millis(200));
+    r.transport
+        .terminal_write(&format!(
+            "stty -g >{}; echo saved-$((2+3))\r",
+            before.display()
+        ))
+        .unwrap();
+    assert!(r.wait_terminal("saved-5", Duration::from_secs(5)));
+    r.transport.gui_mode(true).unwrap();
+    assert!(r.transport.gui_active());
+    assert_eq!(staging_dirs(&r.dir).len(), 1);
+    assert!(
+        r.transport.terminal_write("echo x\r").is_err(),
+        "console paused"
+    );
+    let out = r
+        .transport
+        .exec("echo gui", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"gui\n");
+    // Back to the console: staging removed, tty restored, stream resumes.
+    r.transport.gui_mode(false).unwrap();
+    assert!(!r.transport.gui_active());
+    assert!(staging_dirs(&r.dir).is_empty());
+    assert!(r.transport.exec("echo no", ExecOptions::default()).is_err());
+    r.transport
+        .terminal_write(&format!(
+            "stty -g >{}; echo back-$((3+4))\r",
+            after.display()
+        ))
+        .unwrap();
+    assert!(r.wait_terminal("back-7", Duration::from_secs(5)));
+    assert_eq!(
+        fs::read_to_string(&before).unwrap(),
+        fs::read_to_string(&after).unwrap(),
+        "tty settings restored"
+    );
+    // ... and GUI mode again.
+    r.transport.gui_mode(true).unwrap();
+    let out = r
+        .transport
+        .exec("echo gui-again", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"gui-again\n");
 }

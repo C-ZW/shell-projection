@@ -480,6 +480,7 @@ mod tests {
             driver,
             generation: 7,
             writes: Mutex::new(()),
+            serial: None,
         }
     }
     fn create(store: &Store, current: &Session, source: &Path) -> Record {

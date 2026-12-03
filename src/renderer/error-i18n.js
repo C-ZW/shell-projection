@@ -63,7 +63,13 @@ const errorI18nExact = new Map([
   ['Serial 命令未能送達 Target，未執行', 'The serial command did not reach the device and was not run.'],
   ['Serial 命令輸出超過限制', 'The serial command output exceeded the limit.'],
   ['Serial 逾時或中斷，結果未知；已關閉連線', 'Serial communication timed out or was interrupted. The connection was closed; the result is unknown.'],
-  ['Serial GUI 模式與登入主控台互斥；請重新連線', 'Serial GUI mode cannot share the login console. Reconnect to switch modes.'],
+  ['Serial GUI 模式使用中，主控台暫停；請先回到主控台', 'Serial GUI mode is active and the console is paused. Return to the console first.'],
+  ['Serial 傳輸錯誤過多，操作未完成也未執行命令；連線仍可使用，請重試', 'Too many serial transfer errors. The operation did not complete and no command ran. The connection is still usable; try again.'],
+  ['Serial 傳輸錯誤過多，命令結果未知；連線仍可使用，請先查證再重試', 'Too many serial transfer errors. The command result is unknown. The connection is still usable; check the device before retrying.'],
+  ['Serial 命令已執行，但輸出未能完整取回；連線仍可使用', 'The serial command ran, but its output could not be retrieved completely. The connection is still usable.'],
+  ['Target shell 已登出或被取代，已返回主控台模式；請重新登入後再啟用 Serial GUI', 'The device shell was logged out or replaced. Returned to console mode; log in again, then enable serial GUI mode.'],
+  ['Target 已重新開機或回到登入提示，已返回主控台模式；請重新登入後再啟用 Serial GUI', 'The device rebooted or returned to a login prompt. Returned to console mode; log in again, then enable serial GUI mode.'],
+  ['Serial 連接埠正由另一個 Shell Projection 程序使用', 'The serial port is in use by another Shell Projection process.'],
   ['本機 driver 請使用執行命令；互動 PTY 尚未提供', 'Use Run Command for the local driver. An interactive terminal is not available.'],
   ['終端機未開啟', 'The terminal is not open.'],
   ['Shell 尚未開啟', 'The shell is not open.'],
@@ -233,6 +239,10 @@ const errorI18nFallback = {
 };
 const errorI18nPatterns = [
   [/^無法傳輸符號連結或特殊檔案：([\s\S]+)$/, (_, path) => `Symbolic links and special files cannot be transferred: ${path}`],
+  [/^Serial 連接埠正由另一個 Shell Projection 程序使用（PID (\d+)）$/, (_, pid) => `The serial port is in use by another Shell Projection process (PID ${pid}).`],
+  [/^Target 暫存目錄無法寫入（空間不足？）：([\s\S]+)（可用 (\d+) KiB）；已清除本次暫存檔，連線仍可使用$/, (_, dir, kib) => `Cannot write to the device staging folder (out of space?): ${dir} (${kib} KiB free). The staged files were removed; the connection is still usable.`],
+  [/^Target 暫存目錄無法寫入（空間不足？）：([\s\S]+)（可用空間未知）；已清除本次暫存檔，連線仍可使用$/, (_, dir) => `Cannot write to the device staging folder (out of space?): ${dir} (free space unknown). The staged files were removed; the connection is still usable.`],
+  [/^Serial 鎖定目錄不安全：([\s\S]+)$/, (_, dir) => `The serial lock folder is not private: ${dir}`],
   [/^Serial 逾時或中斷，結果未知；已關閉連線：([\s\S]*)$/, (_, detail) => `Serial communication timed out or was interrupted. The connection was closed; the result is unknown.\nOriginal diagnostic: ${detail}`],
   [/^命令失敗 \((-?\d+)\)$/, (_, status) => `The command failed (exit status ${status}).`],
   [/^每次傳輸最多 (\d+) 個項目$/, (_, count) => `A transfer can contain at most ${count} items.`],
@@ -254,6 +264,7 @@ const errorI18nEnglishPrefixes = [
   'Symbolic links and special files cannot be transferred:',
   'Could not launch the default text editor:', 'This device does not support ',
   'Transfer cleanup failed.', 'Invalid input for ', 'Invalid numeric value for ',
+  'Cannot write to the device staging folder', 'The serial lock folder is not private:',
 ];
 function localizeError(message, code) {
   const original = String(message ?? '');

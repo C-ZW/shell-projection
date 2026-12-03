@@ -1,5 +1,11 @@
 //! Serial console transport: terminal passthrough for login, then a verified,
 //! staged command protocol once GUI mode is enabled. See `proto.rs`.
+//!
+//! Failure classes (see `proto::Fail`): a *soft* failure fails one operation
+//! and keeps GUI mode (the shell answered a resync afterwards); a *console*
+//! failure means the session shell is gone (logout, reboot, replaced), so GUI
+//! mode is left with a notice and the console stream resumes; a *fatal* or
+//! *link* failure disconnects.
 mod link;
 mod proto;
 
@@ -43,7 +49,11 @@ pub struct SerialTransport {
     events: EventSink,
 }
 
+const E_GUI_ACTIVE: &str = "Serial GUI 模式使用中，主控台暫停；請先回到主控台";
+
 impl SerialTransport {
+    /// Opens `path` exclusively (see [`open_device`]): a second opener, in
+    /// this or another process, fails at once.
     pub fn connect(path: &str, baud: u32, events: EventSink) -> Result<Self> {
         if !BAUD_RATES.contains(&baud) {
             return Err("Serial 鮑率無效".into());
@@ -61,9 +71,15 @@ impl SerialTransport {
         if config.baud == 0 {
             return Err("Serial 鮑率無效".into());
         }
+        let live = Arc::new(AtomicBool::new(true));
         let this = Self {
-            proto: Arc::new(Mutex::new(Proto::new(link, config.baud, config.latency))),
-            live: Arc::new(AtomicBool::new(true)),
+            proto: Arc::new(Mutex::new(Proto::new(
+                link,
+                config.baud,
+                config.latency,
+                live.clone(),
+            ))),
+            live,
             gui: Arc::new(AtomicBool::new(false)),
             events,
         };
@@ -86,6 +102,7 @@ impl SerialTransport {
                         Ok(_) => {}
                         Err(e) => {
                             if live.swap(false, Ordering::SeqCst) {
+                                proto.close();
                                 events(TransportEvent::Notice(e.to_string()));
                                 events(TransportEvent::Disconnected);
                             }
@@ -103,19 +120,35 @@ impl SerialTransport {
         self.proto.lock().map(|p| p.retries).unwrap_or(0)
     }
 
+    /// True while GUI mode owns the console (between a successful
+    /// `gui_mode(true)` and `gui_mode(false)` or a console fallback).
+    pub fn gui_active(&self) -> bool {
+        self.connected() && self.gui.load(Ordering::SeqCst)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Proto>> {
         self.proto.lock().map_err(|_| "Serial 鎖錯誤".into())
     }
 
     fn mark_dead(&self) {
         if self.live.swap(false, Ordering::SeqCst) {
+            if let Ok(mut proto) = self.proto.try_lock() {
+                proto.close();
+            }
             (self.events)(TransportEvent::Disconnected);
         }
     }
 
+    /// Maps a protocol failure to the caller's error and the session state.
+    /// Call without holding the proto lock.
     fn fail(&self, fail: Fail) -> String {
         match fail {
             Fail::Soft(message) => message,
+            Fail::Console(message) => {
+                self.gui.store(false, Ordering::SeqCst);
+                (self.events)(TransportEvent::Notice(message.clone()));
+                message
+            }
             Fail::Fatal(message) => {
                 self.mark_dead();
                 message
@@ -138,6 +171,10 @@ impl Transport for SerialTransport {
     fn connected(&self) -> bool {
         self.live.load(Ordering::SeqCst)
     }
+    /// `true`: take the console over (idempotent). `false`: release it —
+    /// restore the tty settings changed at takeover, remove the staging
+    /// directory and resume the console event stream. Waits for an operation
+    /// in flight to finish first. GUI mode can be entered again afterwards.
     fn gui_mode(&self, value: bool) -> Result<()> {
         if !self.connected() {
             return Err("Serial 已中斷".into());
@@ -180,8 +217,11 @@ impl Transport for SerialTransport {
         Ok(())
     }
     fn terminal_write(&self, value: &str) -> Result<()> {
-        if !self.connected() || self.gui.load(Ordering::SeqCst) {
-            return Err("Serial GUI 模式與登入主控台互斥；請重新連線".into());
+        if !self.connected() {
+            return Err("Serial 已中斷".into());
+        }
+        if self.gui.load(Ordering::SeqCst) {
+            return Err(E_GUI_ACTIVE.into());
         }
         let result = self.lock()?.write_raw(value.as_bytes());
         result.map_err(|e| {
@@ -189,25 +229,43 @@ impl Transport for SerialTransport {
             e.to_string()
         })
     }
+    /// Restores the tty and removes staging if idle, then closes the device
+    /// descriptor, which releases the port locks. An operation in flight
+    /// notices the closed session within ~100 ms and stops.
     fn disconnect(&self) {
         if !self.live.load(Ordering::SeqCst) {
             return;
         }
-        // Best effort: restore the tty and remove staging files if idle.
         let deadline = Instant::now() + Duration::from_millis(200);
-        loop {
-            if let Ok(mut proto) = self.proto.try_lock() {
-                if proto.is_ready() {
-                    proto.restore();
-                }
-                break;
+        let mut guard = loop {
+            if let Ok(proto) = self.proto.try_lock() {
+                break Some(proto);
             }
             if Instant::now() >= deadline {
-                break;
+                break None;
             }
             thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(proto) = guard.as_mut()
+            && proto.is_ready()
+        {
+            proto.restore();
         }
-        self.mark_dead();
+        self.live.store(false, Ordering::SeqCst);
+        match guard {
+            Some(mut proto) => proto.close(),
+            None => {
+                // Busy: the operation sees `live == false` and returns; close
+                // as soon as the lock is free.
+                let proto = self.proto.clone();
+                thread::spawn(move || {
+                    if let Ok(mut proto) = proto.lock() {
+                        proto.close();
+                    }
+                });
+            }
+        }
+        (self.events)(TransportEvent::Disconnected);
     }
 }
 
