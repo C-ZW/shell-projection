@@ -22,3 +22,6 @@ node_modules/
 .DS_Store
 
 # Keep Cargo.lock and package-lock.json tracked for reproducible app builds.
+
+# Claude Code agent worktrees and local settings
+/.claude/
