@@ -124,7 +124,7 @@ class DeviceApp {
     const connection = element('span', deviceConnectionLabel(this.entry), 'device-connection');
     toolbar.append(badge, identity, connection, button(t("裝置選單 ▾","Device Menu ▾"), event => deviceMenu(event, [
       ...['files', 'editor', 'launcher', 'processes', 'terminal'].filter(tool => tool !== view).map(tool => [names[tool], () => this.open(tool)]),
-      [t("連線…","Connect…"), () => openConnect(this.entry.profile)], [t("中斷連線","Disconnect"), () => this.disconnect()]
+      [names.snapshots, () => this.open('snapshots')], [t("連線…","Connect…"), () => openConnect(this.entry.profile)], [t("中斷連線","Disconnect"), () => this.disconnect()]
     ])));
     const status = element('div', deviceConnectionLabel(this.entry), 'fetch-time device-status'); status.setAttribute('role', 'status');
     body.append(toolbar); node.append(body); $('#window-layer').append(node); windows.register(id, title, view === 'files' ? 'folder' : view, node);

@@ -79,3 +79,27 @@ dialog form > select { display: block; width: 100%; margin: 18px 0; }
 .console-log-panel { display: grid; gap: 6px; margin-bottom: 8px; }
 .console-log-view { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .console-log-keep { display: inline-flex; align-items: center; gap: 4px; }
+.history-view { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; }
+.history-view .file-tools input:not([type=checkbox]) { width: 220px; }
+.history-view .file-tools input[type=checkbox] { width: auto; min-width: 0; }
+.history-view progress { width: 90px; }
+.history-columns { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(170px, 1.1fr) minmax(240px, 2fr); gap: 8px; flex: 1; min-height: 0; }
+.history-columns.snapshot-columns { grid-template-columns: minmax(180px, 1fr) minmax(300px, 2.6fr); }
+.history-list, .history-detail { min-height: 0; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: #ffffff80; }
+.history-detail { display: flex; flex-direction: column; gap: 6px; padding: 6px; }
+.history-item { display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid #e7edf2; border-radius: 0; background: transparent; padding: 6px 8px; overflow-wrap: anywhere; }
+.history-item:hover { background: #edf4f8; }
+.history-item.selected { background: #dcebf4; }
+.history-item small, .history-summary small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+.history-summary { display: grid; gap: 3px; padding: 4px 6px; }
+.history-skip { padding-left: 8px; }
+.history-failed { color: #b3412f; }
+.history-file-row { display: flex; align-items: center; gap: 4px; padding-left: 6px; }
+.history-file-row .history-item { flex: 1; min-width: 0; }
+.history-files-box { max-height: 40%; flex-shrink: 0; }
+.history-diff { flex: 1; min-height: 120px; margin: 0; white-space: pre; overflow: auto; user-select: text; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.history-diff .diff-line { display: block; padding: 0 6px; }
+.history-diff .diff-add { background: #d8f0da; }
+.history-diff .diff-del { background: #f6dcd8; }
+.history-diff .diff-hunk { color: #3f6d85; background: #e4eef4; }
+.history-diff .diff-head { font-weight: 600; }

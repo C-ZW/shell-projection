@@ -266,7 +266,7 @@ DeviceApp.prototype.buildFiles=function(body){
     if(entry&&!this.selection.has(entry.path)){this.selection.clear();this.selection.add(entry.path);this.updateSelection();}
     const menu=$('#context-menu');menu.replaceChildren();
     const action=(label,fn)=>menu.append(button(label,()=>{closeMenus();fn();}));
-    if(entry){action(t("開啟","Open"),()=>this.openEntry(entry));action(t("開啟方式…","Open With…"),()=>this.openWith(entry));action(t("複製","Copy"),()=>this.copyFiles(false));action(t("剪下","Cut"),()=>this.copyFiles(true));action(this.entry.profile.type==='local'?t("複製到本機其他位置…","Copy to Another Location on This Mac…"):t("下載至 PC…","Download to This Computer…"),()=>this.downloadFiles());action(t("重新命名…","Rename…"),()=>this.renameFile(entry));action(t("資訊與權限…","Information and Permissions…"),()=>this.fileInfo(entry));action(t("刪除…","Delete…"),()=>this.deleteFiles());}
+    if(entry){action(t("開啟","Open"),()=>this.openEntry(entry));action(t("開啟方式…","Open With…"),()=>this.openWith(entry));if(entry.type==='file')action(t("歷史版本…","History…"),()=>this.openHistory(entry.path));action(t("複製","Copy"),()=>this.copyFiles(false));action(t("剪下","Cut"),()=>this.copyFiles(true));action(this.entry.profile.type==='local'?t("複製到本機其他位置…","Copy to Another Location on This Mac…"):t("下載至 PC…","Download to This Computer…"),()=>this.downloadFiles());action(t("重新命名…","Rename…"),()=>this.renameFile(entry));action(t("資訊與權限…","Information and Permissions…"),()=>this.fileInfo(entry));action(t("刪除…","Delete…"),()=>this.deleteFiles());}
     action(t("貼上","Paste"),()=>this.pasteFiles());action(t("新增檔案…","New File…"),()=>this.newItem(false));action(t("新增資料夾…","New Folder…"),()=>this.newItem(true));showMenu(menu,event.clientX,event.clientY);
   };
 };

@@ -2,7 +2,7 @@
 
 Embedded devices rarely have git or spare flash, and one bad edit to a configuration file can make a device unreachable. Shell Projection therefore keeps file history on the PC: the PC acts as the device's memory.
 
-History is implemented in `crates/core/src/history/` and is currently attached to sessions created by the stdio MCP server. The desktop does not attach it yet and has no history UI.
+History is implemented in `crates/core/src/history/` and is attached to every session of the stdio MCP server and of the desktop (local, SSH and serial). Both processes share one store; see [Desktop](#desktop).
 
 ## What is recorded
 
@@ -121,3 +121,17 @@ Operations that touch the device take `session` instead (its id is the device id
 | Write | `history.snapshot.delete` | `{snapshot}` | device |
 
 Descriptors (`history::descriptors()`) use the shared `OperationDescriptor` type. MCP exposes them as `history_read` and `history_write`, and `operations_list` includes them under `history` with each operation's `requires` value and availability for that session. See [MCP](mcp.md).
+
+## Desktop
+
+The desktop attaches history to every session when it connects (`src-tauri/src/history.rs`), so editor saves, file creation, deletion, rename and restores are recorded exactly like MCP writes. The store is `<app data>/history/`, the same directory MCP uses (`SHELL_PROJECTION_APP_DIR` if set, otherwise the platform default); both processes lock each device directory, so they can run at the same time. In UI smoke tests the data directory is `<root>/profile` and the environment override is ignored, so history never reaches the real user directory.
+
+**Preference.** *Record file history* (default on) is stored as `historyRecording` in `desktop-settings.json` and appears as a checkbox in the History and Snapshots windows. Changing it attaches or detaches recording on connected sessions immediately. While it is off nothing is recorded, and restores are refused (a restore must be recorded to be undoable). Existing history stays readable.
+
+**Warnings.** If a write succeeded but its previous content could not be captured, the result carries `historyWarning`; the desktop shows it as a non-blocking notice and does not fail the write. A failure to attach history at connect time is shown the same way.
+
+**Commands.** The renderer uses two commands, `history-read` and `history-write`, whose payload is the operation envelope described above (`{apiVersion: 1, operation, device | session, input}`). The desktop checks the session generation for `session`, serializes `history.restore` with the session's other writes, and rejects the result if the connection changed during the operation. PC-side reads (`history.devices`, `history.files`, `history.versions`, `history.get`, `history.snapshots`, `history.snapshot.get`, `history.snapshot.delete`, version-to-version and snapshot-to-snapshot `history.diff`) work with the device offline.
+
+**File history window.** Open it with **History** in the editor, with **History** in the file manager toolbar or file context menu, or leave the path empty to see every file with history on that device. The file list can be filtered to *Deleted files* or the *Current folder*, so a removed file can be found and brought back. Versions are listed newest first. A selected version can be compared with the device's current content, with the editor text when the editor has unsaved changes, or with the previous version (the only comparison available offline). The diff pane is read-only. **Restore this version** asks for confirmation; it first asks to discard unsaved editor changes to that file, exactly like Reload, passes the sha256 seen in the diff as a precondition, restores through `history.restore` (which is recorded and undoable), and reloads the editor.
+
+**Snapshots window** (Device Menu → Snapshots). Enter a folder (it defaults to the file manager's current folder) and an optional name to create a snapshot; files that were skipped, with the reason, are listed afterwards and in the snapshot's details. *Compare with the Device* lists changed, removed and added files; selecting a changed text file shows its diff. Tick files and choose *Restore Selected…* to restore them after a confirmation; the outcome of each path is shown. Deleting a snapshot removes only the PC record. Creating, comparing and restoring show a busy marker and disable the window's actions without blocking the rest of the desktop, and the window cannot be closed while one is running.
