@@ -233,6 +233,17 @@ pub(crate) const WALK_DEPTH_MARKER: &str = "!depth";
 pub(crate) const WALK_LIMIT_MARKER: &str = "!limit";
 /// Bytes of hit records a walk may print (the exec limit is 2 MiB).
 const WALK_HIT_BYTES: usize = 1536 * 1024;
+/// Printed (to stderr) when a search root is missing, not a directory or a
+/// symbolic link; the search fails with it instead of finding nothing.
+pub(crate) const SEARCH_ROOT: &str =
+    "INVALID_REQUEST: 搜尋位置必須是現有的一般資料夾（不跟隨符號連結）";
+/// Shell guard for a search root, see [`SEARCH_ROOT`].
+pub(crate) fn root_guard(r: &str) -> String {
+    format!(
+        "[ -d {r} ] && [ ! -L {r} ] || {{ printf '%s' {} >&2; exit 1; }}",
+        quote(SEARCH_ROOT)
+    )
+}
 
 /// Recursive listing with shell globs only: no `find`, no symlink traversal,
 /// bounded depth, NUL-delimited `./relative` paths. `body` runs once per entry
@@ -251,8 +262,9 @@ pub(crate) fn walk_command(root: &str, recursive: bool, body: &str) -> String {
     } else {
         String::new()
     };
+    let guard = root_guard(&r);
     format!(
-        "[ -d {r} ] && [ ! -L {r} ] || exit 1; cd {r} || exit; c=0; b=0; d=0; hit() {{ c=$((c+1)); b=$((b+${{#f}}+1)); if [ \"$c\" -gt 2000 ] || [ \"$b\" -gt {WALK_HIT_BYTES} ]; then printf '%s\\000' '{WALK_LIMIT_MARKER}'; exit 0; fi; printf '%s\\000' \"$f\"; }}; \
+        "{guard}; cd {r} || exit; c=0; b=0; d=0; hit() {{ c=$((c+1)); b=$((b+${{#f}}+1)); if [ \"$c\" -gt 2000 ] || [ \"$b\" -gt {WALK_HIT_BYTES} ]; then printf '%s\\000' '{WALK_LIMIT_MARKER}'; exit 0; fi; printf '%s\\000' \"$f\"; }}; \
 walk() {{ for f in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; {body}; \
 if [ -d \"$f\" ] && [ ! -L \"$f\" ]; then if [ \"$2\" -gt 1 ]; then if [ -r \"$f\" ] && [ -x \"$f\" ]; then walk \"$f\" $(($2-1)); else printf 'permission denied: %s\\n' \"$f\" >&2; fi; {at_limit}fi; fi; done; }}; walk . {depth}"
     )
@@ -300,12 +312,14 @@ impl ShellTarget {
             "if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then if [ ! -r \"$f\" ]; then skip U; else s=$(wc -c < \"$f\") || s=-1; s=$((s+0)); \
 if [ \"$s\" -lt 0 ]; then skip U; elif [ \"$s\" -gt {per_file} ]; then skip B; \
 elif [ $((u+s)) -gt {budget} ]; then skip T; \
-else u=$((u+s)); printf 'F%s\\000%s\\n' \"$f\" \"$s\"; cat \"$f\"; e=$(wc -c < \"$f\"); printf '\\n%s\\n' \"$((e+0))\"; fi; fi; fi"
+else record 32; u=$((u+s)); printf 'F%s\\000%s\\n' \"$f\" \"$s\"; cat \"$f\"; e=$(wc -c < \"$f\"); printf '\\n%s\\n' \"$((e+0))\"; fi; fi; fi"
         );
-        // `skip TAG` reports a file that is not pulled; its records share the
-        // walk's byte limit so a huge tree cannot overflow the output.
+        // Every record but the pulled content itself (bounded by `budget`)
+        // counts toward the walk's byte limit, so a huge tree cannot overflow
+        // the output: `record N` adds a record of `$f` plus N bytes of
+        // framing; `skip TAG` reports a file that is not pulled.
         let command = format!(
-            "u=0; skip() {{ b=$((b+${{#f}}+2)); if [ \"$b\" -gt {WALK_HIT_BYTES} ]; then printf '%s\\000' '{WALK_LIMIT_MARKER}'; exit 0; fi; printf '%s%s\\000' \"$1\" \"$f\"; }}; {}",
+            "u=0; record() {{ b=$((b+${{#f}}+$1)); if [ \"$b\" -gt {WALK_HIT_BYTES} ]; then printf '%s\\000' '{WALK_LIMIT_MARKER}'; exit 0; fi; }}; skip() {{ record 2; printf '%s%s\\000' \"$1\" \"$f\"; }}; {}",
             walk_command(root, recursive, &body)
         );
         let result = self.transport.exec(

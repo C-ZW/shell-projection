@@ -87,6 +87,14 @@ pub struct Facts {
     pub ls_inode: Option<bool>,
     /// `date -r FILE +%s` prints the file's mtime.
     pub date_r: bool,
+    /// `head -c N` (BusyBox FEATURE_FANCY_HEAD).
+    pub head_c: bool,
+    /// `tail -c +N` (BusyBox FEATURE_FANCY_TAIL).
+    pub tail_c: bool,
+    /// `find -maxdepth N … -print0`.
+    pub find_print0: bool,
+    /// `find -maxdepth N … -exec CMD {} +`.
+    pub find_exec: bool,
     pub serial: bool,
 }
 impl Facts {
@@ -117,11 +125,16 @@ impl Facts {
         // Epoch 0 is a valid answer (initramfs, devices without a clock).
         let date_r = value("date-r:")
             .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+        let flag = |name: &str| lines.contains(&format!("flag:{name}").as_str());
         Self {
             tools,
             stat,
             ls_inode,
             date_r,
+            head_c: flag("head-c"),
+            tail_c: flag("tail-c"),
+            find_print0: flag("find-print0"),
+            find_exec: flag("find-exec"),
             serial,
         }
     }
@@ -151,8 +164,10 @@ pub const PROBE_TOOLS: &[&str] = &[
     "md5sum",
 ];
 
-/// Shell fragment appended to the device probe. Emits `tool:NAME` and
-/// `KEY:OUTPUT` lines; [`Facts::parse`] validates each output.
+/// Shell fragment appended to the device probe. Emits `tool:NAME`,
+/// `KEY:OUTPUT` and `flag:NAME` lines; [`Facts::parse`] validates each
+/// output. Options the commands rely on (`head -c`, `tail -c +N`, `find
+/// -maxdepth/-print0/-exec … +`) are tried, not assumed from the tool name.
 pub fn probe_script() -> String {
     format!(
         "for c in {}; do command -v \"$c\" >/dev/null 2>&1 && printf 'tool:%s\\n' \"$c\"; done; \
@@ -161,7 +176,12 @@ x=$(stat -c '%s %Y %Z %i %a %u %g|%y|%z' / 2>/dev/null) && printf 'stat-gnu:%s\\
 x=$(stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc' / 2>/dev/null) && printf 'stat-bsd:%s\\n' \"$x\"; fi; \
 x=$(LC_ALL=C command ls -lnid / 2>/dev/null) && printf 'ls-i:%s\\n' \"$x\"; \
 x=$(LC_ALL=C command ls -lnd / 2>/dev/null) && printf 'ls:%s\\n' \"$x\"; \
-if command -v date >/dev/null 2>&1; then x=$(date -r / +%s 2>/dev/null) && printf 'date-r:%s\\n' \"$x\"; fi; ",
+if command -v date >/dev/null 2>&1; then x=$(date -r / +%s 2>/dev/null) && printf 'date-r:%s\\n' \"$x\"; fi; \
+x=$(printf abc | head -c 2 2>/dev/null) && [ \"$x\" = ab ] && printf 'flag:head-c\\n'; \
+x=$(printf abc | tail -c +2 2>/dev/null) && [ \"$x\" = bc ] && printf 'flag:tail-c\\n'; \
+if command -v find >/dev/null 2>&1; then \
+x=$(find / -maxdepth 0 -print0 2>/dev/null | wc -c) && [ \"$((x+0))\" = 2 ] && printf 'flag:find-print0\\n'; \
+x=$(find / -maxdepth 0 -exec sh -c 'printf \"%s|\" \"$@\"' sh {{}} + 2>/dev/null) && [ \"$x\" = '/|' ] && printf 'flag:find-exec\\n'; fi; ",
         PROBE_TOOLS.join(" ")
     )
 }
@@ -409,7 +429,7 @@ pub const RULES: &[Rule] = &[
     Rule {
         key: "files.search",
         candidates: &[
-            |f, _| needs(f, &["find"], "find"),
+            |f, _| needs(f, &["find"], "find").filter(|_| f.find_print0),
             |_, _| {
                 Some(
                     Resolution::new(Strategy::ShellFallback, "glob", "sh glob walk")
@@ -422,7 +442,7 @@ pub const RULES: &[Rule] = &[
     Rule {
         key: "files.search.content",
         candidates: &[
-            |f, _| needs(f, &["find", "grep"], "find-grep"),
+            |f, _| needs(f, &["find", "grep"], "find-grep").filter(|_| f.find_exec),
             |f, _| {
                 f.has("grep").then(|| {
                     Resolution::new(
@@ -466,17 +486,23 @@ pub const RULES: &[Rule] = &[
         candidates: &[
             |f, _| needs(f, &["dd"], "dd"),
             |f, _| {
-                (f.has("tail") && f.has("head")).then(|| {
+                (f.has("tail") && f.has("head") && f.tail_c && f.head_c).then(|| {
                     Resolution::new(Strategy::ShellFallback, "tail-head", "tail -c + head -c")
                 })
             },
         ],
-        missing: |_, _| "缺少 dd，且缺少 tail 或 head".into(),
+        missing: |f, _| {
+            if f.has("tail") && f.has("head") {
+                "缺少 dd，且 tail 或 head 不支援 -c".into()
+            } else {
+                "缺少 dd，且缺少 tail 或 head".into()
+            }
+        },
     },
     Rule {
         key: "files.read",
         candidates: &[
-            |f, _| needs(f, &["head"], "head"),
+            |f, _| needs(f, &["head"], "head").filter(|_| f.head_c),
             |f, _| {
                 needs(f, &["wc", "cat"], "cat").map(|r| Resolution {
                     strategy: Strategy::ShellFallback,
@@ -489,7 +515,7 @@ pub const RULES: &[Rule] = &[
     Rule {
         key: "files.download",
         candidates: &[
-            |f, _| needs(f, &["head"], "head"),
+            |f, _| needs(f, &["head"], "head").filter(|_| f.head_c),
             |f, _| {
                 needs(f, &["cat"], "cat").map(|r| Resolution {
                     strategy: Strategy::ShellFallback,

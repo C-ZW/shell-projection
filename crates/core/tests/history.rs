@@ -6,7 +6,7 @@ use shell_projection_core::{
     operation_catalog::SourceKind::{self, Read, Write},
     operations::{ReadOperation as R, WriteOperation as W},
     store::profile_id,
-    target::{Driver, Platform},
+    target::{Driver, Platform, quote},
     transport::{CommandOutput, ExecOptions, LocalTransport, Transport, silent_events},
 };
 use std::{
@@ -1170,4 +1170,417 @@ fn restore_checks_expected_without_downloading() {
     assert_eq!(results[0]["outcome"], "deleted", "{results:?}");
     // Only history's capture of the removed content reads the file.
     assert_eq!(downloads(&log), 1);
+}
+
+/// Local transport that runs a test hook immediately before each command, so
+/// a test can change the device between a check and the mutation it guards.
+type Hook = Arc<std::sync::Mutex<Option<Box<dyn FnMut(&str) + Send>>>>;
+struct Hooked {
+    local: LocalTransport,
+    hook: Hook,
+}
+impl Transport for Hooked {
+    fn exec(
+        &self,
+        command: &str,
+        options: ExecOptions,
+    ) -> shell_projection_core::Result<CommandOutput> {
+        if let Some(hook) = self.hook.lock().unwrap().as_mut() {
+            hook(command);
+        }
+        self.local.exec(command, options)
+    }
+    fn connected(&self) -> bool {
+        self.local.connected()
+    }
+    fn disconnect(&self) {
+        self.local.disconnect()
+    }
+}
+fn hooked(f: &Fixture) -> (Arc<Driver>, Hook) {
+    let hook: Hook = Default::default();
+    let d = Driver::new(
+        Arc::new(Hooked {
+            local: LocalTransport::new(silent_events()),
+            hook: hook.clone(),
+        }),
+        Platform::Mac,
+        "local",
+    )
+    .unwrap();
+    d.read.invoke(R::Info, Value::Null).unwrap();
+    history::attach(&d, f.history.clone(), &f.device, &json!({"type":"local"})).unwrap();
+    (Arc::new(d), hook)
+}
+fn mode(path: &str) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// A directory captured by a snapshot that is a symbolic link now must not
+/// lead a restore outside the snapshot root (C1).
+#[test]
+fn snapshot_restore_does_not_write_through_a_parent_that_became_a_symlink() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let etc = f.root.join("etc");
+    fs::create_dir_all(etc.join("sub")).unwrap();
+    fs::write(etc.join("sub/settings"), "captured\n").unwrap();
+    fs::write(etc.join("sub/blob"), [0u8, 1, 2]).unwrap();
+    fs::write(etc.join("sub/only-here"), "new\n").unwrap();
+    let snapshot = snapshot_of(&f, &d, &etc);
+    assert_eq!(snapshot["files"], 3, "{snapshot}");
+    let outside = f.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("settings"), "outside\n").unwrap();
+    fs::write(outside.join("blob"), [9u8, 9]).unwrap();
+    fs::remove_dir_all(etc.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside, etc.join("sub")).unwrap();
+    let results = restore(&f, &d, json!({"snapshot":snapshot["id"]}));
+    assert_eq!(results.len(), 3);
+    for result in &results {
+        assert_eq!(result["outcome"], "failed", "{results:?}");
+        assert_eq!(result["error"]["code"], "CONFLICT", "{results:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(outside.join("settings")).unwrap(),
+        "outside\n"
+    );
+    assert_eq!(fs::read(outside.join("blob")).unwrap(), [9u8, 9]);
+    assert!(!outside.join("only-here").exists());
+}
+
+/// A restore whose undo copy cannot be stored on the PC is refused before it
+/// writes, instead of overwriting the only copy and reporting success (C3).
+#[test]
+fn restore_is_refused_when_the_undo_copy_cannot_be_stored() {
+    let f = fixture(HistoryConfig {
+        max_file_bytes: 16,
+        ..Default::default()
+    });
+    let d = f.connect();
+    let path = f.path("config");
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"old\n"}))
+        .unwrap();
+    let created = f.versions(&path)[0].clone();
+    assert_eq!(created["state"], "present");
+
+    // The store cannot write manifests (read-only versions directory).
+    fs::write(&path, "only copy\n").unwrap();
+    let versions = f.app.join("history").join(&f.device).join("versions");
+    fs::set_permissions(&versions, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = history::dispatch(
+        &f.history,
+        Write,
+        "history.restore",
+        Some(&f.device),
+        Some(&d),
+        json!({"version":created["id"]}),
+    );
+    fs::set_permissions(&versions, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = result.unwrap();
+    let entry = &result["results"][0];
+    assert_eq!(entry["outcome"], "failed", "{result}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "only copy\n");
+
+    // The current content is larger than maxFileBytes: it would not be stored.
+    fs::write(&path, "x".repeat(40)).unwrap();
+    let results = restore(&f, &d, json!({"version":created["id"]}));
+    assert_eq!(results[0]["outcome"], "failed", "{results:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x".repeat(40));
+}
+
+/// A create or install that failed because the path existed must not leave
+/// an "absent" before state that a restore would turn into a deletion (C6).
+#[test]
+fn rejected_create_or_install_records_no_restorable_absent_state() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let path = f.path("existing");
+    fs::write(&path, "precious\n").unwrap();
+    assert!(
+        d.write
+            .invoke(W::Create, json!({"path":path,"content":"dup"}))
+            .is_err()
+    );
+    let failed = f.versions(&path)[0].clone();
+    assert_eq!(failed["outcome"], "failed");
+    assert_ne!(failed["state"], "absent", "{failed}");
+    let results = restore(&f, &d, json!({"version":failed["id"]}));
+    assert_eq!(results[0]["outcome"], "failed", "{results:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "precious\n");
+
+    let staged = f.path("staged");
+    fs::write(&staged, "new").unwrap();
+    let target = f.path("installed");
+    fs::write(&target, "keep\n").unwrap();
+    let refused = d
+        .write
+        .invoke(
+            W::Install,
+            json!({"from":staged,"to":target,"expected":null}),
+        )
+        .unwrap_err();
+    assert!(refused.starts_with("CONFLICT"), "{refused}");
+    let failed = f.versions(&target)[0].clone();
+    assert_eq!(failed["outcome"], "failed");
+    assert_ne!(failed["state"], "absent", "{failed}");
+
+    // Manifests written before this fix still say "absent": never delete.
+    let manifest = f
+        .app
+        .join("history")
+        .join(&f.device)
+        .join("versions")
+        .join(format!("{}.json", failed["id"].as_str().unwrap()));
+    let mut old: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    old["state"] = json!("absent");
+    old.as_object_mut().unwrap().remove("reason");
+    fs::write(&manifest, serde_json::to_vec(&old).unwrap()).unwrap();
+    let results = restore(&f, &d, json!({"version":failed["id"]}));
+    assert_eq!(results[0]["outcome"], "failed", "{results:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+}
+
+/// The precondition of a restore is re-tested inside the device command that
+/// deletes or installs, so a change landing just before it is not lost (C2).
+#[test]
+fn restore_rechecks_its_precondition_in_the_mutating_command() {
+    let f = fixture(HistoryConfig::default());
+    let (d, hook) = hooked(&f);
+    // Deleting a file whose recorded state is absent.
+    let path = f.path("added");
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"v1\n"}))
+        .unwrap();
+    let absent = f.versions(&path)[1].clone();
+    assert_eq!(absent["state"], "absent");
+    let rm = format!("rm {}", quote(&path));
+    let competing = path.clone();
+    *hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+        if command.contains(&rm) {
+            fs::write(&competing, "v2 competing\n").unwrap();
+        }
+    }));
+    let results = restore(
+        &f,
+        &d,
+        json!({"version":absent["id"],"expected":{(path.clone()):history::sha256(b"v1\n")}}),
+    );
+    *hook.lock().unwrap() = None;
+    assert_eq!(results[0]["outcome"], "failed", "{results:?}");
+    assert_eq!(results[0]["error"]["code"], "CONFLICT", "{results:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "v2 competing\n");
+
+    // Installing binary content over a path that was absent when checked.
+    let bin = f.path("firmware");
+    fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
+    d.write
+        .invoke(W::Remove, json!({"path":bin,"directory":false}))
+        .unwrap();
+    let present = f.versions(&bin)[1].clone();
+    assert_eq!(present["state"], "present");
+    let target = quote(&bin);
+    let competing = bin.clone();
+    *hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+        if command.contains("mv -f") && command.contains(&target) {
+            fs::write(&competing, "competing\n").unwrap();
+        }
+    }));
+    let results = restore(&f, &d, json!({"version":present["id"]}));
+    *hook.lock().unwrap() = None;
+    assert_eq!(results[0]["outcome"], "failed", "{results:?}");
+    assert_eq!(results[0]["error"]["code"], "CONFLICT", "{results:?}");
+    assert_eq!(fs::read_to_string(&bin).unwrap(), "competing\n");
+    assert!(!fs::read_dir(&f.root).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".shell-projection")
+    }));
+}
+
+/// Undoing a text restore puts back the previous permissions too (C4).
+#[test]
+fn undoing_a_text_restore_restores_the_previous_mode() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let path = f.path("token");
+    fs::write(&path, "public\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    d.write
+        .invoke(W::Remove, json!({"path":path,"directory":false}))
+        .unwrap();
+    let public = f.versions(&path)[1].clone();
+    assert_eq!(public["mode"], "644");
+    fs::write(&path, "private\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let results = restore(&f, &d, json!({"version":public["id"]}));
+    assert_eq!(results[0]["outcome"], "restored", "{results:?}");
+    assert_eq!(mode(&path), 0o644);
+    let undo = restore(&f, &d, json!({"version":results[0]["before"]}));
+    assert_eq!(undo[0]["outcome"], "restored", "{undo:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "private\n");
+    assert_eq!(mode(&path), 0o600);
+}
+
+/// Paths a snapshot did not cover (skipped, outside its roots, or not seen by
+/// a truncated snapshot) are unknown in a diff, never added or removed (A5).
+#[test]
+fn diff_reports_paths_a_snapshot_did_not_cover_as_unknown() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let etc = f.root.join("etc");
+    fs::create_dir(&etc).unwrap();
+    fs::write(etc.join("a"), "a\n").unwrap();
+    let secret = etc.join("secret");
+    fs::write(&secret, "s\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    let s1 = snapshot_of(&f, &d, &etc);
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(s1["skipped"][0]["path"], secret.to_str().unwrap(), "{s1}");
+    let s2 = snapshot_of(&f, &d, &etc);
+    let other = f.root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("x"), "x\n").unwrap();
+    let s3 = snapshot_of(&f, &d, &other);
+    let status = |diff: &Value, path: &Path| -> String {
+        diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == path.to_str().unwrap())
+            .unwrap_or_else(|| panic!("{path:?} missing from {diff}"))["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pc_diff = |from: &Value, to: &Value| {
+        f.call(
+            Read,
+            "history.diff",
+            None,
+            json!({"from":{"snapshot":from["id"]},"to":{"snapshot":to["id"]}}),
+        )
+    };
+    for (from, to) in [(&s1, &s2), (&s2, &s1)] {
+        let diff = pc_diff(from, to);
+        assert_eq!(status(&diff, &secret), "unknown", "{diff}");
+    }
+    for (from, to) in [(&s2, &s3), (&s3, &s2)] {
+        let diff = pc_diff(from, to);
+        assert_eq!(status(&diff, &other.join("x")), "unknown", "{diff}");
+        assert_eq!(status(&diff, &etc.join("a")), "unknown", "{diff}");
+    }
+    // A filter outside the snapshot roots against the device.
+    let diff = f.call(
+        Read,
+        "history.diff",
+        Some(&d),
+        json!({"from":{"snapshot":s2["id"]},"to":{"current":true},"paths":[other.join("x").to_str().unwrap()]}),
+    );
+    assert_eq!(status(&diff, &other.join("x")), "unknown", "{diff}");
+    assert!(diff["added"].as_array().unwrap().is_empty(), "{diff}");
+    // A truncated snapshot cannot tell that a file is new.
+    let truncated = f.call(
+        Write,
+        "history.snapshot.create",
+        Some(&d),
+        json!({"roots":[etc.to_str().unwrap()],"maxFiles":1}),
+    );
+    assert_eq!(truncated["truncated"], true, "{truncated}");
+    fs::write(etc.join("zzz"), "later\n").unwrap();
+    let diff = f.call(
+        Read,
+        "history.diff",
+        Some(&d),
+        json!({"from":{"snapshot":truncated["id"]},"to":{"current":true}}),
+    );
+    assert_eq!(status(&diff, &etc.join("zzz")), "unknown", "{diff}");
+    assert!(diff["added"].as_array().unwrap().is_empty(), "{diff}");
+}
+
+/// Binary restores need files.append and files.install, so discovery must
+/// say so (A6).
+#[test]
+fn restore_capability_requires_append_and_install() {
+    for missing in ["files.append", "files.install"] {
+        let mut caps = json!({"operations":{}});
+        for op in [
+            "files.stat",
+            "files.list",
+            "files.download",
+            "files.write",
+            "files.create",
+            "files.remove",
+            "files.chmod",
+            "files.append",
+            "files.install",
+        ] {
+            caps["operations"][op] = json!({"supported": op != missing});
+        }
+        let operations = history::operations(Some(&caps));
+        let restore = operations
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["descriptor"]["operation"] == "history.restore")
+            .unwrap();
+        assert_eq!(restore["capability"]["supported"], false, "{missing}");
+    }
+}
+
+/// A failed mode fix on a binary restore is reported like a text restore:
+/// the content is in place, the mode is not (A6).
+#[test]
+fn binary_restore_with_a_failed_mode_fix_is_partial() {
+    let f = fixture(HistoryConfig::default());
+    let (d, _, fail) = scripted(&f);
+    let path = f.path("tool.bin");
+    fs::write(&path, [0u8, 7, 7]).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o751)).unwrap();
+    d.write
+        .invoke(W::Remove, json!({"path":path,"directory":false}))
+        .unwrap();
+    let before = f.versions(&path)[1].clone();
+    assert_eq!(before["mode"], "751");
+    *fail.lock().unwrap() = Some("chmod ");
+    let results = restore(&f, &d, json!({"version":before["id"]}));
+    *fail.lock().unwrap() = None;
+    assert_eq!(results[0]["outcome"], "partial", "{results:?}");
+    assert!(results[0]["error"]["message"].as_str().is_some());
+    assert_eq!(fs::read(&path).unwrap(), [0u8, 7, 7]);
+    let actual = format!("{:o}", mode(&path));
+    assert_ne!(actual, "751");
+    assert_eq!(f.versions(&path)[0]["mode"], actual);
+}
+
+/// Detaching history while a restore runs stops the restore's remaining
+/// writes instead of letting them run unrecorded (A2, core side).
+#[test]
+fn restore_stops_writing_when_recording_is_detached_mid_way() {
+    let f = fixture(HistoryConfig::default());
+    let (d, hook) = hooked(&f);
+    let etc = f.root.join("etc");
+    fs::create_dir(&etc).unwrap();
+    fs::write(etc.join("a"), "1\n").unwrap();
+    fs::write(etc.join("b"), "1\n").unwrap();
+    let snapshot = snapshot_of(&f, &d, &etc);
+    fs::write(etc.join("a"), "2\n").unwrap();
+    fs::write(etc.join("b"), "2\n").unwrap();
+    let b = quote(etc.join("b").to_str().unwrap());
+    let weak = Arc::downgrade(&d);
+    *hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+        if command.contains(&b)
+            && let Some(d) = weak.upgrade()
+        {
+            d.write.set_interceptor(None);
+        }
+    }));
+    let results = restore(&f, &d, json!({"snapshot":snapshot["id"]}));
+    *hook.lock().unwrap() = None;
+    assert_eq!(results[0]["outcome"], "restored", "{results:?}");
+    assert!(results[0]["before"].is_string(), "{results:?}");
+    assert_eq!(results[1]["outcome"], "failed", "{results:?}");
+    assert_eq!(fs::read_to_string(etc.join("b")).unwrap(), "2\n");
 }
