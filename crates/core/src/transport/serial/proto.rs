@@ -857,15 +857,22 @@ impl Proto {
     /// lands in that window. Hence:
     ///
     /// - nothing is typed once a restart is visible on the console;
-    /// - after `IDLE` without output, and before every resync probe, a line
-    ///   is typed only once the target answered `PING`;
+    /// - after `IDLE` without output, a line is typed only once the target
+    ///   answered `PING`;
     /// - what the host side still queues after `STALL` is discarded;
     /// - after the target was found not reading, nothing is typed until it
     ///   prints something or `MUTE` has passed.
     ///
-    /// A shell that dies in the middle of a request can still be left with
-    /// the rest of that piece.
+    /// Not covered: a shell that dies while a request is in flight. The rest
+    /// of the current piece, and the resync that follows the missing reply
+    /// (preludes and probes, no ping: a program reading the console answers
+    /// nothing until a prelude interrupts it), still reach the console.
     fn send(&mut self, text: &str) -> Result<(), Fail> {
+        self.send_as(text, true)
+    }
+
+    /// `send`; `may_ping: false` for resync probes (see above).
+    fn send_as(&mut self, text: &str, may_ping: bool) -> Result<(), Fail> {
         self.check_live()?;
         // Output already waiting may be old (the prompt printed after the
         // last reply), so it does not count as a sign of life here.
@@ -879,7 +886,7 @@ impl Proto {
             return Err(Fail::Console(E_REBOOTED.into()));
         }
         let typed = text.bytes().next().is_some_and(|b| b >= 0x20);
-        if typed && idle && self.pings {
+        if may_ping && typed && idle && self.pings {
             self.ping()?;
         }
         if self.trace {
@@ -917,7 +924,8 @@ impl Proto {
     }
 
     /// Types `PING` and reads for at most `wait` until the answer: one that
-    /// ends in the learned prompt, or (before one is known) any byte.
+    /// holds the learned prompt or ends in the continuation prompt, or
+    /// (before a prompt is known) any byte.
     fn pinged(&mut self, wait: Duration) -> Result<bool, Fail> {
         if self.trace {
             eprintln!("serial> {:?} (ping)", String::from_utf8_lossy(PING));
@@ -946,8 +954,12 @@ impl Proto {
                 .map_err(|e| Fail::Link(e.to_string()))?;
             self.absorb(&buf[..n]);
             answer.extend_from_slice(&buf[..n]);
+            // A line left open by noise answers with the continuation
+            // prompt (PS2, "> ") instead.
             let done = match &self.prompt {
-                Some(p) => answer.windows(p.len()).any(|w| w == p.as_slice()),
+                Some(p) => {
+                    answer.windows(p.len()).any(|w| w == p.as_slice()) || answer.ends_with(b"> ")
+                }
                 None => !answer.is_empty(),
             };
             if done {
@@ -1157,13 +1169,6 @@ impl Proto {
             self.send(prelude)?;
             std::thread::sleep(Duration::from_millis(60));
         }
-        // The probe line only once the target answered `PING`: a shell that
-        // died must not be left with it (see `send`). No answer is not
-        // final here, since a program reading the console with echo off
-        // answers nothing until a later prelude interrupts it.
-        if self.pings && !self.pinged(self.reply_timeout(PING.len(), 64))? {
-            return Ok(None);
-        }
         let tag = self.tag();
         // The marker is sent twice: the reply has no checksum, and a marker
         // altered by line noise must not pass for a different shell.
@@ -1171,7 +1176,7 @@ impl Proto {
             r"printf \\036P%s:%s:%s\\037 {tag} ${{_spd:--}} ${{_spd:--}};{}",
             "\r"
         );
-        self.send(&line)?;
+        self.send_as(&line, false)?;
         let deadline = Instant::now() + self.reply_timeout(line.len() + prelude.len(), 340);
         Ok(
             match self.wait_frame(deadline, true, |f| {
@@ -1371,6 +1376,12 @@ impl Proto {
         if booting {
             return Err(Fail::Soft(E_BOOTING.into()));
         }
+        // The console must be read before anything longer than `PING` is
+        // typed (see `send`); any answer counts (no prompt is known yet).
+        if self.mute.is_some_and(|t| t.elapsed() < MUTE) {
+            return Err(Fail::Console(E_NOT_READING.into()));
+        }
+        self.ping()?;
         if self.resync()?.is_none() {
             return Err(Fail::Soft(E_SYNC.into()));
         }
