@@ -161,25 +161,34 @@ impl Writer {
         }
         Ok(self.open.get_mut(id).expect("inserted"))
     }
-    fn write(&mut self, id: &str, bytes: &[u8]) -> std::io::Result<()> {
-        let cap = self.cap;
+    /// A chunk larger than the cap is split across rotations, so no file ever
+    /// exceeds it (only the last two cap-sized pieces of such a chunk remain).
+    fn write(&mut self, id: &str, mut bytes: &[u8]) -> std::io::Result<()> {
+        let cap = self.cap.max(1);
         let dir = self.dir.clone();
-        let needs_rotate = {
+        loop {
+            let needs_rotate = {
+                let e = self.entry(id)?;
+                e.size > 0 && e.size + bytes.len() as u64 > cap
+            };
+            if needs_rotate {
+                self.open.remove(id);
+                let path = log_path(&dir, id);
+                fs::rename(&path, dir.join(format!("{id}.log.1")))?;
+            }
             let e = self.entry(id)?;
-            e.size > 0 && e.size + bytes.len() as u64 > cap
-        };
-        if needs_rotate {
-            self.open.remove(id);
-            let path = log_path(&dir, id);
-            fs::rename(&path, dir.join(format!("{id}.log.1")))?;
+            let room = usize::try_from(cap.saturating_sub(e.size)).unwrap_or(usize::MAX);
+            let (piece, rest) = bytes.split_at(bytes.len().min(room));
+            e.file.write_all(piece)?;
+            e.size += piece.len() as u64;
+            if let Some(last) = piece.last() {
+                e.ends_newline = *last == b'\n';
+            }
+            if rest.is_empty() {
+                return Ok(());
+            }
+            bytes = rest;
         }
-        let e = self.entry(id)?;
-        e.file.write_all(bytes)?;
-        e.size += bytes.len() as u64;
-        if let Some(last) = bytes.last() {
-            e.ends_newline = *last == b'\n';
-        }
-        Ok(())
     }
     fn report_drops(&mut self, id: &str) {
         let n = self.dropped.swap(0, Ordering::Relaxed);
@@ -526,6 +535,25 @@ mod tests {
         assert!(cur <= 200 && old <= 200 && cur > 0 && old > 0);
         assert!(!dir.join(format!("{ID}.log.2")).exists());
         assert!(read(&dir, &format!("{ID}.log")).contains("line number 19"));
+    }
+
+    /// One append whose timestamps expand it past the cap (220,000 `x\n` lines
+    /// are 440,000 bytes received but about 5.5 MB stamped) never makes a file
+    /// larger than the cap.
+    #[test]
+    fn one_oversized_chunk_stays_within_the_cap() {
+        let dir = tmp("oversized").join("serial-logs");
+        let log = ConsoleLog::new(dir.clone(), MAX_LOG_BYTES, |_| {});
+        log.append(ID, "first\n");
+        log.append(ID, &"x\n".repeat(220_000));
+        log.append(ID, "last\n");
+        log.sync();
+        for name in [format!("{ID}.log"), format!("{ID}.log.1")] {
+            let size = fs::metadata(dir.join(&name)).unwrap().len();
+            assert!(size <= MAX_LOG_BYTES, "{name} is {size} bytes");
+        }
+        assert!(!dir.join(format!("{ID}.log.2")).exists());
+        assert!(read(&dir, &format!("{ID}.log")).ends_with("] last\n"));
     }
 
     #[test]
