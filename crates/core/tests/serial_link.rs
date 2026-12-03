@@ -2066,7 +2066,9 @@ fn output_copy_on_full_staging(profile: Profile) {
         .unwrap();
     assert_eq!(out.stdout, b"still-here\n");
     // With space again, the same commands return all of their output.
-    fs::remove_file(filler).unwrap();
+    for file in &filler {
+        fs::remove_file(file).unwrap();
+    }
     let out = r
         .transport
         .exec(&commands[0], ExecOptions::default())
