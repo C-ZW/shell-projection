@@ -39,6 +39,9 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     await fs.mkdir('artifacts', { recursive: true });
     await fs.writeFile('artifacts/device-smoke.json', JSON.stringify(result, null, 2));
     if (code !== 0 || !result.ok) throw new Error(result.error || 'Device test failed');
+    // History is recorded in the isolated profile, not the real application data directory.
+    const stored = await fs.readdir(path.join(root, 'profile', 'history'));
+    if (!stored.some(name => name.startsWith('profile-'))) throw new Error('Desktop history was not stored in the smoke profile');
     const a = docker('exec', containers[0], 'cat', '/home/fixture/Desktop/device.txt');
     const b = docker('exec', containers[1], 'cat', '/home/fixture/Desktop/device.txt');
     if (a !== 'A edited' || b !== 'B original') throw new Error(`Write isolation failed: ${a} / ${b}`);

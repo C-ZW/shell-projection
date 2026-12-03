@@ -4,6 +4,7 @@ mod custom_apps;
 mod devices;
 mod external_editor;
 mod file_jobs;
+mod history;
 mod html_apps;
 mod locale;
 mod preferences;
@@ -35,6 +36,7 @@ struct Session {
 }
 struct DesktopState {
     console_log: console_log::ConsoleLog,
+    history: history::DesktopHistory,
     locale: locale::Locale,
     external_editor: Mutex<external_editor::Store>,
     html_apps: shell_projection_core::html_apps::Store,
@@ -313,6 +315,7 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         generation,
         writes: Mutex::new(()),
     });
+    history::attach_session(app, &current);
     state
         .sessions
         .lock()
@@ -354,6 +357,9 @@ fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Val
     }
     if command.starts_with("preferences-") {
         return preferences::dispatch(app, command, payload);
+    }
+    if command.starts_with("history-") {
+        return history::dispatch(app, command, payload);
     }
     if command.starts_with("device-job-")
         || matches!(command, "device-pick-files" | "device-pick-folder")
@@ -452,7 +458,9 @@ fn dispatch_session(
         if !valid_session(app, current) {
             return Err("連線已變更，請重新操作".into());
         }
-        return current.driver.write.invoke(op, payload);
+        let result = current.driver.write.invoke(op, payload)?;
+        history::notify_warning(app, current, &result);
+        return Ok(result);
     }
     match command {
         "serial-probe" => {
@@ -761,8 +769,24 @@ fn main() {
                     Ordering::Relaxed,
                 );
             }
+            let history_enabled = preferences::Preferences::new(&directory)
+                .read()
+                .map(|prefs| prefs["historyRecording"].as_bool().unwrap_or(true))
+                .unwrap_or(true);
+            #[cfg(debug_assertions)]
+            let history_smoke = smoke.is_some();
+            #[cfg(not(debug_assertions))]
+            let history_smoke = false;
             app.manage(DesktopState {
                 console_log,
+                history: history::DesktopHistory::new(
+                    history::history_directory(
+                        &directory,
+                        std::env::var_os("SHELL_PROJECTION_APP_DIR"),
+                        history_smoke,
+                    ),
+                    history_enabled,
+                ),
                 locale: locale::Locale::default(),
                 external_editor: Mutex::new(external_editor::Store::new(&directory)),
                 html_apps: shell_projection_core::html_apps::Store(
@@ -822,7 +846,7 @@ fn main() {
                     && !root.join("demo-mode").exists()
                 {
                     let script = format!(
-                        "window.__smokeRoot = {}; window.__smokeWebUrl = {}; window.__smokeI18nIsolationProbe = {};\n{}\n{}",
+                        "window.__smokeRoot = {}; window.__smokeWebUrl = {}; window.__smokeI18nIsolationProbe = {};\n{}\n{}\n{}",
                         serde_json::to_string(&root.to_string_lossy()).unwrap(),
                         serde_json::to_string(
                             &std::fs::read_to_string(root.join("web-url.txt")).unwrap_or_default()
@@ -830,6 +854,7 @@ fn main() {
                         .unwrap(),
                         root.join("i18n-isolation-probe").exists(),
                         include_str!("smoke_html.js"),
+                        include_str!("smoke_history.js"),
                         if root.join("i18n-mode").exists() {
                             include_str!("smoke_i18n.js")
                         } else if root.join("html-agent.json").exists() {

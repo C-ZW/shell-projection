@@ -26,7 +26,7 @@ The current scope is a single-user application with declarative custom apps and 
 - **Web apps:** turn a URL into a desktop entry that opens in a native WebView window.
 - **Custom apps:** define forms, tables, lists, buttons, and command-backed views in JSON, with separate targets for read and write operations.
 - **Session-folder search:** target-side `find` and `grep`, scoped to one session and the selected folder.
-- **File history and snapshots:** the PC keeps previous and new content of files changed through MCP sessions, explicit snapshots of directory trees such as `/etc/config`, diffs, and undoable restores. See [file history](docs/history.md).
+- **File history and snapshots:** the PC keeps previous and new content of files changed through the desktop (editor saves, create, delete, rename) and MCP sessions, explicit snapshots of directory trees such as `/etc/config`, diffs, and undoable restores. The desktop has a **History** window for a file (also for deleted files) and a **Snapshots** window; recording can be turned off. See [file history](docs/history.md).
 - **Shared API and MCP:** explicit operation capabilities, versioned session requests, structured unsupported-operation errors, and a standalone local stdio MCP adapter.
 
 ## Demo videos
@@ -119,6 +119,8 @@ Each device has its own file-manager, editor, command, process, and terminal win
 | Disconnect from a device window | Disconnect only that device; retain editor text and mark snapshots offline |
 | Reconnect | Keep windows bound to the same profile and reject requests from the previous session |
 | Quit the main desktop | Close every device connection after the exit confirmation and settings flush |
+
+File history and snapshots: every device write made in the desktop is recorded on the PC. In the editor or the file manager, choose **History** to see a file's versions (time, operation, size, before/after), compare one with the device content, and restore it after a confirmation. In the file manager's **History** window, the *Deleted files* filter lists files that were removed so they can be brought back. **Device Menu → Snapshots** creates a snapshot of a folder, compares it with the device (added, removed and changed files), and restores the files you tick. History is readable while the device is offline; comparing and restoring need a connection. Turn **Record file history** off in either window to stop recording (restores need recording on so they stay undoable). See [file history](docs/history.md).
 
 Choose **Settings → Interface language** for English or 繁體中文. Switching closes tool windows and reloads the desktop while device connections and background file jobs continue. Save open edits first; switching is blocked while edits are unsaved or an interactive operation is pending. Language is remembered in the desktop WebView’s local storage. User-authored app content, file contents, device names, and command output are not translated. See [language behavior](docs/localization.md).
 
