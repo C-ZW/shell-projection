@@ -54,6 +54,8 @@ const STAGING_PREFIX: &str = ".shell-projection-serial-";
 const CANDIDATES: &str = "${TMPDIR:-/tmp} /tmp /var/tmp /run /dev/shm $HOME /";
 
 pub(super) const E_SYNC: &str = "Serial 無法與 Target shell 同步，請確認已登入 shell";
+pub(super) const E_BOOTING: &str =
+    "Target 正在開機，未送出任何輸入；請等開機完成並登入 shell 後再啟用 Serial GUI";
 pub(super) const E_NO_CODEC: &str = "Target 缺少 base64、od 或 hexdump，無法啟用 Serial GUI 模式";
 pub(super) const E_NO_TOOLS: &str =
     "Target 缺少 Serial 傳輸必要工具（printf、cat 或 dd、rm、mv、mkdir）";
@@ -79,6 +81,8 @@ pub(super) const E_REBOOTED: &str =
 /// Staging write failure (full disk, quota, read-only): formatted with the
 /// directory and free space.
 pub(super) const E_STAGING_FULL: &str = "Target 暫存目錄無法寫入（空間不足？）";
+/// The run id could not be recorded in the high-water file: nothing ran.
+pub(super) const E_ID_WRITE: &str = "Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用";
 
 pub(super) enum Fail {
     /// The byte link failed: disconnect.
@@ -114,6 +118,18 @@ const BOOT_EVIDENCE: [&str; 9] = [
     "reboot: Restarting system",
     "Restarting system.",
 ];
+/// The subset of [`BOOT_EVIDENCE`] printed while the device is restarting
+/// (bootloader or kernel), before any shell or login prompt exists. Input
+/// then lands in a bootloader ("Hit any key to stop autoboot") or an early
+/// boot prompt, so the transport must not type probes into it.
+const BOOT_IN_PROGRESS: [&str; 6] = [
+    "Booting Linux",
+    "Linux version ",
+    "U-Boot ",
+    "[    0.000000]",
+    "reboot: Restarting system",
+    "Restarting system.",
+];
 const SEEN_MAX: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -135,78 +151,23 @@ impl DigestTool {
         match self {
             Self::Cksum => posix_cksum(data).to_string(),
             Self::Sha256 => format!("{:x}", Sha256::digest(data)),
-            Self::Md5 => md5(data).iter().map(|b| format!("{b:02x}")).collect(),
+            Self::Md5 => format!("{:x}", md5::Md5::digest(data)),
         }
     }
 }
 
-/// POSIX `cksum` CRC (polynomial 0x04C11DB7, length appended, complemented).
+/// POSIX `cksum`: CRC-32/CKSUM (crc-catalog) over the data followed by its
+/// length in octets, least significant first, without leading zero octets.
 pub fn posix_cksum(data: &[u8]) -> u32 {
-    fn step(crc: u32, byte: u8) -> u32 {
-        let mut c = crc ^ ((byte as u32) << 24);
-        for _ in 0..8 {
-            c = if c & 0x8000_0000 != 0 {
-                (c << 1) ^ 0x04C1_1DB7
-            } else {
-                c << 1
-            };
-        }
-        c
-    }
-    let mut crc = data.iter().fold(0u32, |c, b| step(c, *b));
+    const CKSUM: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_CKSUM);
+    let mut digest = CKSUM.digest();
+    digest.update(data);
     let mut n = data.len() as u64;
     while n > 0 {
-        crc = step(crc, (n & 0xff) as u8);
+        digest.update(&[(n & 0xff) as u8]);
         n >>= 8;
     }
-    !crc
-}
-
-/// RFC 1321 MD5 (only to match a target's `md5sum`; not used for security).
-pub fn md5(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    let k: Vec<u32> = (0..64)
-        .map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32)
-        .collect();
-    let mut state: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
-    for block in msg.chunks(64) {
-        let m: Vec<u32> = block
-            .chunks(4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-            .collect();
-        let [mut a, mut b, mut c, mut d] = state;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let f = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(f.rotate_left(S[i]));
-        }
-        for (s, v) in state.iter_mut().zip([a, b, c, d]) {
-            *s = s.wrapping_add(v);
-        }
-    }
-    let mut out = [0u8; 16];
-    for (i, s) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
-    }
-    out
+    digest.finalize()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -528,6 +489,15 @@ fn parse_status(sid: &str, caps: &Caps, xid: u64, f: &Frame) -> Option<Result<Ru
     })
 }
 
+/// Shell condition that records `xid` as the high-water mark: written to a
+/// temporary file, renamed over `h` (a failed write never truncates `h`) and
+/// read back. True only if `h` now holds exactly `xid`.
+fn record_id(xid: u64) -> String {
+    format!(
+        "{{ echo {xid} >${{_spd:?}}/h.n && mv -f ${{_spd}}/h.n ${{_spd}}/h && v= && read v <${{_spd}}/h && [ \"$v\" = {xid} ]; }} 2>/dev/null"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_inner(
     caps: &Caps,
@@ -616,8 +586,12 @@ fn run_inner(
     // files cannot even be created (full staging), the status is `f` and the
     // script does not run. The subshell dies with the script on Ctrl-C (a
     // timeout), so an interrupted run leaves no status: "started".
+    // At most once: the run id must be in `h` (written aside, renamed over
+    // it, read back) before anything starts. A failed write (full disk)
+    // leaves the old `h` intact and reports `Z`: nothing ran.
     s += &format!(
-        "if [ \"${{h:-0}}\" -lt {xid} ]; then\nif {check}; then\necho {xid} >${{_spd}}/h\n: >$x.b\nprintf '\\036B%s\\037' {tag}\n(\nif : >$x.p && : >$x.q; then\nsh $x.s <{stdin} >$x.p 2>$x.q\necho $? >$x.t\n{} >$x.o\n{} >$x.e\nelse\necho f >$x.t\nfi\nrm -f $x.p $x.q\nmv $x.t $x.r\n) 2>/dev/null\nelse\nprintf '\\036E%s\\037' {tag}\nfi\nfi\n",
+        "if [ \"${{h:-0}}\" -lt {xid} ]; then\nif {check}; then\nif {}; then\n: >$x.b\nprintf '\\036B%s\\037' {tag}\n(\nif : >$x.p && : >$x.q; then\nsh $x.s <{stdin} >$x.p 2>$x.q\necho $? >$x.t\n{} >$x.o\n{} >$x.e\nelse\necho f >$x.t\nfi\nrm -f $x.p $x.q\nmv $x.t $x.r\n) 2>/dev/null\nelse\nrm -f ${{_spd}}/h.n 2>/dev/null\nprintf '\\036Z%s\\037' {tag}\nfi\nelse\nprintf '\\036E%s\\037' {tag}\nfi\nfi\n",
+        record_id(xid),
         bound("$x.p"),
         bound("$x.q")
     );
@@ -882,14 +856,15 @@ impl Proto {
         let mut buf = [0u8; 4096];
         let end = Instant::now() + quiet * 4;
         while Instant::now() < end {
-            if self
+            let n = self
                 .link
                 .read(&mut buf, quiet)
-                .map_err(|e| Fail::Link(e.to_string()))?
-                == 0
-            {
+                .map_err(|e| Fail::Link(e.to_string()))?;
+            if n == 0 {
                 break;
             }
+            // Kept for boot detection; callers clear `seen` as needed.
+            self.absorb(&buf[..n]);
         }
         self.rx.clear();
         Ok(())
@@ -942,6 +917,11 @@ impl Proto {
         BOOT_EVIDENCE.iter().any(|p| text.contains(p))
     }
 
+    fn booting(&self) -> bool {
+        let text = String::from_utf8_lossy(&self.seen);
+        BOOT_IN_PROGRESS.iter().any(|p| text.contains(p))
+    }
+
     /// The shell stopped answering. A boot banner or login prompt means the
     /// device rebooted or logged out: fall back to the console. Otherwise
     /// nothing can be trusted any more.
@@ -958,6 +938,12 @@ impl Proto {
     /// `$_spd` marker). A different or unset marker means the session shell
     /// was logged out or replaced: fall back to the console.
     fn recover(&mut self) -> Result<(), Fail> {
+        // A restart is under way: probing would type into the bootloader or
+        // an early boot prompt (and can stop autoboot). Write nothing more.
+        if self.booting() {
+            self.abandon();
+            return Err(Fail::Console(E_REBOOTED.into()));
+        }
         let Some(marker) = self.resync()? else {
             return Err(self.lost());
         };
@@ -1075,8 +1061,15 @@ impl Proto {
 
     pub(super) fn takeover(&mut self) -> Result<(), Fail> {
         self.ready = None;
-        self.drain(Duration::from_millis(100))?;
         self.seen.clear();
+        self.drain(Duration::from_millis(100))?;
+        // Kernel or bootloader output still arriving: typing now could stop
+        // autoboot or land in an early boot prompt.
+        let booting = self.booting();
+        self.seen.clear();
+        if booting {
+            return Err(Fail::Soft(E_BOOTING.into()));
+        }
         if self.resync()?.is_none() {
             return Err(Fail::Soft(E_SYNC.into()));
         }
@@ -1705,21 +1698,30 @@ printf '\036K%s\037' {tag}
         // A decoded block that differs may be line noise in the reply, not a
         // bad file: only two identical wrong reads condemn the file.
         let mut wrong: Option<Vec<u8>> = None;
-        while offset * BLOCK < expected.len() || (expected.is_empty() && offset == 0) {
-            let count = self
-                .block_count()
-                .min((expected.len() - offset * BLOCK).div_ceil(BLOCK))
-                .max(1);
-            let want =
-                &expected[offset * BLOCK..(offset * BLOCK + count * BLOCK).min(expected.len())];
-            match self.fetch(name, offset, count, Some(want.len()))? {
+        // Whole-file reads (base64 without dd) see any extra bytes directly;
+        // block reads end with a read just past the expected end, which must
+        // come back empty (a longer file is not a match).
+        let whole = !self.caps().dd && self.caps().down == Down::Base64;
+        let blocks = expected.len().div_ceil(BLOCK);
+        let eof_probe = !whole && expected.len().is_multiple_of(BLOCK);
+        let last = if eof_probe { blocks + 1 } else { blocks.max(1) };
+        while offset < last {
+            let start = (offset * BLOCK).min(expected.len());
+            let count = if offset >= blocks {
+                1
+            } else {
+                self.block_count().min(blocks - offset).max(1)
+            };
+            let want = &expected[start..(start + count * BLOCK).min(expected.len())];
+            // No `exact` length: a longer reply is a mismatch, not noise.
+            match self.fetch(name, offset, count, None)? {
                 Some((data, _)) if data == want => {
                     offset += count;
                     mismatches = 0;
                     failures = 0;
                     wrong = None;
                     self.pull_blocks = (self.pull_blocks * 2).min(self.max_pull_blocks);
-                    if expected.is_empty() {
+                    if whole {
                         return Ok(true);
                     }
                 }
@@ -1836,7 +1838,8 @@ printf '\036K%s\037' {tag}
     /// Makes sure a late copy of run `xid` can never start it.
     fn seal(&mut self, xid: u64) -> Result<(), Fail> {
         let line = format!(
-            r"h=0;read h 2>/dev/null <${{_spd:?}}/h;[ ${{h:-0}} -lt {xid} ]&&echo {xid} >${{_spd}}/h;{}",
+            r"h=0;read h 2>/dev/null <${{_spd:?}}/h;[ ${{h:-0}} -lt {xid} ]&&{};{}",
+            record_id(xid),
             "\r"
         );
         self.send(&line)
@@ -1990,6 +1993,12 @@ printf '\036K%s\037' {tag}
                     }
                     continue 'run;
                 }
+                if f.tag == tag && f.kind == b'Z' {
+                    // The run id could not be recorded: nothing ran.
+                    return Err(self
+                        .check_staging()?
+                        .unwrap_or_else(|| Fail::Soft(E_ID_WRITE.into())));
+                }
                 if f.tag == tag && f.kind == b'B' {
                     started = true;
                     next_query = Instant::now() + backoff;
@@ -2132,6 +2141,44 @@ fn df_available(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn md5_rfc1321_vectors() {
+        for (input, hex) in [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            (
+                "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                "57edf4a22be3c955ac49da2e2107b67a",
+            ),
+        ] {
+            assert_eq!(DigestTool::Md5.digest(input.as_bytes()), hex);
+        }
+    }
+
+    /// POSIX cksum against the system's `cksum` (POSIX on macOS and GNU),
+    /// across lengths whose octet count encodes in 0, 1, 2 and 3 bytes.
+    #[test]
+    fn posix_cksum_matches_system_cksum() {
+        // Empty input: CRC of nothing, complemented.
+        assert_eq!(posix_cksum(b""), 4_294_967_295);
+        for len in [1usize, 9, 255, 256, 4096, 70_000] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let mut child = std::process::Command::new("cksum")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), &data).unwrap();
+            drop(child.stdin.take());
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            let expected: u32 = text.split_whitespace().next().unwrap().parse().unwrap();
+            assert_eq!(posix_cksum(&data), expected, "length {len}");
+        }
+    }
 
     #[test]
     fn df_parsing() {

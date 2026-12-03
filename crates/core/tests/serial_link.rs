@@ -28,6 +28,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+type WriteHook = (fn(&[u8]) -> bool, Box<dyn FnOnce() + Send>);
+
 #[derive(Default)]
 struct Faults {
     /// Simulated line rate in baud (10 bits per byte); 0 = unthrottled.
@@ -47,6 +49,10 @@ struct Faults {
     /// kind byte, so the frame no longer parses).
     mangle_kind: AtomicU8,
     mangle_count: AtomicU32,
+    /// Resync probe lines written by the host.
+    probes: AtomicU32,
+    /// One-shot hook: runs before the first host write that `matches`.
+    on_write: Mutex<Option<WriteHook>>,
     injected: AtomicU64,
     rng: Mutex<u64>,
 }
@@ -194,6 +200,19 @@ impl SerialLink for TestLink {
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let f = self.faults.clone();
+        if data.windows(10).any(|w| w == b"036P%s:%s\\") {
+            f.probes.fetch_add(1, Ordering::SeqCst);
+        }
+        let hook = {
+            let mut slot = f.on_write.lock().unwrap();
+            match slot.as_ref() {
+                Some((matches, _)) if matches(data) => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, run)) = hook {
+            run();
+        }
         if data.starts_with(b"w=0;base64 -d>${_spd:?}/g")
             && f.drop_guarded.swap(false, Ordering::SeqCst)
         {
@@ -1196,12 +1215,26 @@ fn serial_stale_staging_cleanup_spares_live_sessions() {
     let prefix = ".shell-projection-serial-";
     // A session whose owner shell is alive, one whose owner is gone, and one
     // without a marker (just created by someone else): only the dead one goes.
-    let mut alive = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut alive = Reap(
+        Command::new("/bin/sleep")
+            .arg("300")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
     let gone_pid = gone.id();
     gone.wait().unwrap();
     for (name, owner) in [
-        ("aliveaaa", Some(alive.id())),
+        ("aliveaaa", Some(alive.0.id())),
         ("goneaaaa", Some(gone_pid)),
         ("freshaaa", None),
     ] {
@@ -1243,8 +1276,8 @@ fn serial_stale_staging_cleanup_spares_live_sessions() {
     assert_eq!(out.stdout, b"b-alive\n");
 
     // Once the owner of "alive" dies, the next takeover removes it.
-    alive.kill().unwrap();
-    alive.wait().unwrap();
+    alive.0.kill().unwrap();
+    alive.0.wait().unwrap();
     b.transport.gui_mode(false).unwrap();
     b.transport.gui_mode(true).unwrap();
     let names = staging_dirs(&dir);
@@ -1433,12 +1466,126 @@ fn serial_full_staging_area_is_reported_and_keeps_the_session() {
     assert_eq!(fs::read(&target).unwrap(), data);
 }
 
+/// Without a checksum tool, staged files are verified by reading them back.
+/// A staged file longer than intended (here: 64 bytes appended on the
+/// target right before the read-back, input length a multiple of the block
+/// size) must be rejected, not accepted as a matching prefix.
+#[test]
+fn serial_readback_rejects_a_longer_staged_file() {
+    let r = build(Opts {
+        profile: Profile::Bare,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let spd = r.dir.join(&staging_dirs(&r.dir)[0]);
+    *r.faults.on_write.lock().unwrap() = Some((
+        |data| data.starts_with(b"o=0;") && data.windows(8).any(|w| w == b".i bs=64"),
+        Box::new(move || {
+            for entry in fs::read_dir(&spd).unwrap().flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".i") {
+                    let mut file = fs::OpenOptions::new()
+                        .append(true)
+                        .open(entry.path())
+                        .unwrap();
+                    io::Write::write_all(&mut file, &[b'Z'; 64]).unwrap();
+                }
+            }
+        }),
+    ));
+    let input: Vec<u8> = (0..640u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let out = r
+        .transport
+        .exec(
+            "cat",
+            ExecOptions {
+                input: input.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        r.faults.on_write.lock().unwrap().is_none(),
+        "the read-back hook never fired"
+    );
+    assert_eq!(
+        out.stdout.len(),
+        input.len(),
+        "a longer staged file was accepted"
+    );
+    assert_eq!(out.stdout, input);
+}
+
+const E_ID_WRITE: &str = "Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用";
+
+/// The run id must be recorded in the high-water file before the command
+/// starts; if that write fails (full disk, here a read-only `h` with its
+/// temporary name blocked), the command must not run at all.
+#[test]
+fn serial_run_id_write_failure_never_runs_the_command() {
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let spd = r.dir.join(&staging_dirs(&r.dir)[0]);
+    let h = spd.join("h");
+    let before: u64 = fs::read_to_string(&h).unwrap().trim().parse().unwrap();
+    fs::set_permissions(&h, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::create_dir(spd.join("h.n")).unwrap();
+    let runs = r.dir.join("runs");
+    let command = format!("echo ran >>{}", runs.display());
+    let result = r.transport.exec(&command, ExecOptions::default());
+    let ran = fs::read_to_string(&runs).unwrap_or_default();
+    let after: u64 = fs::read_to_string(&h).unwrap().trim().parse().unwrap_or(0);
+    assert!(
+        ran.is_empty(),
+        "ran although its id was not recorded (h {before} -> {after}): {result:?}"
+    );
+    assert_eq!(after, before, "high-water mark changed or was truncated");
+    assert_eq!(result.unwrap_err(), E_ID_WRITE);
+    // Clear the obstacle: the session is still usable and runs exactly once.
+    fs::remove_dir(spd.join("h.n")).unwrap();
+    fs::set_permissions(&h, fs::Permissions::from_mode(0o644)).unwrap();
+    let out = r.transport.exec(&command, ExecOptions::default()).unwrap();
+    assert_eq!(out.code, 0);
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "ran\n");
+    let last: u64 = fs::read_to_string(&h).unwrap().trim().parse().unwrap();
+    assert!(last > before);
+}
+
 // ---- shell replaced, reboot, console round trip ----------------------------
 
 const E_SHELL_REPLACED: &str =
     "Target shell 已登出或被取代，已返回主控台模式；請重新登入後再啟用 Serial GUI";
 const E_REBOOTED: &str =
     "Target 已重新開機或回到登入提示，已返回主控台模式；請重新登入後再啟用 Serial GUI";
+const E_BOOTING: &str =
+    "Target 正在開機，未送出任何輸入；請等開機完成並登入 shell 後再啟用 Serial GUI";
+
+#[test]
+fn serial_takeover_waits_while_the_device_is_booting() {
+    let r = build(Opts {
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    // Kernel-style lines every 30 ms for about 2.4 s. The pattern is built
+    // at run time so the echoed command line does not contain it.
+    r.transport
+        .terminal_write(
+            "k='[    0.0000''00]'; i=0; while [ $i -lt 80 ]; do echo \"$k boot line $i\"; sleep 0.03; i=$((i+1)); done; echo boot-done-$((3+4))\r",
+        )
+        .unwrap();
+    assert!(r.wait_terminal("boot line 5", Duration::from_secs(5)));
+    let probes = r.faults.probes.load(Ordering::SeqCst);
+    assert_eq!(r.transport.gui_mode(true).unwrap_err(), E_BOOTING);
+    assert_eq!(r.faults.probes.load(Ordering::SeqCst), probes);
+    assert!(!r.transport.gui_active() && r.transport.connected());
+    assert!(r.wait_terminal("boot-done-7", Duration::from_secs(10)));
+    r.transport.gui_mode(true).unwrap();
+    let out = r.transport.exec("echo up", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"up\n");
+}
 
 #[test]
 fn serial_replaced_shell_returns_to_console() {
@@ -1491,17 +1638,26 @@ fn serial_reboot_during_command_returns_to_console() {
         )
     });
     std::thread::sleep(Duration::from_secs(2));
+    let probes = r.faults.probes.load(Ordering::SeqCst);
     r.replace_shell(Some(
         "\r\n[    0.000000] Booting Linux on physical CPU 0x0\r\n[    0.000000] Linux version 6.12.0 (builder@buildhost)\r\nPlease press Enter to activate this console.\r\n",
     ));
     let error = running.join().unwrap().unwrap_err();
     assert_eq!(error, E_REBOOTED);
+    // Nothing is typed into a restarting device (it could stop autoboot).
+    assert_eq!(r.faults.probes.load(Ordering::SeqCst), probes);
     assert!(
         started.elapsed() < Duration::from_secs(18),
         "noticed before the command could have finished: {:?}",
         started.elapsed()
     );
-    assert!(r.transport.connected() && !r.transport.gui_active());
+    assert!(
+        r.transport.connected() && !r.transport.gui_active(),
+        "connected={} gui={} events={:?}",
+        r.transport.connected(),
+        r.transport.gui_active(),
+        r.events.lock().unwrap()
+    );
     assert!(r.notices().iter().any(|n| n == E_REBOOTED));
     r.transport.terminal_write("echo after-$((1+1))\r").unwrap();
     assert!(r.wait_terminal("after-2", Duration::from_secs(5)));
