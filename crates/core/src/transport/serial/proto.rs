@@ -78,6 +78,9 @@ pub(super) const E_SHELL_REPLACED: &str =
     "Target shell 已登出或被取代，已返回主控台模式；請重新登入後再啟用 Serial GUI";
 pub(super) const E_REBOOTED: &str =
     "Target 已重新開機或回到登入提示，已返回主控台模式；請重新登入後再啟用 Serial GUI";
+/// The target stopped taking input (a console closed during shutdown or
+/// reboot, flow control held off): what it had not taken was discarded.
+pub(super) const E_NOT_READING: &str = "Target 沒有讀取 Serial 輸入（可能正在關機或重新開機），已捨棄未送達的輸入並返回主控台模式；請等 Target 就緒後再啟用 Serial GUI";
 /// Staging write failure (full disk, quota, read-only): formatted with the
 /// directory and free space.
 pub(super) const E_STAGING_FULL: &str = "Target 暫存目錄無法寫入（空間不足？）";
@@ -131,6 +134,51 @@ const BOOT_IN_PROGRESS: [&str; 6] = [
     "Restarting system.",
 ];
 const SEEN_MAX: usize = 16 * 1024;
+/// Kernel log lines stamped earlier than this after power-on mean the device
+/// is still booting, even when none of [`BOOT_IN_PROGRESS`] is in view (the
+/// first lines scrolled by before the transport looked).
+const EARLY_UPTIME_S: u64 = 30;
+
+/// True if `text` holds at least two kernel log lines (`[    1.234567]
+/// ...`) stamped earlier than [`EARLY_UPTIME_S`]. Two, so that one line
+/// altered by line noise cannot pass for a boot.
+fn early_kernel_lines(text: &str) -> bool {
+    let early = text.match_indices('[').filter(|(at, _)| {
+        let rest = &text[at + 1..];
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let stamp = rest[..end].trim_start_matches(' ');
+        let Some((secs, frac)) = stamp.split_once('.') else {
+            return false;
+        };
+        end >= 12
+            && !secs.is_empty()
+            && secs.bytes().all(|b| b.is_ascii_digit())
+            && frac.len() == 6
+            && frac.bytes().all(|b| b.is_ascii_digit())
+            && secs.parse::<u64>().is_ok_and(|s| s < EARLY_UPTIME_S)
+    });
+    early.count() >= 2
+}
+/// Largest piece written before the transport checks that the target took
+/// the previous one; each request starts with a smaller piece.
+const PIECE: usize = 128;
+const FIRST_PIECE: usize = 16;
+/// How long a target may take no input at all before what is queued for it
+/// is discarded. QEMU notices a reopened pty only on its next once-a-second
+/// poll and takes no input until then.
+const STALL: Duration = Duration::from_millis(2500);
+/// After this long without a byte from the target, a new line is typed only
+/// once the target answers `PING` (it may have stopped reading meanwhile).
+const IDLE: Duration = Duration::from_millis(500);
+/// One byte: a shell answers it with its prompt (and with the echo, if echo
+/// is on). One byte is also all a QEMU guest that stopped reading can be
+/// given without losing its console input (see `send`).
+const PING: &[u8] = b"\r";
+/// After the target was found not reading, nothing more is typed until it
+/// prints something or this much time has passed.
+const MUTE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum DigestTool {
@@ -629,6 +677,17 @@ pub(super) struct Proto {
     live: Arc<AtomicBool>,
     /// `SHELL_PROJECTION_SERIAL_TRACE=1` prints protocol traffic to stderr.
     trace: bool,
+    /// When the target last sent a byte.
+    last_rx: Option<Instant>,
+    /// Whether the session shell answers `PING` (it does unless echo is off
+    /// and its prompt is empty); without that, `send` cannot ping.
+    pings: bool,
+    /// The end of the session shell's prompt, learned at takeover. Only an
+    /// answer that ends in it counts: a kernel message printed meanwhile
+    /// (as during a shutdown) must not pass for the shell.
+    prompt: Option<Vec<u8>>,
+    /// When the target was found not taking input (see `not_reading`).
+    mute: Option<Instant>,
 }
 
 /// Retry budget of one exchange. A damaged or negative reply costs one
@@ -690,6 +749,10 @@ impl Proto {
             seen: Vec::new(),
             live,
             trace: std::env::var_os("SHELL_PROJECTION_SERIAL_TRACE").is_some(),
+            last_rx: None,
+            pings: true,
+            prompt: None,
+            mute: None,
         }
     }
 
@@ -705,9 +768,12 @@ impl Proto {
     }
 
     /// Forgets GUI state without talking to the target (the shell is gone).
+    /// Protocol input the target has not taken yet is discarded: it would
+    /// reach whatever reads the console next (a bootloader, early boot).
     fn abandon(&mut self) {
         self.ready = None;
         self.seen.clear();
+        let _ = self.link.discard_output();
     }
 
     fn caps(&self) -> Caps {
@@ -728,6 +794,9 @@ impl Proto {
     pub(super) fn read_raw(&mut self, timeout: Duration) -> std::io::Result<Vec<u8>> {
         let mut buf = [0u8; 4096];
         let n = self.link.read(&mut buf, timeout)?;
+        if n > 0 {
+            self.heard();
+        }
         Ok(buf[..n].to_vec())
     }
 
@@ -735,7 +804,17 @@ impl Proto {
         self.link.write_all(data)
     }
 
+    /// The target sent something: it is alive and (for echoed input)
+    /// reading.
+    fn heard(&mut self) {
+        self.last_rx = Some(Instant::now());
+        self.mute = None;
+    }
+
     fn absorb(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.heard();
+        }
         self.rx.extend_from_slice(bytes);
         self.seen.extend_from_slice(bytes);
         if self.seen.len() > SEEN_MAX {
@@ -752,29 +831,233 @@ impl Proto {
         }
     }
 
+    fn take_pending(&mut self) -> Result<(), Fail> {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = self
+                .link
+                .read(&mut buf, Duration::ZERO)
+                .map_err(|e| Fail::Link(e.to_string()))?;
+            if n == 0 {
+                return Ok(());
+            }
+            self.absorb(&buf[..n]);
+        }
+    }
+
+    /// Input typed into a console nobody reads is not lost: it waits, and
+    /// whatever reads the console next gets it (a bootloader, early boot).
+    /// In QEMU it is worse. Measured with OpenWrt 25.12 (armsr, QEMU 11.1,
+    /// PL011 on a host pty): once the guest closed its console during
+    /// shutdown it takes 2 bytes; if more are waiting, QEMU passes no console
+    /// input to the guest again, not after the reboot, not after the waiting
+    /// bytes are discarded, not after reopening the pty. 1 byte is harmless.
+    /// OpenWrt's `reboot` returns at once and its console stays silent for
+    /// about 4 s before the kernel restarts, so the next request easily
+    /// lands in that window. Hence:
+    ///
+    /// - nothing is typed once a restart is visible on the console;
+    /// - after `IDLE` without output, a line is typed only once the target
+    ///   answered `PING`;
+    /// - what the host side still queues after `STALL` is discarded;
+    /// - after the target was found not reading, nothing is typed until it
+    ///   prints something or `MUTE` has passed.
+    ///
+    /// Not covered: a shell that dies while a request is in flight. The rest
+    /// of the current piece, and the resync that follows the missing reply
+    /// (preludes and probes, no ping: a program reading the console answers
+    /// nothing until a prelude interrupts it), still reach the console.
     fn send(&mut self, text: &str) -> Result<(), Fail> {
+        self.send_as(text, true)
+    }
+
+    /// `send`; `may_ping: false` for resync probes (see above).
+    fn send_as(&mut self, text: &str, may_ping: bool) -> Result<(), Fail> {
         self.check_live()?;
+        // Output already waiting may be old (the prompt printed after the
+        // last reply), so it does not count as a sign of life here.
+        let idle = self.last_rx.is_none_or(|t| t.elapsed() > IDLE);
+        self.take_pending()?;
+        if self.mute.is_some_and(|t| t.elapsed() < MUTE) {
+            return Err(Fail::Console(E_NOT_READING.into()));
+        }
+        if self.ready.is_some() && self.restarted() {
+            self.abandon();
+            return Err(Fail::Console(E_REBOOTED.into()));
+        }
+        let typed = text.bytes().next().is_some_and(|b| b >= 0x20);
+        if may_ping && typed && idle && self.pings {
+            self.ping()?;
+        }
         if self.trace {
             eprintln!("serial> {:?}", text.chars().take(240).collect::<String>());
         }
         // Write in small pieces and collect whatever the target echoed in
         // between. Otherwise, with echo still on, the target can block on a
         // full output queue, stop reading input, and stall this write.
-        let mut buf = [0u8; 4096];
-        for piece in text.as_bytes().chunks(128) {
-            loop {
-                let n = self
-                    .link
-                    .read(&mut buf, Duration::ZERO)
-                    .map_err(|e| Fail::Link(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                self.absorb(&buf[..n]);
-            }
+        // Each piece must be taken by the target before the next one is
+        // written (see `drained`); pieces grow from FIRST_PIECE to PIECE.
+        let mut rest = text.as_bytes();
+        let mut size = FIRST_PIECE;
+        while !rest.is_empty() {
+            let (piece, tail) = rest.split_at(size.min(rest.len()));
+            self.take_pending()?;
             self.link
                 .write_all(piece)
                 .map_err(|e| Fail::Link(e.to_string()))?;
+            self.drained()?;
+            rest = tail;
+            size = (size * 2).min(PIECE);
+        }
+        Ok(())
+    }
+
+    /// Types `PING` (twice at most: line noise can eat the first) and waits
+    /// for the answer.
+    fn ping(&mut self) -> Result<(), Fail> {
+        for _ in 0..2 {
+            if self.pinged(STALL)? {
+                return Ok(());
+            }
+        }
+        Err(self.not_reading(PING.len() * 2))
+    }
+
+    /// Types `PING` and reads for at most `wait` until the answer: one that
+    /// holds the learned prompt or ends in the continuation prompt, or
+    /// (before a prompt is known) any byte.
+    fn pinged(&mut self, wait: Duration) -> Result<bool, Fail> {
+        if self.trace {
+            eprintln!("serial> {:?} (ping)", String::from_utf8_lossy(PING));
+        }
+        self.link
+            .write_all(PING)
+            .map_err(|e| Fail::Link(e.to_string()))?;
+        let end = Instant::now() + wait;
+        let mut answer = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            self.check_live()?;
+            let now = Instant::now();
+            if now >= end {
+                if self.trace {
+                    eprintln!(
+                        "serial: no answer to ping: {:?}",
+                        String::from_utf8_lossy(&answer)
+                    );
+                }
+                return Ok(false);
+            }
+            let n = self
+                .link
+                .read(&mut buf, (end - now).min(Duration::from_millis(100)))
+                .map_err(|e| Fail::Link(e.to_string()))?;
+            self.absorb(&buf[..n]);
+            answer.extend_from_slice(&buf[..n]);
+            // A line left open by noise answers with the continuation
+            // prompt (PS2, "> ") instead.
+            let done = match &self.prompt {
+                Some(p) => {
+                    answer.windows(p.len()).any(|w| w == p.as_slice()) || answer.ends_with(b"> ")
+                }
+                None => !answer.is_empty(),
+            };
+            if done {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Learns what the session shell prints for `PING`: the end of its
+    /// prompt (see `prompt`), or nothing if it prints no prompt.
+    fn learn_prompt(&mut self) -> Result<(), Fail> {
+        self.link
+            .write_all(PING)
+            .map_err(|e| Fail::Link(e.to_string()))?;
+        let end = Instant::now() + self.reply_timeout(PING.len(), 64);
+        let mut answer: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        while Instant::now() < end {
+            self.check_live()?;
+            // Once the answer started, it is complete after 150 ms of quiet.
+            let wait = if answer.is_empty() {
+                end - Instant::now()
+            } else {
+                Duration::from_millis(150)
+            };
+            let n = self
+                .link
+                .read(&mut buf, wait.min(Duration::from_millis(150)))
+                .map_err(|e| Fail::Link(e.to_string()))?;
+            if n == 0 && !answer.is_empty() {
+                break;
+            }
+            self.absorb(&buf[..n]);
+            answer.extend_from_slice(&buf[..n]);
+        }
+        let line = answer
+            .rsplit(|b| *b == b'\n')
+            .next()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|b| *b != b'\r')
+            .collect::<Vec<u8>>();
+        self.prompt = (line.len() >= 2).then(|| line[line.len().saturating_sub(4)..].to_vec());
+        self.pings = self.prompt.is_some();
+        if self.trace {
+            eprintln!(
+                "serial: ping answer {:?}, prompt end {:?}",
+                String::from_utf8_lossy(&answer),
+                self.prompt.as_deref().map(String::from_utf8_lossy)
+            );
+        }
+        Ok(())
+    }
+
+    /// The target takes no input: drop what is queued for it, leave GUI
+    /// mode, and type nothing more for a while (see `send`).
+    fn not_reading(&mut self, unanswered: usize) -> Fail {
+        if self.trace {
+            eprintln!("serial: target took no input for {STALL:?} ({unanswered} bytes unanswered)");
+        }
+        self.abandon();
+        self.mute = Some(Instant::now());
+        Fail::Console(E_NOT_READING.into())
+    }
+
+    /// Waits until the target has taken everything written so far, when the
+    /// link can tell (`TIOCOUTQ`). A real UART drains at the line rate
+    /// whether or not anyone reads; a virtual console drains only while the
+    /// guest reads it. A target that stops taking input must not be left
+    /// with queued protocol text: it would be delivered later, to whatever
+    /// reads the console then. (QEMU's PL011, for one, stops taking console
+    /// input for good when such a backlog meets the next boot.) So after
+    /// `STALL` without progress the rest is discarded and GUI mode is left.
+    fn drained(&mut self) -> Result<(), Fail> {
+        let link = |e: std::io::Error| Fail::Link(e.to_string());
+        let Some(mut left) = self.link.pending().map_err(link)? else {
+            return Ok(());
+        };
+        let mut deadline = Instant::now() + STALL + self.wire(left) * 2;
+        let mut buf = [0u8; 4096];
+        while left > 0 {
+            self.check_live()?;
+            if Instant::now() >= deadline {
+                return Err(self.not_reading(left));
+            }
+            // Keep reading meanwhile (doubles as the 1 ms poll interval).
+            let n = self
+                .link
+                .read(&mut buf, Duration::from_millis(1))
+                .map_err(link)?;
+            self.absorb(&buf[..n]);
+            let now = self.link.pending().map_err(link)?.unwrap_or(0);
+            if now < left {
+                // Progress (a slow line): allow for the rest.
+                deadline = deadline.max(Instant::now() + self.wire(now) * 2 + STALL);
+            }
+            left = now;
         }
         Ok(())
     }
@@ -893,7 +1176,7 @@ impl Proto {
             r"printf \\036P%s:%s:%s\\037 {tag} ${{_spd:--}} ${{_spd:--}};{}",
             "\r"
         );
-        self.send(&line)?;
+        self.send_as(&line, false)?;
         let deadline = Instant::now() + self.reply_timeout(line.len() + prelude.len(), 340);
         Ok(
             match self.wait_frame(deadline, true, |f| {
@@ -926,12 +1209,18 @@ impl Proto {
 
     fn boot_evidence(&self) -> bool {
         let text = String::from_utf8_lossy(&self.seen);
-        BOOT_EVIDENCE.iter().any(|p| text.contains(p))
+        BOOT_EVIDENCE.iter().any(|p| text.contains(p)) || early_kernel_lines(&text)
+    }
+
+    /// Bootloader or kernel output: the device restarted.
+    fn restarted(&self) -> bool {
+        let text = String::from_utf8_lossy(&self.seen);
+        BOOT_IN_PROGRESS.iter().any(|p| text.contains(p))
     }
 
     fn booting(&self) -> bool {
         let text = String::from_utf8_lossy(&self.seen);
-        BOOT_IN_PROGRESS.iter().any(|p| text.contains(p))
+        BOOT_IN_PROGRESS.iter().any(|p| text.contains(p)) || early_kernel_lines(&text)
     }
 
     /// The shell stopped answering. A boot banner or login prompt means the
@@ -1076,6 +1365,8 @@ impl Proto {
 
     pub(super) fn takeover(&mut self) -> Result<(), Fail> {
         self.ready = None;
+        self.pings = true;
+        self.prompt = None;
         self.seen.clear();
         self.drain(Duration::from_millis(100))?;
         // Kernel or bootloader output still arriving: typing now could stop
@@ -1085,13 +1376,19 @@ impl Proto {
         if booting {
             return Err(Fail::Soft(E_BOOTING.into()));
         }
+        // The console must be read before anything longer than `PING` is
+        // typed (see `send`); any answer counts (no prompt is known yet).
+        if self.mute.is_some_and(|t| t.elapsed() < MUTE) {
+            return Err(Fail::Console(E_NOT_READING.into()));
+        }
+        self.ping()?;
         if self.resync()?.is_none() {
             return Err(Fail::Soft(E_SYNC.into()));
         }
         // Tool discovery, validated against a fixed vocabulary. A garbled
         // request reads as "absent", so the scan is repeated and merged.
-        const GENERAL: [&str; 10] = [
-            "wc", "dd", "head", "cat", "rm", "mkdir", "mv", "stty", "sh", "printf",
+        const GENERAL: [&str; 9] = [
+            "wc", "dd", "cat", "rm", "mkdir", "mv", "stty", "sh", "printf",
         ];
         let mut tools: Vec<String> = Vec::new();
         for round in 0..3 {
@@ -1120,8 +1417,9 @@ impl Proto {
                     }
                 },
             )?;
-            // Codecs and checksum tools are tested by use, not by name: a
-            // cached path or a broken applet must not be selected.
+            // Codecs, checksum tools and `head -c` are tested by use, not by
+            // name: a cached path, a broken applet or a `head` without `-c`
+            // (some BusyBox builds) must not be selected.
             let a = (
                 DigestTool::Cksum.digest(b"A"),
                 DigestTool::Sha256.digest(b"A"),
@@ -1131,7 +1429,7 @@ impl Proto {
                 300,
                 |tag| {
                     format!(
-                        r#"printf \\036U%s: {tag};case $(printf A|base64 2>/dev/null)$(printf QUJD|base64 -d 2>/dev/null) in QQ==ABC) printf base64,;;esac;case $(printf A|od -An -v -tx1 2>/dev/null) in *41*) printf od,;;esac;case $(printf A|hexdump -v -e 1/1\ \"%02x\" 2>/dev/null) in 41) printf hexdump,;;esac;for t in cksum sha256sum md5sum;do set -- $(printf A|$t 2>/dev/null);printf %s=%s, $t $1;done;printf \\037;{}"#,
+                        r#"printf \\036U%s: {tag};case $(printf A|base64 2>/dev/null)$(printf QUJD|base64 -d 2>/dev/null) in QQ==ABC) printf base64,;;esac;case $(printf A|od -An -v -tx1 2>/dev/null) in *41*) printf od,;;esac;case $(printf A|hexdump -v -e 1/1\ \"%02x\" 2>/dev/null) in 41) printf hexdump,;;esac;case $(printf ABC|head -c 2 2>/dev/null) in AB) printf head,;;esac;for t in cksum sha256sum md5sum;do set -- $(printf A|$t 2>/dev/null);printf %s=%s, $t $1;done;printf \\037;{}"#,
                         "\r"
                     )
                 },
@@ -1142,7 +1440,7 @@ impl Proto {
                     let mut list = Vec::new();
                     for item in f.fields[0].split(',').filter(|s| !s.is_empty()) {
                         match item.split_once('=') {
-                            None if ["base64", "od", "hexdump"].contains(&item) => {
+                            None if ["base64", "od", "hexdump", "head"].contains(&item) => {
                                 list.push(item.to_string())
                             }
                             Some(("cksum", d)) if d == a.0 => list.push("cksum".into()),
@@ -1351,6 +1649,10 @@ printf '\036K%s\037' {tag}
             }
             return Err(e);
         }
+        self.drain(Duration::from_millis(50))?;
+        // With echo now off, does the shell still answer `PING` (with its
+        // prompt)? If not, requests cannot ping it (see `send`).
+        self.learn_prompt()?;
         self.drain(Duration::from_millis(50))?;
         self.seen.clear();
         Ok(())
@@ -2274,6 +2576,24 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+
+    #[test]
+    fn early_kernel_lines_mean_booting() {
+        let boot = "[    0.318823] init: Console is alive\r\n[    0.330686] init: - preinit -\r\n";
+        assert!(early_kernel_lines(boot));
+        // One line (possibly altered by noise) is not enough.
+        assert!(!early_kernel_lines(
+            "[    2.123456] usb 1-1: new device\r\n"
+        ));
+        // Late kernel messages are not a boot.
+        assert!(!early_kernel_lines(
+            "[   42.123456] usb 1-1: a\r\n[ 1234.000001] usb 1-1: b\r\n"
+        ));
+        // Shell text with brackets.
+        assert!(!early_kernel_lines(
+            "[ -d $d ]&&[ 1.5 = 2 ]&&[    1.23] [ 12.123456]"
+        ));
     }
 
     #[test]
