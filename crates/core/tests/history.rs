@@ -2169,3 +2169,248 @@ fn installs_to_the_same_absent_destination_cannot_both_succeed() {
     assert!(refused.starts_with("CONFLICT"), "{refused}");
     assert_eq!(fs::read_to_string(&dest).unwrap(), "mine\n");
 }
+
+/// An editor save re-tests the version it was given in the same device
+/// command as the final move: an edit by another process while the new
+/// content is uploaded wins (CONFLICT, its bytes survive). Without a device
+/// hash tool the metadata signature observed before the upload is re-tested.
+#[test]
+fn editor_save_rechecks_the_version_in_the_moving_command() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("edited.conf");
+        fs::write(&path, "v1\n").unwrap();
+        // Unraced saves still work.
+        save(&d.driver, &path, "v2\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v2\n", "{tools:?}");
+        let mut cases = Vec::new();
+        if tools != Tools::OpenWrtHashless {
+            // Same size ("v2\n"), same inode, same mtime: only a content
+            // digest sees it.
+            cases.push(b"v3\n".to_vec());
+        }
+        cases.push(b"competing, longer\n".to_vec());
+        for competing in cases {
+            let version = read(&d.driver, &path)["version"].clone();
+            let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+            let (quoted, target, bytes) = (quote(&path), path.clone(), competing.clone());
+            let once = AtomicUsize::new(0);
+            *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+                if command.contains("mv -f")
+                    && command.contains(&quoted)
+                    && once.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    let mut file = fs::File::options()
+                        .write(true)
+                        .truncate(true)
+                        .open(&target)
+                        .unwrap();
+                    std::io::Write::write_all(&mut file, &bytes).unwrap();
+                    file.set_modified(mtime).unwrap();
+                }
+            }));
+            let refused = d
+                .driver
+                .write
+                .invoke(
+                    W::Save,
+                    json!({"path":path,"content":"mine\n","version":version}),
+                )
+                .unwrap_err();
+            *d.hook.lock().unwrap() = None;
+            assert!(refused.starts_with("CONFLICT"), "{tools:?}: {refused}");
+            assert_eq!(fs::read(&path).unwrap(), competing, "{tools:?}");
+            assert!(no_staging_left(&f.root), "{tools:?}");
+        }
+    }
+}
+
+/// A snapshot path that is absent now is `removed` in a diff with the
+/// device, also when the path is itself a snapshot root (a file, or a
+/// directory that is gone) and when the diff is filtered to it.
+#[test]
+fn diff_reports_deleted_snapshot_roots_and_filtered_paths_as_removed() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let single = f.root.join("single.conf");
+        fs::write(&single, "one\n").unwrap();
+        let etc = f.root.join("etc");
+        fs::create_dir(&etc).unwrap();
+        fs::write(etc.join("a"), "a\n").unwrap();
+        fs::write(etc.join("b"), "b\n").unwrap();
+        let gone = f.root.join("gone");
+        fs::create_dir(&gone).unwrap();
+        fs::write(gone.join("c"), "c\n").unwrap();
+        let snapshot = f.call(
+            Write,
+            "history.snapshot.create",
+            Some(&d.driver),
+            json!({"roots":[single.to_str().unwrap(), etc.to_str().unwrap(), gone.to_str().unwrap()]}),
+        );
+        assert_eq!(snapshot["files"], 4, "{snapshot}");
+        fs::remove_file(&single).unwrap();
+        fs::remove_file(etc.join("b")).unwrap();
+        fs::remove_dir_all(&gone).unwrap();
+        let diff = |paths: Option<Vec<&Path>>| {
+            let mut input = json!({"from":{"snapshot":snapshot["id"]},"to":{"current":true}});
+            if let Some(paths) = paths {
+                input["paths"] = json!(
+                    paths
+                        .iter()
+                        .map(|p| p.to_str().unwrap())
+                        .collect::<Vec<_>>()
+                );
+            }
+            f.call(Read, "history.diff", Some(&d.driver), input)
+        };
+        let removed = [single.clone(), etc.join("b"), gone.join("c")];
+        let all = diff(None);
+        for path in &removed {
+            assert!(
+                all["removed"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(path.to_str().unwrap())),
+                "{tools:?}: {path:?} not removed in {all}"
+            );
+        }
+        assert!(
+            all["unknown"].as_array().unwrap().is_empty(),
+            "{tools:?}: {all}"
+        );
+        for path in &removed {
+            let filtered = diff(Some(vec![path]));
+            assert_eq!(
+                filtered["removed"],
+                json!([path.to_str().unwrap()]),
+                "{tools:?}: {filtered}"
+            );
+            assert!(
+                filtered["unknown"].as_array().unwrap().is_empty(),
+                "{tools:?}: {filtered}"
+            );
+        }
+    }
+}
+
+fn full_mode(path: &str) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// `mode` is the same octal text with every stat strategy: at least three
+/// digits, a fourth for setuid, setgid or sticky.
+#[test]
+fn stat_mode_is_canonical_octal_with_every_strategy() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("modes");
+        fs::write(&path, "x\n").unwrap();
+        for (bits, text) in [
+            (0o000, "000"),
+            (0o007, "007"),
+            (0o070, "070"),
+            (0o640, "640"),
+            (0o4755, "4755"),
+            (0o1644, "1644"),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+            assert_eq!(full_mode(&path), bits, "{tools:?}: chmod {bits:o}");
+            let stat = d
+                .driver
+                .read
+                .invoke(R::Stat, json!(path))
+                .unwrap()
+                .json()
+                .unwrap();
+            assert_eq!(stat["mode"], text, "{tools:?}: {stat}");
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+/// Restoring a version whose mode starts with zeros (`000`, `007`, or `0` as
+/// older recordings of the `ls` fallback stored it) or carries a setuid digit
+/// over identical content applies and records that mode.
+#[test]
+fn restore_applies_modes_with_leading_zeros_and_special_bits() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("token");
+        // A setuid file is readable, so its version is captured normally.
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o4755)).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":path,"directory":false}))
+            .unwrap();
+        let setuid = f.versions(&path)[1].clone();
+        assert_eq!(setuid["mode"], "4755", "{tools:?}: {setuid}");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let results = restore(&f, &d.driver, json!({"version":setuid["id"]}));
+        assert_eq!(results[0]["outcome"], "restored", "{tools:?}: {results:?}");
+        assert_eq!(full_mode(&path), 0o4755, "{tools:?}");
+        assert_eq!(f.versions(&path)[0]["mode"], "4755", "{tools:?}");
+
+        // A file without owner permissions cannot be read (and so captured)
+        // without root; such versions are recorded on a root device. Store
+        // one by editing a captured version's recorded mode.
+        for (recorded, bits, text) in [
+            ("000", 0o000, "000"),
+            ("0", 0o000, "000"),
+            ("007", 0o007, "007"),
+        ] {
+            fs::write(&path, "same\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            d.driver
+                .write
+                .invoke(W::Remove, json!({"path":path,"directory":false}))
+                .unwrap();
+            let version = f.versions(&path)[1].clone();
+            assert_eq!(version["mode"], "644", "{tools:?}: {version}");
+            set_recorded_mode(&f, version["id"].as_str().unwrap(), recorded);
+            fs::write(&path, "same\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let results = restore(&f, &d.driver, json!({"version":version["id"]}));
+            assert_eq!(
+                results[0]["outcome"], "restored",
+                "{tools:?} {recorded}: {results:?}"
+            );
+            assert_eq!(full_mode(&path), bits, "{tools:?} {recorded}");
+            let versions = f.versions(&path);
+            assert_eq!(versions[0]["id"], results[0]["after"], "{results:?}");
+            assert_eq!(versions[0]["mode"], text, "{tools:?} {recorded}");
+            let before = versions
+                .iter()
+                .find(|v| v["id"] == results[0]["before"])
+                .unwrap_or_else(|| panic!("{tools:?}: no before version: {results:?}"));
+            assert_eq!(before["mode"], "644", "{tools:?} {recorded}: {before}");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+}
+/// Rewrite the recorded mode of a stored version manifest.
+fn set_recorded_mode(f: &Fixture, id: &str, mode: &str) {
+    fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+            if path.is_dir()
+                && let Some(found) = find(&path, name)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let manifest = find(&f.app, &format!("{id}.json")).expect("version manifest");
+    let mut version: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    version["mode"] = json!(mode);
+    fs::write(&manifest, serde_json::to_vec(&version).unwrap()).unwrap();
+}

@@ -173,7 +173,7 @@ pub fn probe_script() -> String {
         "for c in {}; do command -v \"$c\" >/dev/null 2>&1 && printf 'tool:%s\\n' \"$c\"; done; \
 if command -v stat >/dev/null 2>&1; then \
 x=$(stat -c '%s %Y %Z %i %a %u %g|%y|%z' / 2>/dev/null) && printf 'stat-gnu:%s\\n' \"$x\"; \
-x=$(stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc' / 2>/dev/null) && printf 'stat-bsd:%s\\n' \"$x\"; fi; \
+x=$(stat -f '%z %m %c %i %Mp%Lp %u %g|%.9Fm|%.9Fc' / 2>/dev/null) && printf 'stat-bsd:%s\\n' \"$x\"; fi; \
 x=$(LC_ALL=C command ls -lnid / 2>/dev/null) && printf 'ls-i:%s\\n' \"$x\"; \
 x=$(LC_ALL=C command ls -lnd / 2>/dev/null) && printf 'ls:%s\\n' \"$x\"; \
 if command -v date >/dev/null 2>&1; then x=$(date -r / +%s 2>/dev/null) && printf 'date-r:%s\\n' \"$x\"; fi; \
