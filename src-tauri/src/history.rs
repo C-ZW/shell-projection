@@ -85,18 +85,30 @@ pub fn set_recording(
         .err()
 }
 
-/// Apply the preference to one session. A failure never blocks the session;
-/// it is shown as a notice instead.
-pub fn attach_session(app: &tauri::AppHandle, current: &Session) {
-    let state = app.state::<DesktopState>();
+/// Apply the preference to one session's driver. Takes the session's write
+/// lock (the one the dispatcher holds around every write, restores included),
+/// so recording never changes in the middle of a write and a restore that
+/// started recorded stays recorded, and undoable, to its end.
+fn apply_to_session(history: &DesktopHistory, current: &Session) -> Option<String> {
+    let _write = current
+        .writes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let info = current.info.lock().map(|i| i.clone()).unwrap_or_default();
-    if let Some(warning) = set_recording(
-        &state.history,
+    set_recording(
+        history,
         &current.driver,
         &current.profile_id,
         &current.profile,
         &info,
-    ) {
+    )
+}
+
+/// Apply the preference to one session. A failure never blocks the session;
+/// it is shown as a notice instead.
+pub fn attach_session(app: &tauri::AppHandle, current: &Session) {
+    let state = app.state::<DesktopState>();
+    if let Some(warning) = apply_to_session(&state.history, current) {
         notice(
             app,
             current,
@@ -398,5 +410,50 @@ mod tests {
         driver.disconnect();
         std::fs::remove_dir_all(data).unwrap();
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// Turning recording off never detaches it in the middle of a session's
+    /// write (such as a multi-file restore): the change waits for the write lock.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn preference_change_waits_for_a_write_in_flight() {
+        let data = temp("inflight");
+        let history = DesktopHistory::new(data.clone(), true);
+        let driver = Driver::macos().unwrap();
+        driver
+            .read
+            .invoke(
+                shell_projection_core::operations::ReadOperation::Info,
+                Value::Null,
+            )
+            .unwrap();
+        let current = Session {
+            profile: json!({"type":"local","label":"Local"}),
+            info: std::sync::Mutex::new(json!({"hostname":"test-host"})),
+            profile_id: "local".into(),
+            driver,
+            generation: 1,
+            writes: std::sync::Mutex::new(()),
+            serial: None,
+        };
+        assert!(apply_to_session(&history, &current).is_none());
+        assert!(current.driver.write.intercepted());
+        history.enabled.store(false, Ordering::Relaxed);
+        // A restore holds the session's write lock for its whole duration.
+        let write = current.writes.lock().unwrap();
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| apply_to_session(&history, &current));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let attached = current.driver.write.intercepted();
+            drop(write);
+            assert!(
+                attached,
+                "recording was detached while a write was in flight"
+            );
+            assert!(change.join().unwrap().is_none());
+        });
+        assert!(!current.driver.write.intercepted());
+        current.driver.disconnect();
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

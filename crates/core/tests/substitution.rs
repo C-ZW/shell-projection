@@ -90,7 +90,8 @@ struct Device {
 fn device(profile: Profile, kind: &str) -> Device {
     device_with(profile, kind, &[])
 }
-/// Like [`device`], with some tools replaced by shell scripts.
+/// Like [`device`], with some tools replaced by shell scripts (an empty
+/// script removes the tool).
 fn device_with(profile: Profile, kind: &str, scripts: &[(&str, &str)]) -> Device {
     let tmp = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();
@@ -106,6 +107,9 @@ fn device_with(profile: Profile, kind: &str, scripts: &[(&str, &str)]) -> Device
     }
     for (name, script) in scripts {
         let _ = fs::remove_file(bin.join(name));
+        if script.is_empty() {
+            continue;
+        }
         fs::write(bin.join(name), script).unwrap();
         fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -946,4 +950,216 @@ fn host_content_search_skips_oversized_files_and_continues() {
         found["truncated"], true,
         "skipped files make the result incomplete"
     );
+}
+
+/// files.download refuses symbolic links like files.read and files.chunk (A7).
+#[test]
+fn download_refuses_symbolic_links() {
+    for profile in [Profile::Full, Profile::Floor] {
+        let d = device(profile, "local");
+        let secret = d.dir.join("secret");
+        fs::write(&secret, "secret\n").unwrap();
+        let link = d.dir.join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert_eq!(
+            d.driver
+                .read
+                .invoke(R::Download, json!(s(&secret)))
+                .unwrap()
+                .bytes()
+                .unwrap(),
+            b"secret\n"
+        );
+        assert!(
+            d.driver.read.invoke(R::Download, json!(s(&link))).is_err(),
+            "{profile:?}"
+        );
+    }
+}
+
+/// A search root that is missing, a regular file or a symbolic link is an
+/// error, not an empty result (A3).
+#[test]
+fn search_root_must_be_an_existing_directory() {
+    for profile in [Profile::Full, Profile::Minimal] {
+        let d = device(profile, "local");
+        let file = d.dir.join("file");
+        fs::write(&file, "needle\n").unwrap();
+        let link = d.dir.join("link");
+        std::os::unix::fs::symlink(&d.dir, &link).unwrap();
+        for root in [d.dir.join("missing"), file, link] {
+            for mode in ["name", "content"] {
+                let result = d.driver.read.invoke(
+                    R::Search,
+                    json!({"root":s(&root),"query":"needle","mode":mode}),
+                );
+                match result {
+                    Err(error) => assert!(
+                        error.starts_with("INVALID_REQUEST:"),
+                        "{profile:?} {mode} {root:?}: {error}"
+                    ),
+                    Ok(output) => panic!("{profile:?} {mode} {root:?}: {}", output.json().unwrap()),
+                }
+            }
+        }
+        // An existing directory still searches normally.
+        assert_eq!(
+            names(&d.search(&d.dir, "needle", "content", json!({}))),
+            vec!["file"]
+        );
+    }
+}
+
+/// With native stat, a strong signature includes the content digest: two
+/// same-length writes within one timestamp tick on the same inode differ (C7).
+#[test]
+fn strong_native_signature_depends_on_the_content_digest() {
+    // A stat whose fields never change, like a seconds-resolution target.
+    let stat = "#!/bin/sh\nprintf '%s\\n' '4 1700000000 1700000000 42 644 501 20|2023-11-14 22:13:20|2023-11-14 22:13:20'\n";
+    let d = device_with(Profile::Full, "local", &[("stat", stat)]);
+    assert_eq!(d.strategy("files.stat"), "native");
+    let path = d.dir.join("conf");
+    fs::write(&path, "aaaa").unwrap();
+    let old = d.stat_strong(&path);
+    assert!(old["sha256"].is_string(), "{old}");
+    fs::write(&path, "bbbb").unwrap();
+    let new = d.stat_strong(&path);
+    assert_ne!(old["sha256"], new["sha256"]);
+    assert_ne!(old["signature"], new["signature"], "{old} {new}");
+    let staged = d.dir.join("staged");
+    d.driver
+        .write
+        .invoke(W::Create, json!({"path":s(&staged),"content":"cccc"}))
+        .unwrap();
+    let refused = d
+        .driver
+        .write
+        .invoke(
+            W::Install,
+            json!({"from":s(&staged),"to":s(&path),"expected":old["signature"]}),
+        )
+        .unwrap_err();
+    assert!(refused.starts_with("CONFLICT"), "{refused}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "bbbb");
+    // The current strong token installs; plain and strong tokens still chmod.
+    d.driver
+        .write
+        .invoke(
+            W::Install,
+            json!({"from":s(&staged),"to":s(&path),"expected":new["signature"]}),
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "cccc");
+    for token in [d.stat(&path), d.stat_strong(&path)] {
+        d.driver
+            .write
+            .invoke(
+                W::Chmod,
+                json!({"path":s(&path),"mode":"640","signature":token["signature"]}),
+            )
+            .unwrap_or_else(|e| panic!("{token}: {e}"));
+    }
+}
+
+/// `head`, `tail` and `find` exist but reject the flags the commands use:
+/// discovery must fall back to the substitutes instead of failing at run
+/// time, e.g. a create whose verifying read fails after writing (C11, A4).
+#[test]
+fn tools_that_reject_the_flags_used_fall_back() {
+    let head = "#!/bin/sh\nfor a do case \"$a\" in -c*) echo 'head: invalid option -- c' >&2; exit 1;; esac; done\nexec /usr/bin/head \"$@\"\n";
+    let tail = "#!/bin/sh\nfor a do case \"$a\" in -c*) echo 'tail: invalid option -- c' >&2; exit 1;; esac; done\nexec /usr/bin/tail \"$@\"\n";
+    let find = "#!/bin/sh\nfor a do case \"$a\" in -print0|-maxdepth|+) echo \"find: unrecognized: $a\" >&2; exit 1;; esac; done\nexec /usr/bin/find \"$@\"\n";
+    let d = device_with(
+        Profile::OpenWrt,
+        "local",
+        &[("head", head), ("find", find), ("dd", "")],
+    );
+    eprintln!(
+        "{}",
+        serde_json::to_string_pretty(&d.caps["strategies"]).unwrap()
+    );
+    assert_eq!(d.strategy("files.read"), "shellFallback");
+    assert_eq!(d.strategy("files.download"), "shellFallback");
+    assert_eq!(d.strategy("files.search"), "shellFallback");
+    assert_eq!(
+        d.caps["operations"]["files.search"]["modes"]["content"]["strategy"],
+        "shellFallback"
+    );
+    assert_eq!(d.strategy("files.chunk"), "unsupported");
+    let path = d.dir.join("made");
+    let created = d
+        .driver
+        .write
+        .invoke(W::Create, json!({"path":s(&path),"content":"needle\n"}))
+        .unwrap();
+    assert_eq!(created["content"], "needle\n");
+    assert_eq!(
+        d.driver
+            .read
+            .invoke(R::Download, json!(s(&path)))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        b"needle\n"
+    );
+    fs::create_dir(d.dir.join("sub")).unwrap();
+    fs::write(d.dir.join("sub/needle deep"), "needle\n").unwrap();
+    assert_eq!(
+        names(&d.search(&d.dir, "needle", "name", json!({}))),
+        vec!["sub/needle deep"]
+    );
+    assert!(names(&d.search(&d.dir, "needle", "name", json!({"recursive":false}))).is_empty());
+    assert_eq!(
+        names(&d.search(&d.dir, "needle", "content", json!({"recursive":false}))),
+        vec!["made"]
+    );
+
+    // Without dd, chunked reads need both tail -c and head -c.
+    let d = device_with(Profile::OpenWrt, "local", &[("tail", tail), ("dd", "")]);
+    assert_eq!(d.strategy("files.chunk"), "unsupported");
+    assert_eq!(d.strategy("files.read"), "native");
+    let d = device_with(Profile::OpenWrt, "local", &[("dd", "")]);
+    assert_eq!(d.strategy("files.chunk"), "shellFallback");
+    let path = d.dir.join("chunked");
+    fs::write(&path, "0123456789").unwrap();
+    assert_eq!(
+        d.driver
+            .read
+            .invoke(R::Chunk, json!({"path":s(&path),"index":0}))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        b"0123456789"
+    );
+}
+
+/// Host content search counts each pulled file's record toward its output
+/// budget, so a tree of very many empty files returns a truncated result
+/// instead of overflowing the command output (A8).
+#[test]
+fn host_content_search_bounds_per_file_record_overhead() {
+    let d = device(Profile::Minimal, "local");
+    // Long relative paths make each empty file's record large.
+    let top = d.dir.join("t");
+    let mut deep = top.clone();
+    for c in ["a", "b", "c"] {
+        deep = deep.join(c.repeat(250));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    for n in 0..3000 {
+        fs::write(deep.join(format!("{n:0>100}")), b"").unwrap();
+    }
+    let started = std::time::Instant::now();
+    let found = d
+        .driver
+        .read
+        .invoke(
+            R::Search,
+            json!({"root":s(&top),"query":"needle","mode":"content","budget":1}),
+        )
+        .and_then(|o| o.json());
+    eprintln!("searched in {:?}", started.elapsed());
+    let found = found.unwrap();
+    assert_eq!(found["truncated"], true, "{}", found["budget"]);
+    assert!(names(&found).is_empty());
 }

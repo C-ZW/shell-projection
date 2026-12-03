@@ -139,6 +139,8 @@ const errorI18nExact = new Map([
   ['stat 格式不支援', 'The stat output format is not supported.'],
   ['ls 輸出格式不支援', 'The ls output format is not supported.'],
   ['缺少 stat，且無法解析 ls -lnd 的輸出', 'The device has no stat, and its ls -lnd output cannot be parsed.'],
+  ['搜尋位置必須是現有的一般資料夾（不跟隨符號連結）', 'The search location must be an existing regular folder. Symbolic links are not followed.'],
+  ['缺少 dd，且 tail 或 head 不支援 -c', 'The device has no dd, and its tail or head does not support -c.'],
   ['缺少 dd，且缺少 tail 或 head', 'The device has no dd, and lacks tail or head.'],
   ['缺少 cp，且無法以 chmod 保留檔案權限', 'The device has no cp, and file permissions cannot be preserved with chmod.'],
   ['無法取得檔案權限', 'Could not read the file permissions.'],

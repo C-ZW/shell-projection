@@ -8,7 +8,7 @@
   "scripts": {
     "start": "tauri dev",
     "build:frontend": "node scripts/build-frontend.cjs",
-    "test": "npm run build:frontend && npm run test:i18n && npm run test:terminal && cargo test --locked --workspace",
+    "test": "npm run build:frontend && npm run test:i18n && npm run test:terminal && node scripts/test-device-editor-races.cjs && cargo test --locked --workspace",
     "check": "npm run build:frontend && node scripts/check.cjs && cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings",
     "package": "tauri build",
     "test:ui": "node scripts/test-ui.cjs",
