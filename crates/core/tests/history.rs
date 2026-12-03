@@ -1,0 +1,808 @@
+#![cfg(target_os = "macos")]
+//! PC-side file history with the local transport and a temp directory as the device.
+use serde_json::{Value, json};
+use shell_projection_core::{
+    history::{self, History, HistoryConfig},
+    operation_catalog::SourceKind::{self, Read, Write},
+    operations::{ReadOperation as R, WriteOperation as W},
+    store::profile_id,
+    target::{Driver, Platform},
+    transport::{CommandOutput, ExecOptions, LocalTransport, Transport, silent_events},
+};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    app: std::path::PathBuf,
+    history: Arc<History>,
+    device: String,
+}
+fn fixture(config: HistoryConfig) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("device");
+    let app = dir.path().join("app");
+    fs::create_dir(&root).unwrap();
+    Fixture {
+        root: fs::canonicalize(&root).unwrap(),
+        history: Arc::new(History::with_config(&app, config)),
+        app,
+        _dir: dir,
+        device: profile_id(&json!({"type":"local"})).unwrap(),
+    }
+}
+impl Fixture {
+    fn connect(&self) -> Driver {
+        let driver = Driver::macos().unwrap();
+        driver.read.invoke(R::Info, Value::Null).unwrap();
+        history::attach(
+            &driver,
+            self.history.clone(),
+            &self.device,
+            &json!({"type":"local"}),
+        )
+        .unwrap();
+        driver
+    }
+    fn path(&self, name: &str) -> String {
+        self.root.join(name).to_str().unwrap().to_owned()
+    }
+    fn call(&self, source: SourceKind, op: &str, driver: Option<&Driver>, input: Value) -> Value {
+        history::dispatch(&self.history, source, op, Some(&self.device), driver, input)
+            .unwrap_or_else(|e| panic!("{op}: {e}"))
+    }
+    fn versions(&self, path: &str) -> Vec<Value> {
+        self.call(Read, "history.versions", None, json!({"path":path}))["versions"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+    fn content(&self, version: &Value) -> Value {
+        self.call(Read, "history.get", None, json!({"version":version["id"]}))["content"].clone()
+    }
+}
+fn read(driver: &Driver, path: &str) -> Value {
+    driver
+        .read
+        .invoke(R::Read, json!(path))
+        .unwrap()
+        .json()
+        .unwrap()
+}
+fn save(driver: &Driver, path: &str, content: &str) -> Value {
+    let version = read(driver, path)["version"].clone();
+    driver
+        .write
+        .invoke(
+            W::Save,
+            json!({"path":path,"content":content,"version":version}),
+        )
+        .unwrap()
+}
+/// Newest-first versions as (phase, state, outcome, operation).
+fn shape(versions: &[Value]) -> Vec<(String, String, String, String)> {
+    versions
+        .iter()
+        .map(|v| {
+            (
+                v["phase"].as_str().unwrap().into(),
+                v["state"].as_str().unwrap().into(),
+                v["outcome"].as_str().unwrap().into(),
+                v["operation"].as_str().unwrap().into(),
+            )
+        })
+        .collect()
+}
+fn s(a: &str, b: &str, c: &str, d: &str) -> (String, String, String, String) {
+    (a.into(), b.into(), c.into(), d.into())
+}
+
+#[test]
+fn write_overwrite_remove_and_rename_are_recorded() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let path = f.path("network.conf");
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"one\n"}))
+        .unwrap();
+    save(&d, &path, "two\n");
+    let versions = f.versions(&path);
+    assert_eq!(
+        shape(&versions),
+        vec![
+            s("after", "present", "completed", "files.write"),
+            s("before", "present", "completed", "files.write"),
+            s("after", "present", "completed", "files.create"),
+            s("before", "absent", "completed", "files.create"),
+        ]
+    );
+    assert_eq!(f.content(&versions[0]), "two\n");
+    assert_eq!(f.content(&versions[1]), "one\n");
+    assert_eq!(versions[0]["change"], versions[1]["change"]);
+
+    let renamed = f.path("renamed.conf");
+    d.write
+        .invoke(W::Rename, json!({"from":path,"to":renamed}))
+        .unwrap();
+    let from = f.versions(&path);
+    assert_eq!(from[0]["state"], "absent");
+    assert_eq!(from[1]["state"], "present");
+    assert_eq!(from[1]["operation"], "files.rename");
+    let to = f.versions(&renamed);
+    assert_eq!(
+        shape(&to),
+        vec![
+            s("after", "present", "completed", "files.rename"),
+            s("before", "absent", "completed", "files.rename"),
+        ]
+    );
+    assert_eq!(f.content(&to[0]), "two\n");
+
+    // Binary content is captured too.
+    fs::write(&renamed, [0u8, 1, 2, 255]).unwrap();
+    d.write
+        .invoke(W::Remove, json!({"path":renamed,"directory":false}))
+        .unwrap();
+    assert!(!Path::new(&renamed).exists());
+    let removed = f.versions(&renamed);
+    assert_eq!(removed[0]["state"], "absent");
+    assert_eq!(removed[1]["state"], "present");
+    assert_eq!(removed[1]["operation"], "files.remove");
+    assert!(removed[1]["mode"].as_str().is_some());
+    let got = f.call(
+        Read,
+        "history.get",
+        None,
+        json!({"version":removed[1]["id"]}),
+    );
+    assert_eq!(got["encoding"], "base64");
+    assert_eq!(got["content"], "AAEC/w==");
+
+    let files = f.call(Read, "history.files", None, json!({}));
+    assert_eq!(files["files"].as_array().unwrap().len(), 2);
+    let devices = f.call(Read, "history.devices", None, Value::Null);
+    assert_eq!(devices[0]["device"], f.device);
+}
+
+#[test]
+fn restore_older_version_absent_state_and_undo() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let path = f.path("config");
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"good\n"}))
+        .unwrap();
+    save(&d, &path, "broken\n");
+    let versions = f.versions(&path);
+    let good = versions
+        .iter()
+        .find(|v| v["phase"] == "before" && v["operation"] == "files.write")
+        .unwrap();
+
+    let result = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"version":good["id"]}),
+    );
+    let entry = &result["results"][0];
+    assert_eq!(entry["outcome"], "restored", "{result}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "good\n");
+    // The restore itself is recorded and points back at its source.
+    let latest = f.versions(&path);
+    assert_eq!(latest[0]["id"], entry["after"]);
+    assert!(
+        latest[0]["cause"]
+            .as_str()
+            .unwrap()
+            .contains(good["id"].as_str().unwrap())
+    );
+
+    // Undo the restore by restoring its own before state.
+    let undo = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"version":entry["before"]}),
+    );
+    assert_eq!(undo["results"][0]["outcome"], "restored");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "broken\n");
+
+    // Restoring an absent state deletes the file; restoring again is a no-op.
+    let absent = f
+        .versions(&path)
+        .into_iter()
+        .find(|v| v["state"] == "absent")
+        .unwrap();
+    let deleted = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"version":absent["id"]}),
+    );
+    assert_eq!(deleted["results"][0]["outcome"], "deleted");
+    assert!(!Path::new(&path).exists());
+    let again = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"version":absent["id"]}),
+    );
+    assert_eq!(again["results"][0]["outcome"], "unchanged");
+    // ...and the deletion can be undone, recreating the file.
+    let recreated = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"version":deleted["results"][0]["before"]}),
+    );
+    assert_eq!(recreated["results"][0]["outcome"], "restored");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "broken\n");
+
+    // Expected-content preconditions produce a per-path conflict.
+    let conflict = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"version":good["id"],"expected":{(path.clone()):"0".repeat(64)}}),
+    );
+    assert_eq!(conflict["results"][0]["outcome"], "failed");
+    assert_eq!(conflict["results"][0]["error"]["code"], "CONFLICT");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "broken\n");
+}
+
+#[test]
+fn restore_preserves_recorded_mode_and_binary_content() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let path = f.path("script");
+    fs::write(&path, [0u8, 9, 8, 7]).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o751)).unwrap();
+    d.write
+        .invoke(W::Remove, json!({"path":path,"directory":false}))
+        .unwrap();
+    let before = &f.versions(&path)[1];
+    let result = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"version":before["id"]}),
+    );
+    assert_eq!(result["results"][0]["outcome"], "restored", "{result}");
+    assert_eq!(fs::read(&path).unwrap(), [0u8, 9, 8, 7]);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    assert!(!fs::read_dir(&f.root).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".shell-projection")
+    }));
+    // The install was recorded with its known content.
+    assert_eq!(f.versions(&path)[0]["state"], "present");
+}
+
+#[test]
+fn oversized_files_are_skipped_and_old_versions_pruned() {
+    let f = fixture(HistoryConfig {
+        max_file_bytes: 10,
+        max_device_bytes: 40,
+        ..Default::default()
+    });
+    let d = f.connect();
+    let big = f.path("big");
+    d.write
+        .invoke(W::Create, json!({"path":big,"content":"x".repeat(11)}))
+        .unwrap();
+    let versions = f.versions(&big);
+    assert_eq!(versions[0]["state"], "skipped");
+    assert!(
+        versions[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("maxFileBytes")
+    );
+    assert_eq!(versions[0]["size"], 11);
+
+    let path = f.path("small");
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"v0-......"}))
+        .unwrap();
+    for n in 1..8 {
+        save(&d, &path, &format!("v{n}-......"));
+    }
+    // 10-byte blobs with a 40-byte cap: only the newest few contents remain.
+    let blobs: u64 = walk(&f.app.join("history").join(&f.device).join("blobs"));
+    assert!(blobs <= 40, "{blobs}");
+    let kept = f.versions(&path);
+    assert_eq!(f.content(&kept[0]), "v7-......");
+    assert!(kept.iter().all(|v| {
+        v["state"] != "present"
+            || f.history
+                .blob(&f.device, v["sha256"].as_str().unwrap())
+                .is_ok()
+    }));
+    assert!(
+        !kept
+            .iter()
+            .any(|v| v["phase"] == "before" && v["operation"] == "files.create")
+    );
+}
+fn walk(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| {
+                    let e = e.unwrap();
+                    if e.path().is_dir() {
+                        walk(&e.path())
+                    } else {
+                        e.metadata().unwrap().len()
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn snapshot_skips_symlinks_and_oversized_files_and_diffs_with_current() {
+    let f = fixture(HistoryConfig {
+        max_file_bytes: 64,
+        ..Default::default()
+    });
+    let d = f.connect();
+    let etc = f.root.join("etc");
+    fs::create_dir_all(etc.join("config")).unwrap();
+    fs::write(etc.join("config/network"), "ip=1\nmask=24\n").unwrap();
+    fs::write(etc.join("config/wireless"), "ssid=a\n").unwrap();
+    fs::write(etc.join("passwd"), "root:x:0:0\n").unwrap();
+    fs::write(etc.join("firmware.bin"), vec![1u8; 100]).unwrap();
+    fs::write(etc.join("blob"), [0u8, 1]).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", etc.join("hosts")).unwrap();
+    let root = etc.to_str().unwrap();
+    let created = f.call(
+        Write,
+        "history.snapshot.create",
+        Some(&d),
+        json!({"roots":[root],"name":"baseline"}),
+    );
+    assert_eq!(created["files"], 4, "{created}");
+    let reasons: Vec<_> = created["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["path"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned(),
+                s["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        reasons
+            .iter()
+            .any(|(p, r)| p == "hosts" && r.contains("symbolic link")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|(p, r)| p == "firmware.bin" && r.contains("maxFileBytes")),
+        "{reasons:?}"
+    );
+    let snapshot = created["id"].clone();
+    let listed = f.call(Read, "history.snapshots", None, json!({}));
+    assert_eq!(listed["snapshots"][0]["name"], "baseline");
+
+    // Change, add, remove and alter binary content.
+    fs::write(etc.join("config/network"), "ip=2\nmask=24\n").unwrap();
+    fs::remove_file(etc.join("config/wireless")).unwrap();
+    fs::write(etc.join("config/new"), "fresh\n").unwrap();
+    fs::write(etc.join("blob"), [0u8, 2]).unwrap();
+    let diff = f.call(
+        Read,
+        "history.diff",
+        Some(&d),
+        json!({"from":{"snapshot":snapshot},"to":{"current":true}}),
+    );
+    let names = |key: &str| -> Vec<String> {
+        diff[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap().rsplit('/').next().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names("added"), vec!["new"]);
+    assert_eq!(names("removed"), vec!["wireless"]);
+    assert_eq!(names("changed"), vec!["blob", "network"]);
+    assert_eq!(diff["unchanged"], 1);
+    let network = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str().unwrap().ends_with("/network"))
+        .unwrap();
+    assert!(
+        network["diff"].as_str().unwrap().contains("-ip=1\n+ip=2\n"),
+        "{network}"
+    );
+    let blob = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str().unwrap().ends_with("/blob"))
+        .unwrap();
+    assert_eq!(blob["binary"], true);
+    assert!(blob.get("diff").is_none());
+
+    // Restore selected paths: a changed file and an added file (absent in the snapshot).
+    let network_path = etc.join("config/network").to_str().unwrap().to_owned();
+    let new_path = etc.join("config/new").to_str().unwrap().to_owned();
+    let restored = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"snapshot":snapshot,"paths":[network_path,new_path]}),
+    );
+    assert_eq!(restored["results"][0]["outcome"], "restored", "{restored}");
+    assert_eq!(restored["results"][1]["outcome"], "deleted");
+    assert_eq!(
+        fs::read_to_string(etc.join("config/network")).unwrap(),
+        "ip=1\nmask=24\n"
+    );
+    assert!(!etc.join("config/new").exists());
+    // Everything: recreates the removed file and the binary content.
+    let all = f.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"snapshot":snapshot}),
+    );
+    assert!(
+        all["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["outcome"] != "failed"),
+        "{all}"
+    );
+    assert_eq!(
+        fs::read_to_string(etc.join("config/wireless")).unwrap(),
+        "ssid=a\n"
+    );
+    assert_eq!(fs::read(etc.join("blob")).unwrap(), [0u8, 1]);
+    let clean = f.call(
+        Read,
+        "history.diff",
+        Some(&d),
+        json!({"from":{"snapshot":snapshot},"to":{"current":true}}),
+    );
+    assert!(
+        clean["changed"].as_array().unwrap().is_empty()
+            && clean["removed"].as_array().unwrap().is_empty(),
+        "{clean}"
+    );
+    // Symlinks are not restored or followed.
+    assert!(
+        etc.join("hosts")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Snapshot vs snapshot works on the PC.
+    let second = f.call(
+        Write,
+        "history.snapshot.create",
+        Some(&d),
+        json!({"roots":[root]}),
+    );
+    let between = f.call(
+        Read,
+        "history.diff",
+        None,
+        json!({"from":{"snapshot":snapshot},"to":{"snapshot":second["id"]}}),
+    );
+    assert!(between["changed"].as_array().unwrap().is_empty());
+    f.call(
+        Write,
+        "history.snapshot.delete",
+        None,
+        json!({"snapshot":second["id"]}),
+    );
+    assert_eq!(
+        f.call(Read, "history.snapshots", None, json!({}))["snapshots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn version_diffs_against_version_and_current_content() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let path = f.path("rc.local");
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"a\nb\nc\n"}))
+        .unwrap();
+    save(&d, &path, "a\nB\nc\n");
+    let versions = f.versions(&path);
+    let diff = f.call(
+        Read,
+        "history.diff",
+        None,
+        json!({"from":{"version":versions[1]["id"]},"to":{"version":versions[0]["id"]}}),
+    );
+    let text = diff["files"][0]["diff"].as_str().unwrap();
+    assert!(text.contains("-b\n+B\n"), "{text}");
+    assert!(text.starts_with("--- "));
+
+    fs::write(&path, "a\nB\nc\nd\n").unwrap();
+    let current = f.call(
+        Read,
+        "history.diff",
+        Some(&d),
+        json!({"from":{"version":versions[0]["id"]},"to":{"current":true}}),
+    );
+    assert_eq!(current["files"][0]["status"], "changed");
+    assert!(
+        current["files"][0]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+d\n")
+    );
+    assert_eq!(
+        current["files"][0]["currentSha256"],
+        shell_projection_core::history::sha256(b"a\nB\nc\nd\n")
+    );
+    // A session is required only for the current side.
+    assert!(
+        history::dispatch(
+            &f.history,
+            Read,
+            "history.diff",
+            Some(&f.device),
+            None,
+            json!({"from":{"version":versions[0]["id"]},"to":{"current":true}})
+        )
+        .unwrap_err()
+        .starts_with("INVALID_REQUEST")
+    );
+    // Read/write separation.
+    assert!(
+        history::dispatch(
+            &f.history,
+            Read,
+            "history.restore",
+            Some(&f.device),
+            Some(&d),
+            json!({"version":versions[0]["id"]})
+        )
+        .unwrap_err()
+        .starts_with("UNSUPPORTED_OPERATION")
+    );
+}
+
+#[test]
+fn history_survives_a_new_session_to_the_same_device() {
+    let f = fixture(HistoryConfig::default());
+    let path = f.path("persist");
+    {
+        let d = f.connect();
+        d.write
+            .invoke(W::Create, json!({"path":path,"content":"first\n"}))
+            .unwrap();
+        save(&d, &path, "second\n");
+        d.disconnect();
+    }
+    // A new store instance and connection, as after restarting the MCP server.
+    let reopened = Fixture {
+        history: Arc::new(History::with_config(&f.app, HistoryConfig::default())),
+        _dir: tempfile::tempdir().unwrap(),
+        root: f.root.clone(),
+        app: f.app.clone(),
+        device: profile_id(&json!({"type":"local","label":"renamed"})).unwrap(),
+    };
+    assert_eq!(reopened.device, f.device);
+    let d = reopened.connect();
+    let versions = reopened.versions(&path);
+    assert_eq!(versions.len(), 4);
+    let first = versions
+        .iter()
+        .find(|v| v["phase"] == "after" && v["operation"] == "files.create")
+        .unwrap();
+    let result = reopened.call(
+        Write,
+        "history.restore",
+        Some(&d),
+        json!({"version":first["id"]}),
+    );
+    assert_eq!(result["results"][0]["outcome"], "restored");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "first\n");
+}
+
+#[test]
+fn failed_writes_leave_consistent_history() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let folder = f.root.join("locked");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("file").to_str().unwrap().to_owned();
+    d.write
+        .invoke(W::Create, json!({"path":path,"content":"stable\n"}))
+        .unwrap();
+    // Stale version: CONFLICT, nothing changes, the attempt is marked failed.
+    let stale = d
+        .write
+        .invoke(
+            W::Save,
+            json!({"path":path,"content":"x","version":"0".repeat(64)}),
+        )
+        .unwrap_err();
+    assert!(stale.starts_with("CONFLICT"), "{stale}");
+    // Unwritable parent: the save cannot stage its temporary file.
+    let version = read(&d, &path)["version"].clone();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = d.write.invoke(
+        W::Save,
+        json!({"path":path,"content":"lost\n","version":version}),
+    );
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "stable\n");
+    let versions = f.versions(&path);
+    assert_eq!(
+        shape(&versions),
+        vec![
+            s("before", "present", "failed", "files.write"),
+            s("before", "present", "failed", "files.write"),
+            s("after", "present", "completed", "files.create"),
+            s("before", "absent", "completed", "files.create"),
+        ]
+    );
+    assert!(versions[0]["error"].as_str().is_some());
+    // The failed attempt's before state is the real current content.
+    assert_eq!(f.content(&versions[0]), "stable\n");
+    // A failed create (path exists) does not claim the path was absent.
+    assert!(
+        d.write
+            .invoke(W::Create, json!({"path":path,"content":"dup"}))
+            .is_err()
+    );
+    assert_eq!(f.versions(&path)[0]["outcome"], "failed");
+}
+
+#[test]
+fn unreadable_previous_content_warns_but_the_write_proceeds() {
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    let path = f.path("secret");
+    fs::write(&path, "hidden").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = d
+        .write
+        .invoke(W::Remove, json!({"path":path,"directory":false}))
+        .unwrap();
+    assert!(
+        result["historyWarning"]
+            .as_str()
+            .unwrap()
+            .contains("not stored"),
+        "{result}"
+    );
+    assert!(!Path::new(&path).exists());
+    let versions = f.versions(&path);
+    assert_eq!(versions[1]["state"], "skipped");
+    assert_eq!(versions[0]["state"], "absent");
+}
+
+#[test]
+fn transfers_record_overwrites_without_staging_noise() {
+    use shell_projection_core::file_jobs::{TransferOptions, transfer};
+    let f = fixture(HistoryConfig::default());
+    let d = f.connect();
+    fs::create_dir(f.root.join("in")).unwrap();
+    fs::create_dir(f.root.join("out")).unwrap();
+    fs::write(f.root.join("in/app.conf"), "new\n").unwrap();
+    fs::write(f.root.join("out/app.conf"), "old\n").unwrap();
+    transfer(
+        &d,
+        &d,
+        &TransferOptions {
+            paths: vec![f.path("in/app.conf")],
+            directory: f.path("out"),
+            conflict: "overwrite".into(),
+            cut: false,
+        },
+        true,
+        &|| Ok(()),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(f.root.join("out/app.conf")).unwrap(),
+        "new\n"
+    );
+    let versions = f.versions(&f.path("out/app.conf"));
+    assert_eq!(versions.len(), 2);
+    assert_eq!(f.content(&versions[1]), "old\n");
+    assert_eq!(versions[0]["state"], "skipped");
+    let files = f.call(Read, "history.files", None, json!({}));
+    assert_eq!(files["files"].as_array().unwrap().len(), 1, "{files}");
+}
+
+#[test]
+fn saving_after_a_read_needs_no_extra_device_reads() {
+    struct Counting(LocalTransport, Arc<AtomicUsize>);
+    impl Transport for Counting {
+        fn exec(
+            &self,
+            command: &str,
+            options: ExecOptions,
+        ) -> shell_projection_core::Result<CommandOutput> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.exec(command, options)
+        }
+        fn connected(&self) -> bool {
+            self.0.connected()
+        }
+        fn disconnect(&self) {
+            self.0.disconnect()
+        }
+    }
+    let f = fixture(HistoryConfig::default());
+    let path = f.path("counted");
+    fs::write(&path, "start\n").unwrap();
+    let mut costs = Vec::new();
+    for attached in [false, true] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let d = Driver::new(
+            Arc::new(Counting(
+                LocalTransport::new(silent_events()),
+                count.clone(),
+            )),
+            Platform::Mac,
+            "local",
+        )
+        .unwrap();
+        d.read.invoke(R::Info, Value::Null).unwrap();
+        if attached {
+            history::attach(&d, f.history.clone(), &f.device, &json!({})).unwrap();
+        }
+        let version = read(&d, &path)["version"].clone();
+        let before = count.load(Ordering::SeqCst);
+        d.write
+            .invoke(
+                W::Save,
+                json!({"path":path,"content":format!("{attached}\n"),"version":version}),
+            )
+            .unwrap();
+        costs.push(count.load(Ordering::SeqCst) - before);
+    }
+    assert_eq!(
+        costs[0], costs[1],
+        "history must reuse content already read"
+    );
+    assert_eq!(f.versions(&path).len(), 2);
+}

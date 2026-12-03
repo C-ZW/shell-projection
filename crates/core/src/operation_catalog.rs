@@ -32,7 +32,7 @@ pub struct OperationDescriptor {
 pub fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
-fn output(properties: Value, required: &[&str]) -> Value {
+pub(crate) fn output(properties: Value, required: &[&str]) -> Value {
     let mut schema = object(properties, required);
     schema["additionalProperties"] = json!(true);
     schema
@@ -43,7 +43,7 @@ pub fn session_schema() -> Value {
         &["id", "generation"],
     )
 }
-fn descriptor(
+pub(crate) fn descriptor(
     id: &str,
     source: SourceKind,
     description: &str,
@@ -319,6 +319,18 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         }
         if op.operation.starts_with("terminal.") {
             op.result_kind = ResultKind::Stream;
+        }
+        // With PC-side history attached, a write whose previous content could not
+        // be stored still proceeds and reports historyWarning.
+        let warning = json!({"type":"string","description":"Present when PC-side history could not store a state for this write. The device write itself succeeded."});
+        if matches!(
+            op.operation.as_str(),
+            "files.rename" | "files.remove" | "files.install"
+        ) {
+            op.output_schema = json!({"oneOf":[{"type":"null"},output(json!({"historyWarning":warning}),&["historyWarning"])]});
+        }
+        if matches!(op.operation.as_str(), "files.write" | "files.create") {
+            op.output_schema["properties"]["historyWarning"] = warning;
         }
     }
     operations

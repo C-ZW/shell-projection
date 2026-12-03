@@ -1,7 +1,10 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadOperation {
@@ -74,6 +77,15 @@ pub trait WriteTarget: Send + Sync {
 }
 pub type ReadHandler = Arc<dyn Fn(&dyn ReadTarget, Value) -> Result<ReadOutput> + Send + Sync>;
 pub type WriteHandler = Arc<dyn Fn(&dyn WriteTarget, Value) -> Result<Value> + Send + Sync>;
+/// Observes successful reads of one source (for example to remember content
+/// the caller already has, so later hooks need not read it again).
+pub type ReadObserver = Arc<dyn Fn(ReadOperation, &Value, &ReadOutput) + Send + Sync>;
+/// Wraps every write of one source. It receives the operation, its input and
+/// `proceed`, which runs the bound handler exactly once. Used for PC-side file
+/// history; it must call `proceed` unless it rejects the request.
+pub type WriteInterceptor = Arc<
+    dyn Fn(WriteOperation, Value, &dyn Fn(Value) -> Result<Value>) -> Result<Value> + Send + Sync,
+>;
 #[derive(Clone)]
 pub struct ReadBinding {
     pub target: String,
@@ -144,10 +156,12 @@ impl Implementation {
 pub struct ReadSource {
     bindings: HashMap<ReadOperation, ReadBinding>,
     targets: HashMap<String, Arc<dyn ReadTarget>>,
+    observer: RwLock<Option<ReadObserver>>,
 }
 pub struct WriteSource {
     bindings: HashMap<WriteOperation, WriteBinding>,
     targets: HashMap<String, Arc<dyn WriteTarget>>,
+    interceptor: RwLock<Option<WriteInterceptor>>,
 }
 impl ReadSource {
     pub fn new(
@@ -159,14 +173,41 @@ impl ReadSource {
                 return Err(format!("找不到 read target: {}", b.target));
             }
         }
-        Ok(Self { bindings, targets })
+        Ok(Self {
+            bindings,
+            targets,
+            observer: RwLock::new(None),
+        })
     }
     pub fn invoke(&self, op: ReadOperation, input: Value) -> Result<ReadOutput> {
         let b = self
             .bindings
             .get(&op)
             .ok_or("UNSUPPORTED_OPERATION: 此 ReadSource 未實作此操作")?;
-        (b.execute)(self.targets[b.target.as_str()].as_ref(), input)
+        let observer = self.observer.read().ok().and_then(|o| o.clone());
+        match observer {
+            None => (b.execute)(self.targets[b.target.as_str()].as_ref(), input),
+            Some(observer) => {
+                let output = (b.execute)(self.targets[b.target.as_str()].as_ref(), input.clone())?;
+                observer(op, &input, &output);
+                Ok(output)
+            }
+        }
+    }
+    /// Replace (or clear) the observer of successful reads.
+    pub fn set_observer(&self, observer: Option<ReadObserver>) {
+        if let Ok(mut slot) = self.observer.write() {
+            *slot = observer;
+        }
+    }
+    /// The same bindings and targets without an observer. Hooks use this to
+    /// read the device without observing themselves or forming a cycle.
+    pub fn detached(&self) -> Self {
+        Self {
+            bindings: self.bindings.clone(),
+            targets: self.targets.clone(),
+            observer: RwLock::new(None),
+        }
     }
     pub fn describe(&self) -> Value {
         serde_json::json!(
@@ -196,14 +237,33 @@ impl WriteSource {
                 return Err(format!("找不到 write target: {}", b.target));
             }
         }
-        Ok(Self { bindings, targets })
+        Ok(Self {
+            bindings,
+            targets,
+            interceptor: RwLock::new(None),
+        })
     }
     pub fn invoke(&self, op: WriteOperation, input: Value) -> Result<Value> {
         let b = self
             .bindings
             .get(&op)
             .ok_or("UNSUPPORTED_OPERATION: 此 WriteSource 未實作此操作")?;
-        (b.execute)(self.targets[b.target.as_str()].as_ref(), input)
+        let target = self.targets[b.target.as_str()].as_ref();
+        let interceptor = self.interceptor.read().ok().and_then(|i| i.clone());
+        match interceptor {
+            None => (b.execute)(target, input),
+            Some(interceptor) => interceptor(op, input, &|input| (b.execute)(target, input)),
+        }
+    }
+    /// Whether an interceptor (for example file history) wraps this source.
+    pub fn intercepted(&self) -> bool {
+        self.interceptor.read().is_ok_and(|i| i.is_some())
+    }
+    /// Replace (or clear) the interceptor wrapping every write of this source.
+    pub fn set_interceptor(&self, interceptor: Option<WriteInterceptor>) {
+        if let Ok(mut slot) = self.interceptor.write() {
+            *slot = interceptor;
+        }
     }
     pub fn describe(&self) -> Value {
         serde_json::json!(

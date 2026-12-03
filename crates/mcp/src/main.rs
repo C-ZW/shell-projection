@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use shell_projection_core::{
     Result,
     api::{ApiError, DeviceRequest, SessionRef, require},
+    history::{self, History, HistoryRequest},
     operation_catalog::{self as catalog, SourceKind, Surface},
     operations::{ReadOperation, WriteOperation},
     store::profile_id,
@@ -25,6 +26,7 @@ struct Server {
     sessions: BTreeMap<String, Session>,
     generation: u64,
     initialized: bool,
+    history: Option<Arc<History>>,
 }
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
@@ -78,6 +80,18 @@ fn tools() -> Value {
             "device_write",
             "Invoke a write operation discovered through operations_list. Every call requires the complete envelope {apiVersion: 1, session: {id, generation}, operation, input}; do not omit apiVersion or session. Obtain version/signature/startTime preconditions from reads. Never automatically replay a failed write; use error.recovery to inspect state.",
             catalog::request_schema(SourceKind::Write),
+            false,
+        ),
+        (
+            "history_read",
+            "Read PC-side file history and snapshots kept by this project: history.devices, history.files, history.versions, history.get, history.snapshots, history.snapshot.get, history.diff. Envelope {apiVersion: 1, operation, device | session, input}. PC-side operations need only device (the session id, which is stable across reconnects); history.diff against {current: true} needs a live session. operations_list returns these descriptors under history.",
+            history::request_schema(SourceKind::Read),
+            true,
+        ),
+        (
+            "history_write",
+            "Change state using PC-side history: history.snapshot.create (reads the device, writes the PC), history.restore (writes the device through verified writes; recorded, so undoable), history.snapshot.delete (PC only). Same envelope as history_read; snapshot.create and restore need a live session. Never automatically replay a failed restore; inspect per-path results.",
+            history::request_schema(SourceKind::Write),
             false,
         ),
         (
@@ -135,6 +149,14 @@ fn tools() -> Value {
     json!({"tools":entries})
 }
 impl Server {
+    fn history(&mut self) -> Result<Arc<History>> {
+        if let Some(history) = &self.history {
+            return Ok(history.clone());
+        }
+        let history = Arc::new(History::default_location()?);
+        self.history = Some(history.clone());
+        Ok(history)
+    }
     fn current(&self, reference: &SessionRef) -> Result<&Session> {
         let session = self
             .sessions
@@ -193,6 +215,8 @@ impl Server {
                         .retain(|op| op["descriptor"]["operation"] == id);
                 }
                 result["session"] = json!(query.session);
+                result["history"] =
+                    history::operations(Some(&session.driver.capabilities(&session.info)));
                 Ok(result)
             }
             "app_describe" => {
@@ -290,8 +314,20 @@ impl Server {
                     .read
                     .invoke(ReadOperation::Info, Value::Null)?
                     .json()?;
+                // Device writes made through this session record PC-side history
+                // under the stable endpoint id, so it survives reconnects.
+                let mut identity = serde_json::Map::new();
+                for key in ["type", "host", "port", "username", "path", "baudRate"] {
+                    if let Some(value) = args.get(key) {
+                        identity.insert(key.into(), value.clone());
+                    }
+                }
+                identity.insert("hostname".into(), info["hostname"].clone());
+                let history = self.history().and_then(|history| {
+                    history::attach(&driver, history, &id, &Value::Object(identity))
+                });
                 self.generation += 1;
-                let result = json!({"session":{"id":id,"generation":self.generation},"info":info,"capabilities":catalog::capabilities(&driver, &info, Surface::Mcp)});
+                let result = json!({"session":{"id":id,"generation":self.generation},"info":info,"capabilities":catalog::capabilities(&driver, &info, Surface::Mcp),"history":match history {Ok(()) => json!({"enabled":true,"device":id}), Err(error) => json!({"enabled":false,"reason":error})}});
                 self.sessions.insert(
                     id,
                     Session {
@@ -354,6 +390,32 @@ impl Server {
                     )?;
                     session.driver.write.invoke(operation, request.input)
                 }
+            }
+            "history_read" | "history_write" => {
+                let request: HistoryRequest = serde_json::from_value(args).map_err(|error| {
+                    format!("INVALID_REQUEST: Invalid history request: {error}")
+                })?;
+                if request.api_version != 1 {
+                    return Err("INVALID_REQUEST: Unsupported API version".into());
+                }
+                let device = request.device()?;
+                let store = self.history()?;
+                let driver = match &request.session {
+                    Some(reference) => Some(&self.current(reference)?.driver),
+                    None => None,
+                };
+                history::dispatch(
+                    &store,
+                    if name == "history_read" {
+                        SourceKind::Read
+                    } else {
+                        SourceKind::Write
+                    },
+                    &request.operation,
+                    device.as_deref(),
+                    driver,
+                    request.input,
+                )
             }
             "files_transfer" => {
                 let source: SessionRef = serde_json::from_value(args["source"].clone())
