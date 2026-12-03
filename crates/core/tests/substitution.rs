@@ -1133,6 +1133,146 @@ fn tools_that_reject_the_flags_used_fall_back() {
     );
 }
 
+const HASHLESS: &[(&str, &str)] = &[("sha256sum", ""), ("md5sum", "")];
+/// Every stat strategy (native with and without a hash tool, `ls` with a
+/// device sha256sum or md5sum digest, `ls` hashed on the PC, `ls` without
+/// `date`) produces tokens that the operations comparing them accept while
+/// the file is unchanged and refuse after a change: remove with `expected`,
+/// install and chmod (R1).
+#[test]
+fn every_stat_strategy_round_trips_its_signatures() {
+    for (name, profile, scripts) in [
+        ("native", Profile::Full, &[][..]),
+        ("native without hash tools", Profile::Full, HASHLESS),
+        ("openwrt", Profile::OpenWrt, &[][..]),
+        (
+            "openwrt with md5sum only",
+            Profile::OpenWrt,
+            &[("sha256sum", "")],
+        ),
+        ("openwrt without hash tools", Profile::OpenWrt, HASHLESS),
+        ("minimal", Profile::Minimal, &[][..]),
+    ] {
+        let d = device_with(profile, "local", scripts);
+        let file = d.dir.join("f");
+        let staged = d.dir.join("staged");
+        let remove = |token: &Value| {
+            d.driver.write.invoke(
+                W::Remove,
+                json!({"path":s(&file),"directory":false,"expected":token}),
+            )
+        };
+        for strong in [false, true] {
+            let stat = |p: &Path| if strong { d.stat_strong(p) } else { d.stat(p) };
+            fs::write(&file, "one\n").unwrap();
+            let token = stat(&file)["signature"].clone();
+            fs::write(&file, "two!\n").unwrap();
+            let refused = remove(&token).unwrap_err();
+            assert!(
+                refused.starts_with("CONFLICT"),
+                "{name} {strong}: {refused}"
+            );
+            assert!(file.exists());
+            let token = stat(&file)["signature"].clone();
+            remove(&token).unwrap_or_else(|e| panic!("{name} {strong}: {token}: {e}"));
+            assert!(!file.exists(), "{name} {strong}");
+
+            fs::write(&file, "one\n").unwrap();
+            let token = stat(&file)["signature"].clone();
+            d.driver
+                .write
+                .invoke(
+                    W::Chmod,
+                    json!({"path":s(&file),"mode":"640","signature":token}),
+                )
+                .unwrap_or_else(|e| panic!("{name} {strong}: {token}: {e}"));
+            assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o640);
+        }
+        fs::write(&staged, "new\n").unwrap();
+        let token = d.stat_strong(&file)["signature"].clone();
+        fs::write(&file, "two!\n").unwrap();
+        let refused = d
+            .driver
+            .write
+            .invoke(
+                W::Install,
+                json!({"from":s(&staged),"to":s(&file),"expected":token}),
+            )
+            .unwrap_err();
+        assert!(refused.starts_with("CONFLICT"), "{name}: {refused}");
+        let token = d.stat_strong(&file)["signature"].clone();
+        d.driver
+            .write
+            .invoke(
+                W::Install,
+                json!({"from":s(&staged),"to":s(&file),"expected":token}),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {token}: {e}"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new\n", "{name}");
+    }
+}
+
+/// A native stat with whole-second times and no hash tool cannot see a
+/// same-size rewrite of the same inode within one second: such a token is
+/// weak, and overwriting through it is refused like a metadata-only token.
+/// With sub-second times the same tool set keeps native tokens usable (R6).
+#[test]
+fn whole_second_native_signature_without_a_digest_is_weak() {
+    // A stat whose fields never change, like a seconds-resolution target.
+    let stat = "#!/bin/sh\nprintf '%s\\n' '4 1700000000 1700000000 42 644 501 20|2023-11-14 22:13:20.000000000 +0000|2023-11-14 22:13:20.000000000 +0000'\n";
+    let d = device_with(
+        Profile::Full,
+        "local",
+        &[("stat", stat), ("sha256sum", ""), ("md5sum", "")],
+    );
+    assert_eq!(d.strategy("files.stat"), "native");
+    let path = d.dir.join("conf");
+    fs::write(&path, "aaaa").unwrap();
+    let old = d.stat_strong(&path);
+    assert!(old["sha256"].is_null(), "{old}");
+    fs::write(&path, "bbbb").unwrap();
+    assert_eq!(d.stat_strong(&path)["signature"], old["signature"]);
+    let staged = d.dir.join("staged");
+    d.driver
+        .write
+        .invoke(W::Create, json!({"path":s(&staged),"content":"cccc"}))
+        .unwrap();
+    let refused = d
+        .driver
+        .write
+        .invoke(
+            W::Install,
+            json!({"from":s(&staged),"to":s(&path),"expected":old["signature"]}),
+        )
+        .unwrap_err();
+    assert!(refused.starts_with("UNSUPPORTED_OPERATION"), "{refused}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "bbbb");
+    // A metadata-only change still accepts it.
+    d.driver
+        .write
+        .invoke(
+            W::Chmod,
+            json!({"path":s(&path),"mode":"640","signature":old["signature"]}),
+        )
+        .unwrap();
+
+    let d = device_with(Profile::Full, "local", HASHLESS);
+    let path = d.dir.join("conf");
+    fs::write(&path, "aaaa").unwrap();
+    let st = d.stat_strong(&path);
+    assert!(st["sha256"].is_null(), "{st}");
+    let staged = d.dir.join("staged");
+    fs::write(&staged, "cccc").unwrap();
+    d.driver
+        .write
+        .invoke(
+            W::Install,
+            json!({"from":s(&staged),"to":s(&path),"expected":st["signature"]}),
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "cccc");
+}
+
 /// Host content search counts each pulled file's record toward its output
 /// budget, so a tree of very many empty files returns a truncated result
 /// instead of overflowing the command output (A8).

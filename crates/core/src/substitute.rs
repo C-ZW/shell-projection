@@ -14,12 +14,29 @@ pub(crate) const WEAK_OVERWRITE: &str = "UNSUPPORTED_OPERATION: 無法以內容�
 /// Marker for a fallback signature that could not include a content digest.
 const METADATA_ONLY: &str = "|metadata";
 
-/// True when `signature` is a fallback token for a regular file without a
-/// content digest: same-second, same-size in-place edits are invisible to it.
+/// True when `signature` is a token for a regular file without a content
+/// digest whose times have whole-second resolution: a fallback token, or a
+/// native one whose sub-second parts are all zero (a seconds-resolution
+/// filesystem or `stat`). Same-second, same-size in-place edits are
+/// invisible to it.
 pub(crate) fn weak_signature(signature: &Value) -> bool {
-    signature
-        .as_str()
-        .is_some_and(|s| s.starts_with("file:ls ") && s.ends_with(METADATA_ONLY))
+    signature.as_str().is_some_and(|s| {
+        if let Some(rest) = s.strip_prefix("file:ls ") {
+            return rest.ends_with(METADATA_ONLY);
+        }
+        // Native: `file:<stat fields>|<mtime>|<ctime>[|sha256:<digest>]`.
+        s.strip_prefix("file:").is_some_and(|rest| {
+            !rest.contains("|sha256:")
+                && rest.split('|').skip(1).all(|time| {
+                    time.split_once('.').is_none_or(|(_, fraction)| {
+                        fraction
+                            .bytes()
+                            .take_while(u8::is_ascii_digit)
+                            .all(|b| b == b'0')
+                    })
+                })
+        })
+    })
 }
 
 /// Validate a framed host read (`data N\n<bytes>\nend STATUS M\n`, with the

@@ -1,15 +1,18 @@
 //! Bounded POSIX file primitives shared by the local, SSH and serial drivers.
 use crate::{
     Result,
+    operations::{ReadOperation, ReadTarget},
     target::{ShellTarget, absolute_path, quote, string_input},
     transport::ExecOptions,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 pub const CHUNK: usize = 256 * 1024;
 /// A file changed (or became a link) between a precondition and its write.
 const FILE_CHANGED: &str = "CONFLICT: 檔案已變更或是符號連結，請重新讀取資訊";
 const EXISTS: &str = "CONFLICT: 目的項目已存在";
+const DESTINATION_CHANGED: &str = "CONFLICT: 目的項目已變更或不是一般檔案";
 /// Marks the content digest inside a strong native signature.
 const NATIVE_DIGEST: &str = "|sha256:";
 /// `stat` format behind a native signature.
@@ -154,6 +157,11 @@ impl ShellTarget {
         if current["type"] != "file" || current["signature"] != *expected {
             return Err(FILE_CHANGED.into());
         }
+        self.retest(path, expected)
+    }
+    /// The shell prefix of [`Self::unchanged_guard`], for a signature that
+    /// was already compared.
+    fn retest(&self, path: &str, expected: &Value) -> Result<String> {
         let signature = expected.as_str().ok_or(FILE_CHANGED)?;
         let changed = || FILE_CHANGED.to_string();
         let p = quote(path);
@@ -175,12 +183,12 @@ impl ShellTarget {
                 test += &digest("sha256sum", hex);
             }
         } else {
-            // file:ls {inode} {mode} {links} {uid} {gid} {size}|{mtime}|{digest}
+            // file:ls {inode} {mode} {links} {uid} {gid} {size} {mtime}|{digest}
+            // (see `stat_ls`).
             let rest = file.strip_prefix("ls ").ok_or_else(changed)?;
-            let (meta, rest) = rest.split_once('|').ok_or_else(changed)?;
-            let (mtime, content) = rest.split_once('|').ok_or_else(changed)?;
+            let (meta, content) = rest.split_once('|').ok_or_else(changed)?;
             let fields: Vec<&str> = meta.split(' ').collect();
-            let [inode, mode, links, uid, gid, size] = fields[..] else {
+            let [inode, mode, links, uid, gid, size, mtime] = fields[..] else {
                 return Err(changed());
             };
             let mode = u32::from_str_radix(mode, 8).map_err(|_| changed())?;
@@ -299,31 +307,49 @@ impl ShellTarget {
                 return Err(EXISTS.into());
             }
         } else if target["type"] != "file" || target["signature"] != input["expected"] {
-            return Err("CONFLICT: 目的項目已變更或不是一般檔案".into());
+            return Err(DESTINATION_CHANGED.into());
         } else if crate::substitute::weak_signature(&input["expected"]) {
-            // Overwriting must not rely on a metadata-only fallback signature.
-            // Say so precisely when a strong signature was available.
-            let strong = self.stat_file(&json!({"path":to,"strong":true}))?;
-            if !crate::substitute::weak_signature(&strong["signature"]) {
-                return Err("INVALID_REQUEST: expected is a metadata-only signature; obtain it with files.stat {path, strong: true} before overwriting".into());
+            // Internal (history restores): the caller compared the content
+            // on the PC. Compare it again here, right before the move, whose
+            // command re-tests the metadata.
+            match input.get("expectedSha256").and_then(Value::as_str) {
+                Some(sha) => {
+                    let bytes = self.read(ReadOperation::Download, json!(to))?.bytes()?;
+                    if format!("{:x}", Sha256::digest(&bytes)) != sha {
+                        return Err(DESTINATION_CHANGED.into());
+                    }
+                }
+                None => {
+                    // Overwriting must not rely on a metadata-only fallback
+                    // signature. Say so precisely when a strong one was available.
+                    let strong = self.stat_file(&json!({"path":to,"strong":true}))?;
+                    if !crate::substitute::weak_signature(&strong["signature"]) {
+                        return Err("INVALID_REQUEST: expected is a metadata-only signature; obtain it with files.stat {path, strong: true} before overwriting".into());
+                    }
+                    return Err(crate::substitute::WEAK_OVERWRITE.into());
+                }
             }
-            return Err(crate::substitute::WEAK_OVERWRITE.into());
         }
         let f = quote(&from);
         let t = quote(&to);
-        // An absent destination is re-tested in the moving command itself.
-        let (guard, conflict) = if absent {
-            (format!("[ ! -e {t} ] && "), EXISTS)
+        let command = if absent {
+            // Claim the name atomically: `ln` fails when it exists, so of two
+            // installs to one absent path only one succeeds. Where hard links
+            // are unavailable (directories, filesystems without them, no `ln`)
+            // the absence test and `mv` remain.
+            format!(
+                "[ ! -e {t} ] && [ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || {{ printf '%s' {e} >&2; exit 1; }}; if ln {f} {t} 2>/dev/null; then rm -f {f}; elif [ -e {t} ] || [ -L {t} ]; then printf '%s' {e} >&2; exit 1; else mv -f {f} {t}; fi",
+                e = quote(EXISTS)
+            )
         } else {
-            (String::new(), "CONFLICT: 目的項目已變更或不是一般檔案")
+            // `expected` is re-tested in the moving command itself.
+            format!(
+                "{}[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || {{ printf '%s' {} >&2; exit 1; }}; mv -f {f} {t}",
+                self.retest(&to, &input["expected"])?,
+                quote(DESTINATION_CHANGED)
+            )
         };
-        self.checked(
-            &format!(
-                "{guard}[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || {{ printf '%s' {} >&2; exit 1; }}; mv -f {f} {t}",
-                quote(conflict)
-            ),
-            ExecOptions::default(),
-        )?;
+        self.checked(&command, ExecOptions::default())?;
         Ok(Value::Null)
     }
 }
