@@ -69,7 +69,7 @@ class FakeElement {
 
 function load() {
   const backend = { requests: [], history: [], handlers: {} };
-  const asks = [], toasts = [];
+  const asks = [], toasts = [], picks = [];
   const windowsStub = {
     windows: new Map(),
     register(id, _title, _icon, node) { this.windows.set(id, { node, open: false }); },
@@ -83,6 +83,7 @@ function load() {
     if (name === 'preferences-load') return async () => ({ version: 1, windows: {}, associations: {} });
     if (name === 'device-list') return async () => [];
     if (name === 'device-request') return envelope => pending(backend.requests, { operation: envelope.operation, input: envelope.input, generation: envelope.session.generation });
+    if (typeof name === 'string' && name.startsWith('device-pick')) return async () => { picks.push(name); return null; };
     if (name === 'history-read' || name === 'history-write') return envelope => pending(backend.history, { kind: name, operation: envelope.operation, input: envelope.input, generation: envelope.session?.generation ?? null });
     return async () => null;
   } });
@@ -111,7 +112,7 @@ function load() {
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} },
   });
   for (const file of ['device-apps.js', 'device-files.js', 'device-history.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer', file), 'utf8'), context, { filename: file });
-  return { context, backend, asks, toasts };
+  return { context, backend, asks, toasts, picks, automatic };
 }
 
 function setup() {
@@ -298,30 +299,76 @@ const tests = {
     assert.ok(!h.backend.history.some(item => item.operation === 'history.restore'), 'a stale comparison was restored on the new connection');
     await Promise.race([done, tick()]);
   },
-  // C9: Save As onto another open tab never drops its unsaved draft silently.
+  // C9: Save As onto another open tab never drops its unsaved draft silently, whichever spelling
+  // of the path is typed (the backend normalizes it: //b.txt, /./b.txt, /dir/../b.txt -> /b.txt).
   async 'save as onto an open tab with unsaved edits asks first'() {
+    for (const typed of ['/b.txt', '//b.txt', '/./b.txt', '/dir/../b.txt', '/dir/./../b.txt']) {
+      const h = setup(), r = h.runtime;
+      await h.open('/a.txt', 'A\n');
+      await h.open('/b.txt', 'B\n');
+      h.type('B draft\n');
+      r.switchDocument('/a.txt');
+      const done = r.saveAs();
+      (await h.nextAsk('save as path')).resolve(typed);
+      let saved = false, discardAsked = false;
+      for (let i = 0; i < 200 && !saved; i++) {
+        await tick();
+        const ask = h.asks.find(item => !item.done);
+        if (ask) { ask.done = true; if (ask.title.includes('放棄')) discardAsked = true; ask.resolve(ask.title === '覆寫既有檔案？'); }
+        for (const request of h.backend.requests.filter(item => !item.done)) {
+          request.done = true;
+          if (request.operation === 'stat') request.resolve({ exists: true, type: 'file' });
+          else if (request.operation === 'read') request.resolve({ path: '/b.txt', content: 'B\n', version: 'v-B' });
+          else if (request.operation === 'save') { saved = true; request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' }); }
+        }
+      }
+      await done;
+      assert.ok(discardAsked, `${typed}: the discard question was not asked`);
+      assert.equal(r.documents.get('/b.txt').value, 'B draft\n', `${typed}: the draft in the other tab was replaced without asking`);
+      assert.ok(!saved, `${typed}: the device file was overwritten although the draft was kept`);
+    }
+  },
+  // C9: if the backend returns another path than the one typed (a spelling the renderer did not
+  // foresee), another tab's unsaved draft is still never replaced without asking.
+  async 'save as never replaces a draft at the returned path unasked'() {
     const h = setup(), r = h.runtime;
     await h.open('/a.txt', 'A\n');
     await h.open('/b.txt', 'B\n');
     h.type('B draft\n');
     r.switchDocument('/a.txt');
     const done = r.saveAs();
-    (await h.nextAsk('save as path')).resolve('/b.txt');
-    let saved = false;
-    for (let i = 0; i < 200 && !saved; i++) {
+    (await h.nextAsk('save as path')).resolve('/c.txt');
+    let discardAsked = false;
+    for (let i = 0; i < 200; i++) {
       await tick();
       const ask = h.asks.find(item => !item.done);
-      if (ask) { ask.done = true; ask.resolve(ask.title === '覆寫既有檔案？' ? true : false); }
+      if (ask) { ask.done = true; if (ask.title.includes('放棄')) discardAsked = true; ask.resolve(false); }
       for (const request of h.backend.requests.filter(item => !item.done)) {
         request.done = true;
-        if (request.operation === 'stat') request.resolve({ exists: true, type: 'file' });
-        else if (request.operation === 'read') request.resolve({ path: '/b.txt', content: 'B\n', version: 'v-B' });
-        else if (request.operation === 'save') { saved = true; request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' }); }
+        if (request.operation === 'stat') request.resolve({ exists: false });
+        else if (request.operation === 'create') request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' });
       }
+      if (discardAsked) break;
     }
     await done;
-    assert.equal(r.documents.get('/b.txt').value, 'B draft\n', 'the draft in the other tab was replaced without asking');
-    assert.ok(!saved, 'the device file was overwritten although the draft was kept');
+    assert.ok(discardAsked, 'the discard question was not asked for the returned path');
+    assert.equal(r.documents.get('/b.txt').value, 'B draft\n', 'the draft at the returned path was replaced');
+    assert.equal(r.documents.get('/b.txt').file.content, 'B\n');
+  },
+  // A history restore leaves its button usable once the task has finished.
+  async 'history restore re-enables the restore button when it finishes'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/a.txt', 'one\n');
+    r.historyUi.selected = version('/a.txt');
+    h.automatic['history.versions'] = { versions: [version('/a.txt')] };
+    r.historyUi.refreshState();
+    assert.ok(!r.historyUi.restore.disabled, 'precondition: restore enabled');
+    const done = r.historyRestore();
+    (await h.nextAsk('restore confirmation')).resolve(true);
+    (await h.historyCall('history.restore')).resolve({ results: [{ path: '/a.txt', outcome: 'restored' }] });
+    await h.drain(done, () => ({ path: '/a.txt', content: 'restored\n', version: 'v2' }));
+    assert.ok(r.historyUi.selected, 'a version is still selected');
+    assert.ok(!r.historyUi.restore.disabled, 'the Restore button stays disabled after the restore finished');
   },
   // C10: control characters in a file name are never typed into a live terminal.
   async 'terminal prefill refuses paths with control characters'() {
@@ -408,6 +455,18 @@ const tests = {
       for (const ask of opened) { ask.done = true; ask.resolve(null); }
       await done;
       assert.equal(opened.length, 0, `${label} opened a dialog while offline`);
+    }
+    // Pickers and option dialogs are not opened either.
+    const chooser = [];
+    h.context.chooseFileOption = async (...args) => { chooser.push(args[0]); return null; };
+    vm.runInContext("fileClipboard.value = { source: { id: 'profile-aa', generation: 1 }, paths: ['/root/x'], cut: false }", h.context);
+    for (const [label, action] of [['paste', () => r.pasteFiles()], ['upload files', () => r.uploadFiles()], ['upload folder', () => r.uploadFolder()], ['download', () => r.downloadFiles()], ['open with', () => r.openWith({ path: '/root/x', name: 'x', type: 'file' })]]) {
+      const before = h.asks.length;
+      await action();
+      for (let i = 0; i < 10; i++) await tick();
+      assert.equal(h.asks.length - before, 0, `${label} opened a dialog while offline`);
+      assert.equal(chooser.length, 0, `${label} opened an option dialog while offline`);
+      assert.equal(h.picks.length, 0, `${label} opened a picker while offline`);
     }
   },
 };
