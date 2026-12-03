@@ -33,13 +33,19 @@ impl Preferences {
         {
             return Err("INVALID_REQUEST: 桌面設定格式無效".into());
         }
-        if value
-            .as_object()
-            .unwrap()
-            .keys()
-            .any(|key| !matches!(key.as_str(), "version" | "windows" | "associations"))
-        {
+        if value.as_object().unwrap().keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "version" | "windows" | "associations" | "serialConsoleLog"
+            )
+        }) {
             return Err("INVALID_REQUEST: 未知桌面設定".into());
+        }
+        if value
+            .get("serialConsoleLog")
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Err("INVALID_REQUEST: 主控台紀錄設定無效".into());
         }
         let windows = value["windows"].as_object().unwrap();
         if windows.len() > 512 {
@@ -96,7 +102,12 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
     match command {
         "preferences-load" => store.read(),
         "preferences-save" => {
+            let enabled = payload["serialConsoleLog"].as_bool().unwrap_or(true);
             store.save(payload)?;
+            state
+                .console_log
+                .enabled
+                .store(enabled, std::sync::atomic::Ordering::Relaxed);
             Ok(Value::Null)
         }
         _ => Err("UNSUPPORTED_OPERATION: 未知設定操作".into()),

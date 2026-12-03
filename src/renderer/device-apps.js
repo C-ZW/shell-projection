@@ -268,6 +268,38 @@ class DeviceApp {
     this.serialLoginHelp.hidden = !waiting;
     this.serialProbe.hidden = !waiting;
   }
+  buildConsoleLog() {
+    const panel = element('div', undefined, 'console-log-panel'); panel.hidden = true;
+    const path = element('small', '', 'console-log-path'), view = element('pre', '', 'output console-log-view');
+    view.setAttribute('aria-label', t("主控台紀錄（唯讀）","Console log (read-only)")); view.tabIndex = 0;
+    const keep = element('input'); keep.type = 'checkbox'; keep.checked = desktopPrefs.value.serialConsoleLog !== false;
+    keep.onchange = () => { desktopPrefs.value.serialConsoleLog = keep.checked; storeDesktopSettings(); };
+    const keepLabel = element('label', undefined, 'console-log-keep'); keepLabel.append(keep, ' ', t("保留主控台紀錄","Keep console log"));
+    const note = element('small', t("僅涵蓋主控台／登入階段；啟用 Serial GUI 後不再記錄。紀錄以 0600 權限儲存在本機。","Covers the console/login phase only; logging stops once Serial GUI takes over. Stored locally with 0600 permissions."));
+    const refresh = async () => {
+      try {
+        const [info, tail] = await Promise.all([api['console-log-info']({ id: this.id }), api['console-log-tail']({ id: this.id })]);
+        path.textContent = `${info.path} · ${bytes(info.size)}`; keep.checked = info.enabled;
+        view.textContent = tail.text || t("（尚無紀錄）","(No log yet)");
+        if (tail.truncated) view.textContent = `${t("…（僅顯示最後 256 KiB）","… (showing the last 256 KiB)")}\n${view.textContent}`;
+        view.scrollTop = view.scrollHeight;
+      } catch (error) { toast(error.message, true); }
+    };
+    const clear = async () => {
+      if (!await ask(t("清除主控台紀錄？","Clear the console log?"), t("將刪除此裝置已儲存的主控台紀錄（含輪替檔），無法復原。","This deletes the saved console log for this device, including the rotated file. This cannot be undone."), { danger: true, confirm: t("清除","Clear") })) return;
+      try { await api['console-log-clear']({ id: this.id }); } catch (error) { toast(error.message, true); }
+      await refresh();
+    };
+    const reveal = () => api['console-log-reveal']({ id: this.id }).catch(error => toast(error.message, true));
+    const actions = element('div', undefined, 'app-toolbar');
+    actions.append(button(t("重新整理","Refresh"), refresh), button(t("清除","Clear"), clear), button(t("在 Finder 顯示","Reveal in Finder"), reveal), keepLabel);
+    panel.append(actions, path, view, note); this.consoleLog = { panel, refresh };
+    return panel;
+  }
+  toggleConsoleLog() {
+    const { panel, refresh } = this.consoleLog; panel.hidden = !panel.hidden;
+    if (!panel.hidden) refresh(); else this.fit.fit();
+  }
   buildTerminal(body) {
     const bar = element('div', undefined, 'app-toolbar');
     bar.append(button(t("開啟 Shell","Open Shell"), () => this.task('terminal', async rpc => { await rpc('terminal-open'); this.fit.fit(); this.term.focus(); })), button(t("已登入，啟用 Serial GUI","Logged In — Enable Serial GUI"), () => this.task('terminal', async rpc => { await rpc('serial-probe'); await refreshDevices(); if (this.online) this.open('files'); })));
@@ -277,7 +309,10 @@ class DeviceApp {
     this.serialLoginHelp.setAttribute('role', 'status');
     this.updateTerminalLogin();
     if (this.entry.profile.type === 'local') bar.append(element('span', t("本機 Mac 請使用執行命令。","Use Run Command on this Mac.")));
-    const node = element('div', undefined, 'terminal'); body.append(this.serialLoginHelp, bar, node);
+    if (this.entry.profile.type === 'serial') bar.append(button(t("主控台紀錄","Console log"), () => this.toggleConsoleLog()));
+    const node = element('div', undefined, 'terminal'); body.append(this.serialLoginHelp, bar);
+    if (this.entry.profile.type === 'serial') body.append(this.buildConsoleLog());
+    body.append(node);
     this.term = new Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000 }); this.fit = new FitAddon.FitAddon(); this.term.loadAddon(this.fit); this.term.open(node);
     this.term.onData(data => this.rpc('terminal-write', data).catch(error => { this.tools.get('terminal').status.textContent = error.message; }));
     this.term.onResize(size => { if (this.entry.state !== 'disconnected') this.rpc('terminal-resize', size).catch(() => {}); });

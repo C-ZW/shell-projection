@@ -76,3 +76,6 @@ dialog form > select { display: block; width: 100%; margin: 18px 0; }
 .external-copy-row{align-items:flex-start}.external-copy-row .webapp-info small{white-space:pre-wrap;overflow-wrap:anywhere}.external-copy-row .webapp-info strong{overflow-wrap:anywhere;font-size:12px}
 #window-dock button span{border:0;box-shadow:none;border-radius:0;text-align:left}#window-dock button:hover>i{transform:none}
 .language-settings label{font-weight:600;margin-right:14px}.language-settings select{min-width:150px}.language-settings p{margin-bottom:0}
+.console-log-panel { display: grid; gap: 6px; margin-bottom: 8px; }
+.console-log-view { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.console-log-keep { display: inline-flex; align-items: center; gap: 4px; }

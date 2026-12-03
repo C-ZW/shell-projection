@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod console_log;
 mod custom_apps;
 mod devices;
 mod external_editor;
@@ -33,6 +34,7 @@ struct Session {
     writes: Mutex<()>,
 }
 struct DesktopState {
+    console_log: console_log::ConsoleLog,
     locale: locale::Locale,
     external_editor: Mutex<external_editor::Store>,
     html_apps: shell_projection_core::html_apps::Store,
@@ -166,6 +168,9 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         let legacy = session(&events_app).is_ok_and(|s| s.generation == generation);
         match event {
             TransportEvent::Terminal(data) => {
+                if current.profile["type"] == "serial" {
+                    state.console_log.append(&event_id, &data);
+                }
                 let _ = events_app.emit_to(
                     "main",
                     "device-terminal",
@@ -268,8 +273,15 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         "serial" => {
             let path = input_text(&config, "path", 4096)?;
             let baud = number(&config, "baudRate", 115200)?;
+            let transport = SerialTransport::connect(path, baud, events)?;
+            state.console_log.start_session(
+                &profile_id,
+                label.as_deref().unwrap_or(path),
+                path,
+                baud,
+            );
             (
-                Arc::new(SerialTransport::connect(path, baud, events)?),
+                Arc::new(transport),
                 Platform::Linux,
                 json!({"type":"serial","path":path,"baudRate":baud,"label":path}),
             )
@@ -336,6 +348,9 @@ fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Val
         let _ = devices::disconnect_all(app);
         app.exit(0);
         return Ok(Value::Null);
+    }
+    if command.starts_with("console-log-") {
+        return console_log::dispatch(app, command, payload);
     }
     if command.starts_with("preferences-") {
         return preferences::dispatch(app, command, payload);
@@ -730,7 +745,24 @@ fn main() {
                 .as_ref()
                 .map(|r| r.join("profile"))
                 .unwrap_or(directory);
+            let console_log = {
+                let notice_app = app.handle().clone();
+                console_log::ConsoleLog::new(
+                    directory.join("serial-logs"),
+                    console_log::MAX_LOG_BYTES,
+                    move |message| {
+                        let _ = notice_app.emit_to("main", "notice", message);
+                    },
+                )
+            };
+            if let Ok(prefs) = preferences::Preferences::new(&directory).read() {
+                console_log.enabled.store(
+                    prefs["serialConsoleLog"].as_bool().unwrap_or(true),
+                    Ordering::Relaxed,
+                );
+            }
             app.manage(DesktopState {
+                console_log,
                 locale: locale::Locale::default(),
                 external_editor: Mutex::new(external_editor::Store::new(&directory)),
                 html_apps: shell_projection_core::html_apps::Store(
