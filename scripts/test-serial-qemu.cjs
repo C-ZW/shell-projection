@@ -412,16 +412,20 @@ async function main() {
       check(verify.stdout.includes('moved'), `device state wrong: ${JSON.stringify(verify.raw)}`);
     });
     await runCase('files.chmod + ls -l', async () => {
-      await must('files.chmod', { path: `${ROOT}/renamed.txt`, mode: '600' });
+      const before = await must('files.stat', `${ROOT}/renamed.txt`);
+      await must('files.chmod', { path: `${ROOT}/renamed.txt`, mode: '640', signature: before.signature });
+      const stale = await invoke('files.chmod', { path: `${ROOT}/renamed.txt`, mode: '600', signature: before.signature });
+      check(stale.error, 'chmod with a stale signature unexpectedly succeeded');
       const verify = await shell(`ls -l ${ROOT}/renamed.txt`);
-      check(verify.stdout.startsWith('-rw-------'), `mode not 600: ${verify.stdout}`);
+      check(verify.stdout.startsWith('-rw-r-----'), `mode not 640: ${verify.stdout}`);
     });
     await runCase('files.remove', async () => {
       await must('files.remove', { path: `${ROOT}/renamed.txt` });
       const verify = await shell(`test ! -e ${ROOT}/renamed.txt && echo gone`);
       check(verify.stdout.includes('gone'), 'file still exists');
-      await must('files.remove', { path: `${ROOT}/xfer`, directory: true });
-      const dir = await shell(`test ! -e ${ROOT}/xfer && echo gone`);
+      await must('files.mkdir', `${ROOT}/empty-dir`);
+      await must('files.remove', { path: `${ROOT}/empty-dir`, directory: true });
+      const dir = await shell(`test ! -e ${ROOT}/empty-dir && echo gone`);
       check(dir.stdout.includes('gone'), 'directory still exists');
     });
     await runCase('processes.list', async () => {
