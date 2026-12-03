@@ -26,6 +26,7 @@ The current scope is a single-user application with declarative custom apps and 
 - **Web apps:** turn a URL into a desktop entry that opens in a native WebView window.
 - **Custom apps:** define forms, tables, lists, buttons, and command-backed views in JSON, with separate targets for read and write operations.
 - **Session-folder search:** target-side `find` and `grep`, scoped to one session and the selected folder.
+- **File history and snapshots:** the PC keeps previous and new content of files changed through MCP sessions, explicit snapshots of directory trees such as `/etc/config`, diffs, and undoable restores. See [file history](docs/history.md).
 - **Shared API and MCP:** explicit operation capabilities, versioned session requests, structured unsupported-operation errors, and a standalone local stdio MCP adapter.
 
 ## Demo videos

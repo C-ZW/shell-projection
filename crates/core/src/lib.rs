@@ -29,5 +29,6 @@ pub mod api;
 pub mod file_jobs;
 pub mod file_ops;
 
+pub mod history;
 pub mod html_apps;
 pub mod operation_catalog;

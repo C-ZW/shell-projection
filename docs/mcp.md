@@ -39,6 +39,10 @@ For agent-authored HTML Apps, `app_schema`, `app_validate`, `app_install`, `app_
 | `device_read` | Invoke a typed read operation using the [API v1 envelope](api.md) |
 | `device_write` | Invoke a typed write operation using the same envelope |
 | `files_transfer` | Copy/cut files or directories between explicit sessions using the shared transfer engine |
+| `history_read` | Read PC-side file history: `history.devices`, `history.files`, `history.versions`, `history.get`, `history.snapshots`, `history.snapshot.get`, `history.diff` |
+| `history_write` | `history.snapshot.create`, `history.restore` (writes the device; recorded and undoable), `history.snapshot.delete` |
+
+Every session created by this server records file history on the PC under its session id, which is stable across reconnects; `session_connect` reports `history.enabled`. History tools take `{apiVersion: 1, operation, device | session, input}`: PC-side operations need only `device`, while snapshot creation, restore and diffs against `{current: true}` need a live `session`. `operations_list` lists history descriptors under `history`. See [file history](history.md).
 
 Tool definitions include operation-specific JSON input schemas and read-only/destructive annotations. The schemas for `device_read` and `device_write` are generated from the Rust core operation catalog. Call `operations_list` after connecting; use its optional `operation` filter to inspect a single operation, or `includeUnsupported: true` to see missing capabilities and adapter alternatives. Applications should use capability discovery before choosing an operation. Operation failures use MCP `isError: true` with a structured `{error: {code, message, recovery}}` payload; success returns `{data: ...}`. Both also include a JSON text content block for clients without structured-content support.
 

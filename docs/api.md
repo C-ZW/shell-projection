@@ -65,6 +65,8 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Session | `terminal.resize` | `{cols, rows}` | `null` |
 | Session | `serial.probe` | `null` | Device information after switching to GUI mode |
 
+PC-side file history and snapshots use a separate envelope addressed by device id (`history.devices`, `history.files`, `history.versions`, `history.get`, `history.snapshots`, `history.snapshot.get`, `history.diff`, `history.snapshot.create`, `history.restore`, `history.snapshot.delete`). When history is attached to a session, `files.write`/`files.create` results may include `historyWarning`, and `files.rename`/`files.remove`/`files.install` return `{historyWarning}` instead of `null` when a previous state could not be stored. See [file history](history.md).
+
 The transfer engine also uses typed `files.chunk`, `files.append`, and `files.install` primitives. The desktop does not expose those primitives as arbitrary device commands. Binary transfer uses the job API below rather than loading a whole file into a WebView.
 
 File content versions are SHA-256 hashes. Metadata signatures are opaque equality tokens, not content hashes. `modified` is Unix time in seconds; `mode` is octal text; UID/GID are numeric identifiers. Neither metadata checks nor shell replacement provide an atomic cross-process transaction.
