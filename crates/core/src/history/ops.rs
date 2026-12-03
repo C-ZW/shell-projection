@@ -563,10 +563,14 @@ fn current(driver: &Driver, path: &str) -> Result<Current> {
 
 /// (path, size, mode, content when requested)
 type WalkedFile = (String, u64, Option<String>, Option<Arc<Vec<u8>>>);
+const ENTRY_LIMIT: &str = "entry limit reached (20000)";
 struct Walked {
     files: Vec<WalkedFile>,
     skipped: Vec<Skipped>,
     truncated: bool,
+    /// Paths still pending when the entry limit stopped the walk: nothing at
+    /// or below them was visited.
+    unvisited: Vec<String>,
 }
 /// Walk regular files under `roots` without following symbolic links. Content
 /// is read only for paths accepted by `want`.
@@ -582,6 +586,7 @@ fn walk(
         files: Vec::new(),
         skipped: Vec::new(),
         truncated: false,
+        unvisited: Vec::new(),
     };
     let mut total = 0u64;
     let mut visited = 0usize;
@@ -600,7 +605,8 @@ fn walk(
         visited += 1;
         if visited > 20_000 {
             walked.truncated = true;
-            skip(&mut walked, &path, "entry limit reached (20000)");
+            skip(&mut walked, &path, ENTRY_LIMIT);
+            walked.unvisited = pending.drain(..).map(|(p, _)| p).collect();
             break;
         }
         // Children use the type from their directory listing; roots are stat'ed.
@@ -1009,9 +1015,12 @@ fn diff(
                 if !in_scope || seen.contains(&entry.path) {
                     continue;
                 }
-                // Not found as a regular file now: removed, or skipped by the walk.
+                // Not found as a regular file now: removed, or skipped or
+                // never reached by the walk.
                 if let Some(skip) = walked.skipped.iter().find(|s| under(&entry.path, &s.path)) {
                     files.push(json!({"path":entry.path,"status":"unknown","reason":skip.reason}));
+                } else if walked.unvisited.iter().any(|p| under(&entry.path, p)) {
+                    files.push(json!({"path":entry.path,"status":"unknown","reason":ENTRY_LIMIT}));
                 } else {
                     let mut file = compare(
                         &entry.path,
@@ -1065,14 +1074,15 @@ fn not_covered(snapshot: &Snapshot, path: &str) -> Option<String> {
         .truncated
         .then(|| "the snapshot was truncated".into())
 }
-/// The most specific snapshot root containing `path`. The walk reached the
-/// path from it without following a symbolic link.
+/// The outermost snapshot root containing `path`: parents are checked from
+/// it, since checking from an inner root (possibly the path itself) would
+/// skip the directories between them.
 fn root_of(snapshot: &Snapshot, path: &str) -> Option<String> {
     snapshot
         .roots
         .iter()
         .filter(|r| under(path, r))
-        .max_by_key(|r| r.len())
+        .min_by_key(|r| r.len())
         .cloned()
 }
 /// Refuse a snapshot path reached through anything but directories from its
@@ -1299,6 +1309,11 @@ fn restore_one(
     expected: &BTreeMap<String, Value>,
 ) -> Result<Restored> {
     let path = target.path.as_str();
+    if hook::staging(path) {
+        return Err(format!(
+            "INVALID_REQUEST: {path} has the name of an internal staging file, whose changes are not recorded, so a restore could not be undone"
+        ));
+    }
     if let Some(root) = &target.root {
         check_parents(driver, root, path)?;
     }
@@ -1368,9 +1383,17 @@ fn restore_one(
                 now.sha = bytes_now.as_deref().map(sha256);
             }
             if now.exists && now.sha.as_deref() == Some(sha) {
+                // Only the mode may differ. Changing it is recorded (the
+                // content is known), so it can be undone.
+                let want = target.mode.as_deref().and_then(mode_digits);
+                let changes = want.is_some() && now.mode.as_deref().and_then(mode_digits) != want;
+                let mode_error = hook::with_known(path, Arc::new(bytes), || {
+                    fix_mode(driver, path, target.mode.as_deref())
+                })
+                .err();
                 return Ok(Restored {
-                    mode_error: fix_mode(driver, path, target.mode.as_deref()).err(),
-                    ..done("unchanged")
+                    mode_error,
+                    ..done(if changes { "restored" } else { "unchanged" })
                 });
             }
             let new_text = text(&bytes).filter(|t| t.len() <= MAX_FILE);
@@ -1472,18 +1495,17 @@ fn install_bytes(
         }
         let mode = mode.or(now.mode.as_deref()).and_then(mode_digits);
         let mode_error = fix_mode(driver, &stage, mode.as_deref()).err();
-        let expected = if now.exists {
-            now.signature.clone()
-        } else {
-            Value::Null
-        };
-        hook::with_known(path, bytes.clone(), || {
-            write(
-                driver,
-                W::Install,
-                json!({"from":stage,"to":path,"expected":expected}),
-            )
-        })?;
+        let mut install = json!({"from":stage,"to":path,"expected":Value::Null});
+        if now.exists {
+            install["expected"] = now.signature.clone();
+            // A metadata-only signature (no device hash tool, file above the
+            // PC hashing budget) cannot see a same-size rewrite; install
+            // compares the content the PC verified again before the move.
+            if let Some(sha) = &now.sha {
+                install["expectedSha256"] = json!(sha);
+            }
+        }
+        hook::with_known(path, bytes.clone(), || write(driver, W::Install, install))?;
         Ok(mode_error)
     })();
     if result.is_err() {

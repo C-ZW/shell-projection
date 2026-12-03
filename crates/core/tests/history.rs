@@ -1584,3 +1584,588 @@ fn restore_stops_writing_when_recording_is_detached_mid_way() {
     assert_eq!(results[1]["outcome"], "failed", "{results:?}");
     assert_eq!(fs::read_to_string(etc.join("b")).unwrap(), "2\n");
 }
+
+// ---------- tool profiles ----------
+
+/// Tool sets the restore guards are tested on. The reference device is
+/// BusyBox/OpenWrt without `stat` (signatures come from the `ls` fallback),
+/// sometimes without any hash tool (the PC hashes content within a budget).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tools {
+    /// Every macOS tool: native `stat`, `sha256sum`.
+    Native,
+    /// Stock OpenWrt BusyBox: no stat, base64, od, cksum, stty, diff, hostname.
+    OpenWrt,
+    /// OpenWrt without `sha256sum` and `md5sum`.
+    OpenWrtHashless,
+}
+const PROFILES: [Tools; 3] = [Tools::Native, Tools::OpenWrt, Tools::OpenWrtHashless];
+impl Tools {
+    fn keeps(self, tool: &str) -> bool {
+        const OPENWRT_MISSING: &[&str] =
+            &["stat", "base64", "od", "cksum", "stty", "diff", "hostname"];
+        match self {
+            Tools::Native => true,
+            Tools::OpenWrt => !OPENWRT_MISSING.contains(&tool),
+            Tools::OpenWrtHashless => {
+                !OPENWRT_MISSING.contains(&tool) && tool != "sha256sum" && tool != "md5sum"
+            }
+        }
+    }
+}
+/// Canned replies: a command answered without running a shell.
+type Reply = Arc<std::sync::Mutex<Option<Box<dyn FnMut(&str) -> Option<CommandOutput> + Send>>>>;
+/// Local transport whose shell sees only a profile's tools (a PATH of
+/// symlinks), with a hook run before each command and optional replies.
+struct Profiled {
+    local: LocalTransport,
+    path: String,
+    hook: Hook,
+    reply: Reply,
+}
+impl Transport for Profiled {
+    fn exec(
+        &self,
+        command: &str,
+        options: ExecOptions,
+    ) -> shell_projection_core::Result<CommandOutput> {
+        if let Some(hook) = self.hook.lock().unwrap().as_mut() {
+            hook(command);
+        }
+        if let Some(reply) = self.reply.lock().unwrap().as_mut()
+            && let Some(output) = reply(command)
+        {
+            return Ok(output);
+        }
+        self.local.exec(
+            &format!("PATH={}; export PATH\n{command}", quote(&self.path)),
+            options,
+        )
+    }
+    fn connected(&self) -> bool {
+        self.local.connected()
+    }
+    fn disconnect(&self) {
+        self.local.disconnect()
+    }
+}
+struct Dev {
+    driver: Arc<Driver>,
+    hook: Hook,
+    reply: Reply,
+    _bin: tempfile::TempDir,
+}
+/// A history-attached session limited to `tools`; `scripts` replace tools
+/// with shell scripts.
+fn profiled(f: &Fixture, tools: Tools, kind: &str, scripts: &[(&str, String)]) -> Dev {
+    let bin = tempfile::tempdir().unwrap();
+    for source in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        for entry in fs::read_dir(source).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if tools.keeps(&name) && !bin.path().join(&name).exists() {
+                let _ = std::os::unix::fs::symlink(entry.path(), bin.path().join(&name));
+            }
+        }
+    }
+    for (name, script) in scripts {
+        let _ = fs::remove_file(bin.path().join(name));
+        fs::write(bin.path().join(name), script).unwrap();
+        fs::set_permissions(bin.path().join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hook: Hook = Default::default();
+    let reply: Reply = Default::default();
+    let d = Driver::new(
+        Arc::new(Profiled {
+            local: LocalTransport::new(silent_events()),
+            path: bin.path().to_str().unwrap().to_owned(),
+            hook: hook.clone(),
+            reply: reply.clone(),
+        }),
+        Platform::Mac,
+        kind,
+    )
+    .unwrap();
+    let info = d.read.invoke(R::Info, Value::Null).unwrap().json().unwrap();
+    let expected = match tools {
+        Tools::Native => "native",
+        Tools::OpenWrt => "shellFallback",
+        Tools::OpenWrtHashless => "hostEmulated",
+    };
+    assert_eq!(
+        info["strategies"]["files.stat"]["strategy"], expected,
+        "{tools:?}"
+    );
+    history::attach(&d, f.history.clone(), &f.device, &json!({"type":"local"})).unwrap();
+    Dev {
+        driver: Arc::new(d),
+        hook,
+        reply,
+        _bin: bin,
+    }
+}
+fn no_staging_left(dir: &Path) -> bool {
+    !fs::read_dir(dir).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".shell-projection-")
+    })
+}
+
+/// Restoring an absent state deletes an unchanged file with every stat
+/// strategy, including the `ls` fallback of stat-less BusyBox devices, and
+/// still keeps a file that changed right before `rm` (R1).
+#[test]
+fn restore_delete_works_with_every_stat_strategy() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("added");
+        let create = || {
+            d.driver
+                .write
+                .invoke(W::Create, json!({"path":path,"content":"v1\n"}))
+                .unwrap();
+            let absent = f.versions(&path)[1].clone();
+            assert_eq!(absent["state"], "absent");
+            absent
+        };
+        let expected = json!({(path.clone()):history::sha256(b"v1\n")});
+        let absent = create();
+        let results = restore(
+            &f,
+            &d.driver,
+            json!({"version":absent["id"],"expected":expected}),
+        );
+        assert_eq!(results[0]["outcome"], "deleted", "{tools:?}: {results:?}");
+        assert!(!Path::new(&path).exists(), "{tools:?}");
+        // A version restore of an absent state needs no expected hash.
+        let absent = create();
+        let results = restore(&f, &d.driver, json!({"version":absent["id"]}));
+        assert_eq!(results[0]["outcome"], "deleted", "{tools:?}: {results:?}");
+        // Changed right before rm: kept.
+        let absent = create();
+        let rm = format!("rm {}", quote(&path));
+        let competing = path.clone();
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains(&rm) {
+                fs::write(&competing, "v2 competing\n").unwrap();
+            }
+        }));
+        let results = restore(
+            &f,
+            &d.driver,
+            json!({"version":absent["id"],"expected":expected}),
+        );
+        *d.hook.lock().unwrap() = None;
+        assert_eq!(
+            results[0]["error"]["code"], "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v2 competing\n");
+    }
+}
+
+/// On a serial session without sha256sum/md5sum, binary content between the
+/// PC hashing budget (64 KiB) and maxFileBytes is restored after the PC
+/// verified the current content; install compares it again right before the
+/// move, whose command re-tests the metadata (R2).
+#[test]
+fn hashless_serial_restore_of_binary_content_is_verified_on_the_pc() {
+    for tools in [Tools::OpenWrtHashless, Tools::OpenWrt, Tools::Native] {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "serial", &[]);
+        let path = f.path("blob.bin");
+        let old: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+        let current: Vec<u8> = (0..100 * 1024).map(|i| (i % 241) as u8).collect();
+        fs::write(&path, &old).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":path,"directory":false}))
+            .unwrap();
+        let before = f.versions(&path)[1].clone();
+        assert_eq!(before["state"], "present");
+        fs::write(&path, &current).unwrap();
+        let results = restore(&f, &d.driver, json!({"version":before["id"]}));
+        assert_eq!(results[0]["outcome"], "restored", "{tools:?}: {results:?}");
+        assert!(results[0]["before"].is_string(), "{tools:?}: {results:?}");
+        assert_eq!(fs::read(&path).unwrap(), old, "{tools:?}");
+
+        // Rewritten in place while the copy is staged: same size, same inode,
+        // same mtime second. Only the content differs.
+        fs::write(&path, &current).unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let competing: Vec<u8> = current.iter().map(|b| b ^ 0x5a).collect();
+        let (target, bytes) = (path.clone(), competing.clone());
+        let once = AtomicUsize::new(0);
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains("cat >>") && once.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs::write(&target, &bytes).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+            }
+        }));
+        let results = restore(&f, &d.driver, json!({"version":before["id"]}));
+        *d.hook.lock().unwrap() = None;
+        assert_eq!(
+            results[0]["error"]["code"], "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), competing, "{tools:?}");
+
+        // Changed right before the move: the moving command refuses.
+        let target = quote(&path);
+        let short = path.clone();
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains("mv -f") && command.contains(&target) {
+                fs::write(&short, b"short").unwrap();
+            }
+        }));
+        let results = restore(&f, &d.driver, json!({"version":before["id"]}));
+        *d.hook.lock().unwrap() = None;
+        assert_eq!(
+            results[0]["error"]["code"], "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"short", "{tools:?}");
+        assert!(no_staging_left(&f.root), "{tools:?}");
+    }
+}
+
+/// With several snapshot roots, the parents of a path are checked from the
+/// outermost root containing it, so a root equal to the file does not skip
+/// the check (R3).
+#[test]
+fn restore_checks_parents_from_the_outermost_snapshot_root() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let cfg = f.root.join("cfg");
+        fs::create_dir_all(cfg.join("sub")).unwrap();
+        let a = cfg.join("sub/a");
+        fs::write(&a, "captured\n").unwrap();
+        let snapshot = f.call(
+            Write,
+            "history.snapshot.create",
+            Some(&d.driver),
+            json!({"roots":[cfg.to_str().unwrap(), a.to_str().unwrap()]}),
+        );
+        let outside = f.root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("a"), "outside\n").unwrap();
+        fs::remove_dir_all(cfg.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, cfg.join("sub")).unwrap();
+        for input in [
+            json!({"snapshot":snapshot["id"]}),
+            json!({"snapshot":snapshot["id"],"paths":[a.to_str().unwrap()]}),
+        ] {
+            let results = restore(&f, &d.driver, input);
+            assert!(!results.is_empty());
+            for result in &results {
+                assert_eq!(
+                    result["error"]["code"], "CONFLICT",
+                    "{tools:?}: {results:?}"
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(outside.join("a")).unwrap(),
+            "outside\n",
+            "{tools:?}"
+        );
+    }
+}
+
+/// A file whose name merely starts like the tool's staging names is recorded
+/// like any other, so a restore over it keeps an undo copy or is refused; a
+/// name identical to a generated staging name is refused (R4a).
+#[test]
+fn restore_records_files_named_like_staging_files() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig {
+            max_file_bytes: 16,
+            ..Default::default()
+        });
+        let d = profiled(&f, tools, "local", &[]);
+        let dir = f.root.join("etc");
+        fs::create_dir(&dir).unwrap();
+        let notes = dir.join(".shell-projection-notes");
+        fs::write(&notes, "old\n").unwrap();
+        let snapshot = snapshot_of(&f, &d.driver, &dir);
+        // Too large to store as the undo copy: refused, untouched.
+        fs::write(&notes, "x".repeat(40)).unwrap();
+        let results = restore(&f, &d.driver, json!({"snapshot":snapshot["id"]}));
+        assert_eq!(results[0]["outcome"], "failed", "{tools:?}: {results:?}");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "x".repeat(40));
+        // Small enough: restored with a before version.
+        fs::write(&notes, "new\n").unwrap();
+        let results = restore(&f, &d.driver, json!({"snapshot":snapshot["id"]}));
+        assert_eq!(results[0]["outcome"], "restored", "{tools:?}: {results:?}");
+        assert!(results[0]["before"].is_string(), "{tools:?}: {results:?}");
+        assert!(results[0].get("historyWarning").is_none(), "{results:?}");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "old\n");
+
+        // Exactly a generated staging name: its writes are not recorded, so
+        // a restore refuses it instead of writing without an undo copy.
+        let other = f.root.join("other");
+        fs::create_dir(&other).unwrap();
+        let staged = other.join(format!(".shell-projection-restore-{}", "0".repeat(32)));
+        fs::write(&staged, "old\n").unwrap();
+        let snapshot = snapshot_of(&f, &d.driver, &other);
+        fs::write(&staged, "new\n").unwrap();
+        let results = restore(&f, &d.driver, json!({"snapshot":snapshot["id"]}));
+        assert_eq!(results[0]["outcome"], "failed", "{tools:?}: {results:?}");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "new\n");
+    }
+}
+
+/// A restore whose content already matches but whose mode differs changes
+/// the mode, says so, and records it so it can be undone (R4b).
+#[test]
+fn restoring_only_the_mode_is_recorded_and_undoable() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("token");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":path,"directory":false}))
+            .unwrap();
+        let public = f.versions(&path)[1].clone();
+        assert_eq!(public["mode"], "644");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let results = restore(&f, &d.driver, json!({"version":public["id"]}));
+        assert_eq!(results[0]["outcome"], "restored", "{tools:?}: {results:?}");
+        assert_eq!(mode(&path), 0o644, "{tools:?}");
+        let before = f
+            .versions(&path)
+            .into_iter()
+            .find(|v| v["id"] == results[0]["before"])
+            .unwrap_or_else(|| panic!("{tools:?}: no before version: {results:?}"));
+        assert_eq!(before["mode"], "600", "{before}");
+        let after = f.versions(&path)[0].clone();
+        assert_eq!(after["id"], results[0]["after"], "{results:?}");
+        assert_eq!(after["mode"], "644", "{after}");
+        let undo = restore(&f, &d.driver, json!({"version":results[0]["before"]}));
+        assert_eq!(undo[0]["outcome"], "restored", "{tools:?}: {undo:?}");
+        assert_eq!(mode(&path), 0o600, "{tools:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "same\n");
+        // Nothing to change: unchanged, nothing recorded.
+        let count = f.versions(&path).len();
+        let again = restore(&f, &d.driver, json!({"version":results[0]["before"]}));
+        assert_eq!(again[0]["outcome"], "unchanged", "{tools:?}: {again:?}");
+        assert_eq!(f.versions(&path).len(), count);
+    }
+}
+
+/// Installing over an existing file re-tests `expected` in the same device
+/// command as the move, for files.install and for binary restores (R5).
+#[test]
+fn install_over_a_file_rechecks_expected_in_the_moving_command() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let target = f.path("target");
+        fs::write(&target, "old\n").unwrap();
+        let staged = f.path("staged");
+        fs::write(&staged, "new\n").unwrap();
+        let st = d
+            .driver
+            .read
+            .invoke(R::Stat, json!({"path":target,"strong":true}))
+            .unwrap()
+            .json()
+            .unwrap();
+        let quoted = quote(&target);
+        let competing = target.clone();
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains("mv -f") && command.contains(&quoted) {
+                fs::write(&competing, "competing write\n").unwrap();
+            }
+        }));
+        let refused = d
+            .driver
+            .write
+            .invoke(
+                W::Install,
+                json!({"from":staged,"to":target,"expected":st["signature"]}),
+            )
+            .unwrap_err();
+        *d.hook.lock().unwrap() = None;
+        assert!(refused.starts_with("CONFLICT"), "{tools:?}: {refused}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "competing write\n");
+
+        // A binary restore over an existing binary file.
+        let bin = f.path("firmware");
+        fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":bin,"directory":false}))
+            .unwrap();
+        let present = f.versions(&bin)[1].clone();
+        fs::write(&bin, [9u8, 0, 9]).unwrap();
+        let quoted = quote(&bin);
+        let competing = bin.clone();
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains("mv -f") && command.contains(&quoted) {
+                fs::write(&competing, "competing\n").unwrap();
+            }
+        }));
+        let results = restore(&f, &d.driver, json!({"version":present["id"]}));
+        *d.hook.lock().unwrap() = None;
+        assert_eq!(
+            results[0]["error"]["code"], "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(fs::read_to_string(&bin).unwrap(), "competing\n");
+        assert!(no_staging_left(&f.root), "{tools:?}");
+    }
+}
+
+/// When the walk stops at its entry limit, snapshot files it never reached
+/// are unknown in a diff with the device, not removed (R7).
+#[test]
+fn diff_reports_files_beyond_the_walk_entry_limit_as_unknown() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let etc = f.root.join("etc");
+        let a = etc.join("a");
+        fs::create_dir_all(&a).unwrap();
+        let z = etc.join("z.conf");
+        fs::write(&z, "z\n").unwrap();
+        let snapshot = snapshot_of(&f, &d.driver, &etc);
+        assert_eq!(snapshot["files"], 1, "{snapshot}");
+        // The device now lists 20001 directories under etc/a; the listings
+        // are answered without a shell to keep the test fast.
+        let mut listing = Vec::new();
+        for n in 0..20_001 {
+            listing.extend_from_slice(format!("directory\0d{n}\0").as_bytes());
+        }
+        let a = a.to_str().unwrap().to_owned();
+        let (big, sub) = (format!("cd {} ||", quote(&a)), format!("cd '{a}/d"));
+        *d.reply.lock().unwrap() = Some(Box::new(move |command: &str| {
+            let stdout = if command.starts_with(&big) {
+                listing.clone()
+            } else if command.starts_with(&sub) {
+                Vec::new()
+            } else {
+                return None;
+            };
+            Some(CommandOutput {
+                stdout,
+                stderr: Vec::new(),
+                code: 0,
+            })
+        }));
+        let diff = f.call(
+            Read,
+            "history.diff",
+            Some(&d.driver),
+            json!({"from":{"snapshot":snapshot["id"]},"to":{"current":true}}),
+        );
+        *d.reply.lock().unwrap() = None;
+        let entry = diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == z.to_str().unwrap())
+            .unwrap_or_else(|| panic!("{tools:?}: z.conf missing"))
+            .clone();
+        assert_eq!(entry["status"], "unknown", "{tools:?}: {entry}");
+        assert!(diff["removed"].as_array().unwrap().is_empty(), "{tools:?}");
+    }
+}
+
+/// Two writers installing to the same absent destination cannot both
+/// succeed: the name is claimed atomically (`ln` fails when it exists), so a
+/// destination created after the absence test is not overwritten (R8).
+#[test]
+fn installs_to_the_same_absent_destination_cannot_both_succeed() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let dest = f.path("dest");
+        // A competing writer creates the destination right before the tool
+        // that places the staged file runs.
+        let racer = |tool: &str| {
+            format!(
+                "#!/bin/sh\nfor last do :; done\nif [ \"$last\" = {} ] && [ ! -e \"$last\" ]; then printf 'competing\\n' > \"$last\"; fi\nexec /bin/{tool} \"$@\"\n",
+                quote(&dest)
+            )
+        };
+        let d = profiled(
+            &f,
+            tools,
+            "local",
+            &[("mv", racer("mv")), ("ln", racer("ln"))],
+        );
+        let staged = f.path("staged");
+        fs::write(&staged, "mine\n").unwrap();
+        let refused = d
+            .driver
+            .write
+            .invoke(W::Install, json!({"from":staged,"to":dest,"expected":null}))
+            .unwrap_err();
+        assert!(refused.starts_with("CONFLICT"), "{tools:?}: {refused}");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "competing\n");
+
+        // A binary restore to the absent path.
+        fs::write(&dest, [0u8, 1, 2]).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":dest,"directory":false}))
+            .unwrap();
+        let present = f.versions(&dest)[1].clone();
+        let results = restore(&f, &d.driver, json!({"version":present["id"]}));
+        assert_eq!(
+            results[0]["error"]["code"], "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "competing\n");
+        assert!(no_staging_left(&f.root), "{tools:?}");
+        // Without a competing writer the install succeeds and leaves no
+        // staging name behind.
+        let other = f.path("other");
+        fs::write(&staged, "mine\n").unwrap();
+        d.driver
+            .write
+            .invoke(
+                W::Install,
+                json!({"from":staged,"to":other,"expected":null}),
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "mine\n");
+        assert!(!Path::new(&staged).exists(), "{tools:?}");
+    }
+    // Where hard links fail (FAT, no `ln`), the tested `mv` still installs.
+    let f = fixture(HistoryConfig::default());
+    let d = profiled(
+        &f,
+        Tools::OpenWrt,
+        "local",
+        &[("ln", "#!/bin/sh\nexit 1\n".into())],
+    );
+    let (staged, dest) = (f.path("staged"), f.path("dest"));
+    fs::write(&staged, "mine\n").unwrap();
+    d.driver
+        .write
+        .invoke(W::Install, json!({"from":staged,"to":dest,"expected":null}))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "mine\n");
+    assert!(!Path::new(&staged).exists());
+    fs::write(&staged, "again\n").unwrap();
+    let refused = d
+        .driver
+        .write
+        .invoke(W::Install, json!({"from":staged,"to":dest,"expected":null}))
+        .unwrap_err();
+    assert!(refused.starts_with("CONFLICT"), "{refused}");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "mine\n");
+}
