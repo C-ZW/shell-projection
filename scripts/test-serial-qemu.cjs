@@ -550,6 +550,37 @@ async function main() {
       check(result.stdout.includes('cleaned'), `cleanup failed: ${JSON.stringify(result.raw)}`);
     });
 
+    // Last, because it restarts the guest. OpenWrt's `reboot` returns at once and the old shell
+    // lives on for a few seconds; the client sends nothing until the guest had time to restart
+    // (see docs/drivers.md, Serial: a request in flight when the shell is killed can still cost
+    // QEMU's console input), then reconnects until GUI mode works on the new boot.
+    await runCase('reconnect after reboot', async () => {
+      const bootId = async () => (await shell('cat /proc/sys/kernel/random/boot_id')).stdout.trim();
+      const before = await bootId();
+      check(/^[0-9a-f-]{36}$/.test(before), `boot id: ${before}`);
+      const reboot = await invoke('programs.run', { command: 'reboot', cwd: '/tmp' });
+      await sleep(12000);
+      const started = Date.now();
+      const errors = [];
+      while (Date.now() - started < 120000) {
+        const connected = await tool('session_connect', { type: 'serial', path: pty, baudRate: 115200 });
+        const error = connected.structuredContent?.error;
+        if (!error) {
+          const id = connected.structuredContent.data.session;
+          const out = await tool('device_write', { apiVersion: 1, session: id, operation: 'programs.run', input: { command: 'cat /proc/sys/kernel/random/boot_id', cwd: '/tmp' } });
+          const after = String(out.structuredContent?.data?.stdout ?? '').trim();
+          if (/^[0-9a-f-]{36}$/.test(after) && after !== before) {
+            return { rebootResult: reboot.error?.code ?? 'ok', attempts: errors.length + 1, secondsAfterWait: Math.round((Date.now() - started) / 1000), errors: [...new Set(errors)] };
+          }
+          errors.push(out.structuredContent?.error?.message ?? `same boot id ${after}`);
+        } else {
+          errors.push(error.message);
+        }
+        await sleep(2000);
+      }
+      throw new Error(`GUI mode did not come back on a new boot: ${[...new Set(errors)].join(' | ').slice(0, 400)}`);
+    });
+
     await tool('session_disconnect', { session }).catch(() => {});
     await writeReport();
     return report;

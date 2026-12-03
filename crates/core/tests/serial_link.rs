@@ -95,12 +95,10 @@ impl Faults {
                 }
                 .unwrap_or_else(|_| panic!("{SEED_VAR}={text} is not a number"))
             }
-            Err(_) => {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos() as u64
-            }
+            Err(_) => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64,
         };
         eprintln!(
             "fault seed: {seed:#x} (replay with {SEED_VAR}={seed:#x}; thread {:?})",
@@ -625,6 +623,9 @@ fn build(opts: Opts) -> Rig {
     let profile = opts.profile;
     let (master, slave) = open_pty();
     let child = spawn_on(&slave, &dir, &tmpdir, profile);
+    // Not `unwrap_or_default`: only `Faults::new` seeds the fault streams
+    // and prints the seed.
+    #[allow(clippy::unwrap_or_default)]
     let faults = opts.faults.unwrap_or_else(Faults::new);
     faults.baud.store(opts.baud, Ordering::SeqCst);
     let config = SerialConfig {
@@ -1374,15 +1375,22 @@ fn serial_target_not_reading_input_is_left_without_a_backlog() {
     use std::os::fd::AsRawFd;
     let (master, slave) = open_pty();
     let path = pty_name(&slave);
-    let transport =
-        SerialTransport::connect(&path, 115200, shell_projection_core::transport::silent_events())
-            .unwrap();
+    let transport = SerialTransport::connect(
+        &path,
+        115200,
+        shell_projection_core::transport::silent_events(),
+    )
+    .unwrap();
     let started = Instant::now();
     let error = transport.gui_mode(true).unwrap_err();
     assert_eq!(error, E_NOT_READING);
     // Given up after two unanswered pings (2.5 s each), not after reply
     // timeouts and resync rounds.
-    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(transport.connected() && !transport.gui_active());
     // Whatever the "guest" reads now is at most the first piece of one line.
     let mut buf = [0u8; 4096];

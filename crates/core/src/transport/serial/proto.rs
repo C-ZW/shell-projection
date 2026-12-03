@@ -682,6 +682,10 @@ pub(super) struct Proto {
     /// Whether the session shell answers `PING` (it does unless echo is off
     /// and its prompt is empty); without that, `send` cannot ping.
     pings: bool,
+    /// The end of the session shell's prompt, learned at takeover. Only an
+    /// answer that ends in it counts: a kernel message printed meanwhile
+    /// (as during a shutdown) must not pass for the shell.
+    prompt: Option<Vec<u8>>,
     /// When the target was found not taking input (see `not_reading`).
     mute: Option<Instant>,
 }
@@ -747,6 +751,7 @@ impl Proto {
             trace: std::env::var_os("SHELL_PROJECTION_SERIAL_TRACE").is_some(),
             last_rx: None,
             pings: true,
+            prompt: None,
             mute: None,
         }
     }
@@ -901,44 +906,101 @@ impl Proto {
     }
 
     /// Types `PING` (twice at most: line noise can eat the first) and waits
-    /// for any answer.
+    /// for the answer.
     fn ping(&mut self) -> Result<(), Fail> {
         for _ in 0..2 {
-            if self.trace {
-                eprintln!("serial> {:?} (ping)", String::from_utf8_lossy(PING));
-            }
-            self.link
-                .write_all(PING)
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            if self.heard_within(STALL)? {
+            if self.pinged(STALL)? {
                 return Ok(());
             }
         }
         Err(self.not_reading(PING.len() * 2))
     }
 
-    /// Reads until the target sends anything, for at most `wait`.
-    fn heard_within(&mut self, wait: Duration) -> Result<bool, Fail> {
+    /// Types `PING` and reads for at most `wait` until the answer: one that
+    /// ends in the learned prompt, or (before one is known) any byte.
+    fn pinged(&mut self, wait: Duration) -> Result<bool, Fail> {
+        if self.trace {
+            eprintln!("serial> {:?} (ping)", String::from_utf8_lossy(PING));
+        }
+        self.link
+            .write_all(PING)
+            .map_err(|e| Fail::Link(e.to_string()))?;
         let end = Instant::now() + wait;
+        let mut answer = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             self.check_live()?;
             let now = Instant::now();
             if now >= end {
+                if self.trace {
+                    eprintln!(
+                        "serial: no answer to ping: {:?}",
+                        String::from_utf8_lossy(&answer)
+                    );
+                }
                 return Ok(false);
             }
             let n = self
                 .link
                 .read(&mut buf, (end - now).min(Duration::from_millis(100)))
                 .map_err(|e| Fail::Link(e.to_string()))?;
-            if n > 0 {
-                if self.trace {
-                    eprintln!("serial: heard {:?}", String::from_utf8_lossy(&buf[..n.min(80)]));
-                }
-                self.absorb(&buf[..n]);
+            self.absorb(&buf[..n]);
+            answer.extend_from_slice(&buf[..n]);
+            let done = match &self.prompt {
+                Some(p) => answer.windows(p.len()).any(|w| w == p.as_slice()),
+                None => !answer.is_empty(),
+            };
+            if done {
                 return Ok(true);
             }
         }
+    }
+
+    /// Learns what the session shell prints for `PING`: the end of its
+    /// prompt (see `prompt`), or nothing if it prints no prompt.
+    fn learn_prompt(&mut self) -> Result<(), Fail> {
+        self.link
+            .write_all(PING)
+            .map_err(|e| Fail::Link(e.to_string()))?;
+        let end = Instant::now() + self.reply_timeout(PING.len(), 64);
+        let mut answer: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        while Instant::now() < end {
+            self.check_live()?;
+            // Once the answer started, it is complete after 150 ms of quiet.
+            let wait = if answer.is_empty() {
+                end - Instant::now()
+            } else {
+                Duration::from_millis(150)
+            };
+            let n = self
+                .link
+                .read(&mut buf, wait.min(Duration::from_millis(150)))
+                .map_err(|e| Fail::Link(e.to_string()))?;
+            if n == 0 && !answer.is_empty() {
+                break;
+            }
+            self.absorb(&buf[..n]);
+            answer.extend_from_slice(&buf[..n]);
+        }
+        let line = answer
+            .rsplit(|b| *b == b'\n')
+            .next()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|b| *b != b'\r')
+            .collect::<Vec<u8>>();
+        self.prompt = (line.len() >= 2).then(|| line[line.len().saturating_sub(4)..].to_vec());
+        self.pings = self.prompt.is_some();
+        if self.trace {
+            eprintln!(
+                "serial: ping answer {:?}, prompt end {:?}",
+                String::from_utf8_lossy(&answer),
+                self.prompt.as_deref().map(String::from_utf8_lossy)
+            );
+        }
+        Ok(())
     }
 
     /// The target takes no input: drop what is queued for it, leave GUI
@@ -1099,13 +1161,8 @@ impl Proto {
         // died must not be left with it (see `send`). No answer is not
         // final here, since a program reading the console with echo off
         // answers nothing until a later prelude interrupts it.
-        if self.pings {
-            self.link
-                .write_all(PING)
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            if !self.heard_within(self.reply_timeout(PING.len(), 64))? {
-                return Ok(None);
-            }
+        if self.pings && !self.pinged(self.reply_timeout(PING.len(), 64))? {
+            return Ok(None);
         }
         let tag = self.tag();
         // The marker is sent twice: the reply has no checksum, and a marker
@@ -1304,6 +1361,7 @@ impl Proto {
     pub(super) fn takeover(&mut self) -> Result<(), Fail> {
         self.ready = None;
         self.pings = true;
+        self.prompt = None;
         self.seen.clear();
         self.drain(Duration::from_millis(100))?;
         // Kernel or bootloader output still arriving: typing now could stop
@@ -1318,7 +1376,9 @@ impl Proto {
         }
         // Tool discovery, validated against a fixed vocabulary. A garbled
         // request reads as "absent", so the scan is repeated and merged.
-        const GENERAL: [&str; 9] = ["wc", "dd", "cat", "rm", "mkdir", "mv", "stty", "sh", "printf"];
+        const GENERAL: [&str; 9] = [
+            "wc", "dd", "cat", "rm", "mkdir", "mv", "stty", "sh", "printf",
+        ];
         let mut tools: Vec<String> = Vec::new();
         for round in 0..3 {
             let found = self.request(
@@ -1579,15 +1639,9 @@ printf '\036K%s\037' {tag}
             return Err(e);
         }
         self.drain(Duration::from_millis(50))?;
-        // With echo now off, does the shell still answer `PING` (its
+        // With echo now off, does the shell still answer `PING` (with its
         // prompt)? If not, requests cannot ping it (see `send`).
-        self.link
-            .write_all(PING)
-            .map_err(|e| Fail::Link(e.to_string()))?;
-        self.pings = self.heard_within(self.reply_timeout(PING.len(), 64))?;
-        if self.trace {
-            eprintln!("serial: shell answers ping: {}", self.pings);
-        }
+        self.learn_prompt()?;
         self.drain(Duration::from_millis(50))?;
         self.seen.clear();
         Ok(())
@@ -2518,13 +2572,17 @@ mod tests {
         let boot = "[    0.318823] init: Console is alive\r\n[    0.330686] init: - preinit -\r\n";
         assert!(early_kernel_lines(boot));
         // One line (possibly altered by noise) is not enough.
-        assert!(!early_kernel_lines("[    2.123456] usb 1-1: new device\r\n"));
+        assert!(!early_kernel_lines(
+            "[    2.123456] usb 1-1: new device\r\n"
+        ));
         // Late kernel messages are not a boot.
         assert!(!early_kernel_lines(
             "[   42.123456] usb 1-1: a\r\n[ 1234.000001] usb 1-1: b\r\n"
         ));
         // Shell text with brackets.
-        assert!(!early_kernel_lines("[ -d $d ]&&[ 1.5 = 2 ]&&[    1.23] [ 12.123456]"));
+        assert!(!early_kernel_lines(
+            "[ -d $d ]&&[ 1.5 = 2 ]&&[    1.23] [ 12.123456]"
+        ));
     }
 
     #[test]
