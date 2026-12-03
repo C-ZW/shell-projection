@@ -253,7 +253,7 @@ See the [driver reference](docs/drivers.md) for routing examples and operation c
 | File metadata / permissions | Supported | `stat` / `chmod`; without `stat`, `ls -lnd` + content-hash signatures | Same; verified on OpenWrt 25.12 (no `stat`) |
 | Command execution | Supported | Supported | Supported (staged; no line-length limit) |
 | Process listing and SIGTERM | macOS `ps` | Linux `/proc` | Linux `/proc` |
-| Interactive terminal | Use the program launcher | Separate SSH PTY | Login mode; mutually exclusive with GUI mode |
+| Interactive terminal | Use the program launcher | Separate SSH PTY | Console mode; mutually exclusive with GUI mode (**Back to Console** switches back) |
 
 When a target lacks a tool, the PC compensates instead of reporting the operation unsupported. Each operation is resolved once per connection to `native`, `shellFallback`, `hostEmulated` or `unsupported`, and the capability report shows which one is used, with its precision (for example, mtime to the second). The minimum target is a POSIX `sh` with `printf`, `test`, `cd` and globs, plus `cat`, `ls`, `wc`, `mv`, `rm` and `mkdir`; see [drivers](docs/drivers.md#能力替代capability-substitution).
 
@@ -345,7 +345,12 @@ This starts two independent OpenSSH containers and the native Tauri application 
 - Rename checks and PID identity checks can race with other processes. Process termination sends SIGTERM; it does not guarantee that the process has exited.
 - Removal does not use a trash folder. Only empty directories can be removed.
 - Local operations follow macOS permissions and privacy controls. The application does not automatically elevate privileges.
-- Serial commands execute sequentially. Commands and stdin are staged in short, checksummed chunks and verified before they run; corrupted frames are retried, and the connection closes only on link failure or exhausted retries. A command timeout sends Ctrl-C and keeps the session when the shell answers again. Line noise that a tty interprets as a control character (Ctrl-C, or Ctrl-D at an empty prompt when `stty` is unavailable) can still interrupt a command or log the shell out.
+- Serial commands execute sequentially. Commands and stdin are staged in short, checksummed chunks and verified before they run, and a staged command runs at most once. Damaged frames are retried at once; if retries run out but the shell still answers a resync, only that operation fails and the error says whether the command ran. The connection closes only on link failure, or when the shell stops answering without a reboot/login sign. A command timeout sends Ctrl-C and keeps the session.
+- Serial ports are opened exclusively (lock file plus `flock` on the device): a second Shell Projection process, such as the MCP server while the desktop holds the port, is refused at once. Programs that do not use `flock` (for example `screen`) are not blocked.
+- stdout and stderr of serial commands are returned separately; `max_bytes` bounds both together. Their relative ordering is not preserved. Background children that keep stdout open do not delay the result.
+- If the device reboots or its shell is logged out or replaced while in Serial GUI mode, the session returns to the console with a notice; log in again and re-enable Serial GUI. Once bootloader or kernel output appears, the transport sends nothing more (input during boot can stop autoboot), and enabling Serial GUI while boot messages are still arriving is refused without sending input; a silent stretch of a boot cannot be told apart from an idle shell. **Back to Console** in the serial device window leaves GUI mode without reconnecting (it restores the terminal settings and removes the staging directory).
+- A full or read-only staging area is reported with the directory and free space; the staged files are removed and the session stays usable.
+- Line noise that a tty interprets as a control character (Ctrl-C, or Ctrl-D/Ctrl-Z when `stty` is unavailable, as on stock OpenWrt) can still interrupt a command or log the shell out. This is not prevented; a logout is detected afterwards and returns the session to the console.
 - Only the trusted local desktop can invoke native device operations. External web-app windows have no Tauri capabilities and do not receive connection or terminal events. External navigation is limited to HTTP/HTTPS URLs without embedded credentials.
 
 ## Repository layout

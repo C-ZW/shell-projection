@@ -15,6 +15,26 @@ pub trait SerialLink: Send {
     fn write_all(&mut self, data: &[u8]) -> io::Result<()>;
 }
 
+/// Stand-in after the transport closed its link: the real descriptor (and
+/// with it the port locks) is dropped at once, even while other handles to
+/// the transport are still alive.
+pub(super) struct ClosedLink;
+
+impl SerialLink for ClosedLink {
+    fn read(&mut self, _: &mut [u8], _: Duration) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "serial link closed",
+        ))
+    }
+    fn write_all(&mut self, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "serial link closed",
+        ))
+    }
+}
+
 /// `serialport` backed link (used where raw descriptors are unavailable).
 pub struct PortLink(pub Box<dyn serialport::SerialPort>);
 
@@ -62,11 +82,14 @@ mod fd {
     /// Raw file-descriptor link (serial device, pty slave or pty master).
     pub struct FdLink {
         fd: OwnedFd,
+        /// Cross-process lock file held for the lifetime of the link.
+        _lock: Option<std::fs::File>,
     }
 
     impl FdLink {
         /// Wraps an already configured descriptor. It is switched to
         /// non-blocking mode; reads and writes are driven by `poll`.
+        /// No lock is taken: the caller owns the descriptor's exclusivity.
         pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
             let raw = fd.as_raw_fd();
             // SAFETY: fcntl on a descriptor we own.
@@ -76,10 +99,15 @@ mod fd {
                     return Err(io::Error::last_os_error());
                 }
             }
-            Ok(Self { fd })
+            Ok(Self { fd, _lock: None })
+        }
+
+        pub(in super::super) fn set_lock(&mut self, lock: std::fs::File) {
+            self._lock = Some(lock);
         }
 
         /// Opens a tty path without `serialport`: raw mode, best-effort baud.
+        /// The descriptor is locked (`flock`) before its settings are touched.
         pub fn open_raw(path: &str, baud: u32) -> io::Result<Self> {
             let c = CString::new(path).map_err(|_| io::Error::other("path contains NUL"))?;
             // SAFETY: plain libc calls on a descriptor we own; termios is zeroed
@@ -93,6 +121,7 @@ mod fd {
                     return Err(io::Error::last_os_error());
                 }
                 let fd = OwnedFd::from_raw_fd(raw);
+                lock_fd(&fd)?;
                 let mut t: libc::termios = std::mem::zeroed();
                 if libc::tcgetattr(raw, &mut t) != 0 {
                     return Err(io::Error::last_os_error());
@@ -139,6 +168,24 @@ mod fd {
             // POLLHUP/POLLERR fall through to read/write, which report the error
             // (or EOF) precisely.
             Ok(true)
+        }
+    }
+
+    /// Takes `flock(LOCK_EX|LOCK_NB)` on a device descriptor. Works for real
+    /// ttys and for pty slaves on macOS and Linux (TIOCEXCL does not stop a
+    /// second open of a pty by the same user on macOS). `WouldBlock` means
+    /// another descriptor holds it; filesystems without flock support are
+    /// tolerated (the lock file still serialises Shell Projection processes).
+    pub(super) fn lock_fd(fd: &OwnedFd) -> io::Result<()> {
+        // SAFETY: flock on a descriptor we own.
+        if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => Err(io::Error::new(io::ErrorKind::WouldBlock, e)),
+            Some(libc::EINTR) => lock_fd(fd),
+            _ => Ok(()),
         }
     }
 
@@ -222,27 +269,124 @@ mod fd {
     }
 }
 
-/// Opens a serial device. Real ports use `serialport`; if that fails (for
-/// example ENOTTY on a macOS pty), the path is opened as a raw tty.
+pub(super) const E_PORT_BUSY: &str = "Serial 連接埠正由另一個 Shell Projection 程序使用";
+
+/// Cross-process port lock file: `<runtime dir>/shell-projection-<uid>/
+/// serial-<device>-<crc>.lock`, keyed by the canonical device path (macOS
+/// `/dev/cu.X` and `/dev/tty.X` share a key). The `flock` on it is released
+/// when the descriptor closes, including on process death. The file itself is
+/// left in place: deleting it would race with a concurrent opener.
+#[cfg(unix)]
+fn lock_file(path: &str) -> Result<std::fs::File, String> {
+    use std::{
+        io::{Read, Seek, Write},
+        os::{
+            fd::AsRawFd,
+            unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        },
+    };
+    let canonical = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    let key = if cfg!(target_os = "macos") {
+        canonical.replacen("/dev/cu.", "/dev/tty.", 1)
+    } else {
+        canonical
+    };
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let dir = base.join(format!("shell-projection-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(format!("Serial 鎖定目錄不安全：{}", dir.display()));
+    }
+    let name: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let file_path = dir.join(format!(
+        "serial-{name}-{:08x}.lock",
+        super::proto::posix_cksum(key.as_bytes())
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&file_path)
+        .map_err(|e| format!("{}: {e}", file_path.display()))?;
+    // SAFETY: flock on a descriptor we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let mut owner = String::new();
+        let _ = file.read_to_string(&mut owner);
+        let owner = owner.trim();
+        return Err(
+            if !owner.is_empty() && owner.bytes().all(|b| b.is_ascii_digit()) {
+                format!("{E_PORT_BUSY}（PID {owner}）")
+            } else {
+                E_PORT_BUSY.to_string()
+            },
+        );
+    }
+    let _ = file.set_len(0);
+    let _ = file.rewind();
+    let _ = write!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Ok(file)
+}
+
+/// Opens a serial device exclusively. A lock file serialises Shell
+/// Projection processes (and transports within one process) before the
+/// device is touched; the device descriptor itself is then `flock`ed, and
+/// real ports additionally get TIOCEXCL from `serialport`. Real ports use
+/// `serialport`; if that fails (for example ENOTTY on a macOS pty), the path
+/// is opened as a raw tty. A second opener fails at once with `E_PORT_BUSY`.
 pub fn open_device(path: &str, baud: u32) -> Result<Box<dyn SerialLink>, String> {
     #[cfg(unix)]
     {
         use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-        match serialport::new(path, baud)
+        let guard = lock_file(path)?;
+        let busy = |e: io::Error| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                E_PORT_BUSY.to_string()
+            } else {
+                e.to_string()
+            }
+        };
+        let mut link = match serialport::new(path, baud)
             .timeout(Duration::from_millis(50))
             .open_native()
         {
             Ok(port) => {
                 // SAFETY: into_raw_fd transfers ownership of the descriptor.
                 let fd = unsafe { OwnedFd::from_raw_fd(port.into_raw_fd()) };
-                FdLink::from_fd(fd)
-                    .map(|l| Box::new(l) as Box<dyn SerialLink>)
-                    .map_err(|e| e.to_string())
+                fd::lock_fd(&fd).map_err(busy)?;
+                FdLink::from_fd(fd).map_err(|e| e.to_string())?
             }
-            Err(primary) => FdLink::open_raw(path, baud)
-                .map(|l| Box::new(l) as Box<dyn SerialLink>)
-                .map_err(|_| primary.to_string()),
-        }
+            Err(primary) => FdLink::open_raw(path, baud).map_err(|e| {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    E_PORT_BUSY.to_string()
+                } else {
+                    primary.to_string()
+                }
+            })?,
+        };
+        link.set_lock(guard);
+        Ok(Box::new(link))
     }
     #[cfg(not(unix))]
     {
