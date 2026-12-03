@@ -7,6 +7,7 @@ const { printSmokeProgress } = require('./smoke-progress.cjs');
 (async () => {
   if (process.platform !== 'darwin') throw new Error('Native UI smoke currently uses the macOS driver');
   execFileSync(process.execPath, ['scripts/build-frontend.cjs'], { stdio: 'inherit' });
+  execFileSync(process.execPath, ['scripts/test-device-editor-races.cjs'], { stdio: 'inherit' });
   execFileSync('cargo', ['build', '--locked', '-p', 'shell-projection'], { stdio: 'inherit' });
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'projection-tauri-'));
   await fs.writeFile(path.join(root, 'device.conf'), 'mode=headless\n');
