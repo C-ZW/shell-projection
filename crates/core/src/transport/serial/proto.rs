@@ -489,6 +489,13 @@ fn parse_status(sid: &str, caps: &Caps, xid: u64, f: &Frame) -> Option<Result<Ru
     })
 }
 
+/// `a:a` → `a`; anything else (a damaged probe reply) → None.
+fn doubled(text: &str) -> Option<String> {
+    let mid = text.len().checked_sub(1)? / 2;
+    let (a, rest) = text.split_at_checked(mid)?;
+    (rest.strip_prefix(':')? == a).then(|| a.to_string())
+}
+
 /// Shell condition that records `xid` as the high-water mark: written to a
 /// temporary file, renamed over `h` (a failed write never truncates `h`) and
 /// read back. True only if `h` now holds exactly `xid`.
@@ -880,14 +887,19 @@ impl Proto {
             std::thread::sleep(Duration::from_millis(60));
         }
         let tag = self.tag();
-        let line = format!(r"printf \\036P%s:%s\\037 {tag} ${{_spd:--}};{}", "\r");
+        // The marker is sent twice: the reply has no checksum, and a marker
+        // altered by line noise must not pass for a different shell.
+        let line = format!(
+            r"printf \\036P%s:%s:%s\\037 {tag} ${{_spd:--}} ${{_spd:--}};{}",
+            "\r"
+        );
         self.send(&line)?;
-        let deadline = Instant::now() + self.reply_timeout(line.len() + prelude.len(), 240);
+        let deadline = Instant::now() + self.reply_timeout(line.len() + prelude.len(), 340);
         Ok(
             match self.wait_frame(deadline, true, |f| {
-                (f.kind == b'P' && f.tag == tag).then(|| f.fields.join(":"))
+                (f.kind == b'P' && f.tag == tag).then(|| doubled(&f.fields.join(":")))
             })? {
-                Wait::Got(marker) => Some(marker),
+                Wait::Got(Some(marker)) => Some(marker),
                 _ => None,
             },
         )
@@ -951,15 +963,18 @@ impl Proto {
             return Ok(());
         };
         if marker != expect {
-            // The probe reply is not checksummed: look once more before
-            // concluding that the shell changed.
+            // The probe reply is not checksummed: line noise can alter the
+            // marker. Conclude that the shell changed only when the same
+            // other marker comes back twice in a row.
             let mut confirmed = false;
-            for _ in 0..3 {
+            let mut last = marker;
+            for _ in 0..4 {
                 match self.probe("")? {
                     Some(m) if m == expect => {
                         confirmed = true;
                         break;
                     }
+                    Some(m) if m != last => last = m,
                     Some(_) => {
                         let message = if self.boot_evidence() {
                             E_REBOOTED
@@ -2042,7 +2057,10 @@ printf '\036K%s\037' {tag}
             }
             // Deadline passed (or the device rebooted) with no status:
             // interrupt, resync, then ask.
-            self.send("\x03")?;
+            // Not into a restarting device: recover() reports the reboot.
+            if !self.booting() {
+                self.send("\x03")?;
+            }
             match self.recover() {
                 Ok(()) => {}
                 Err(Fail::Fatal(_)) => return Err(Fail::Fatal(E_UNKNOWN.into())),
@@ -2141,6 +2159,17 @@ fn df_available(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doubled_markers() {
+        assert_eq!(doubled("-:-").as_deref(), Some("-"));
+        assert_eq!(doubled("/tmp/a:b:/tmp/a:b").as_deref(), Some("/tmp/a:b"));
+        assert_eq!(doubled("/tmp/x:/tmp/y"), None);
+        assert_eq!(doubled("/tmp/x"), None);
+        assert_eq!(doubled(""), None);
+        assert_eq!(doubled("中:中").as_deref(), Some("中"));
+        assert_eq!(doubled("中:a"), None);
+    }
 
     #[test]
     fn md5_rfc1321_vectors() {

@@ -49,7 +49,7 @@ struct Faults {
     /// kind byte, so the frame no longer parses).
     mangle_kind: AtomicU8,
     mangle_count: AtomicU32,
-    /// Resync probe lines written by the host.
+    /// Resync probe lines and interrupts (Ctrl-C, Ctrl-U) written by the host.
     probes: AtomicU32,
     /// One-shot hook: runs before the first host write that `matches`.
     on_write: Mutex<Option<WriteHook>>,
@@ -200,7 +200,10 @@ impl SerialLink for TestLink {
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let f = self.faults.clone();
-        if data.windows(10).any(|w| w == b"036P%s:%s\\") {
+        if data.windows(10).any(|w| w == b"036P%s:%s:")
+            || data.contains(&0x03)
+            || data.contains(&0x15)
+        {
             f.probes.fetch_add(1, Ordering::SeqCst);
         }
         let hook = {

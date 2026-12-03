@@ -46,6 +46,8 @@ pub struct SerialTransport {
     proto: Arc<Mutex<Proto>>,
     live: Arc<AtomicBool>,
     gui: Arc<AtomicBool>,
+    /// Set by `disconnect`: the console reader stops taking the lock.
+    closing: Arc<AtomicBool>,
     events: EventSink,
 }
 
@@ -81,17 +83,20 @@ impl SerialTransport {
             ))),
             live,
             gui: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
             events,
         };
-        let (proto, live, gui, events) = (
+        let (proto, live, gui, closing, events) = (
             this.proto.clone(),
             this.live.clone(),
             this.gui.clone(),
+            this.closing.clone(),
             this.events.clone(),
         );
         thread::spawn(move || {
             while live.load(Ordering::SeqCst) {
                 if !gui.load(Ordering::SeqCst)
+                    && !closing.load(Ordering::SeqCst)
                     && let Ok(mut proto) = proto.try_lock()
                     && !gui.load(Ordering::SeqCst)
                 {
@@ -236,6 +241,10 @@ impl Transport for SerialTransport {
         if !self.live.load(Ordering::SeqCst) {
             return;
         }
+        // The console reader holds the lock for up to 50 ms at a time and
+        // releases it only briefly: keep it out, so the port is released
+        // before this returns.
+        self.closing.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_millis(200);
         let mut guard = loop {
             if let Ok(proto) = self.proto.try_lock() {
