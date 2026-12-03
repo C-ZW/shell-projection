@@ -1,4 +1,4 @@
-//! Bounded POSIX file primitives shared by local and SSH drivers.
+//! Bounded POSIX file primitives shared by the local, SSH and serial drivers.
 use crate::{
     Result,
     target::{Platform, ShellTarget, absolute_path, quote, string_input},
@@ -37,7 +37,6 @@ impl ShellTarget {
         )
     }
     pub(crate) fn create_file(&self, input: Value) -> Result<Value> {
-        self.require_file_writes()?;
         let path = absolute_path(string_input(&input["path"])?)?;
         let content = input
             .get("content")
@@ -57,7 +56,6 @@ impl ShellTarget {
         self.read_file(&path)
     }
     pub(crate) fn chmod_file(&self, input: Value) -> Result<Value> {
-        self.require_file_writes()?;
         let path = absolute_path(string_input(&input["path"])?)?;
         let mode = string_input(&input["mode"])?;
         if mode.len() != 3 || !mode.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
@@ -85,7 +83,6 @@ impl ShellTarget {
         self.checked(&format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; dd if={path} bs={CHUNK} skip={index} count=1 2>/dev/null"), ExecOptions { max_bytes: CHUNK + 1024, ..Default::default() })
     }
     pub(crate) fn append_chunk(&self, input: Value) -> Result<Value> {
-        self.require_file_writes()?;
         let path = quote(&absolute_path(string_input(&input["path"])?)?);
         let offset = input["offset"].as_u64().ok_or("分段位置無效")?;
         let data = string_input(&input["data"])?;
@@ -100,7 +97,6 @@ impl ShellTarget {
         Ok(Value::Null)
     }
     pub(crate) fn install_file(&self, input: Value) -> Result<Value> {
-        self.require_file_writes()?;
         let from = absolute_path(string_input(&input["from"])?)?;
         let to = absolute_path(string_input(&input["to"])?)?;
         if from == to || to == "/" {
@@ -121,12 +117,6 @@ impl ShellTarget {
             ExecOptions::default(),
         )?;
         Ok(Value::Null)
-    }
-    fn require_file_writes(&self) -> Result<()> {
-        if self.kind == "serial" {
-            return Err("此檔案寫入功能需要 Local 或 SSH 連線".into());
-        }
-        Ok(())
     }
 }
 impl ShellTarget {

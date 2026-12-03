@@ -22,6 +22,7 @@ The current scope is a single-user application with declarative custom apps and 
 - **Text editing:** multiple document tabs, search/replace, undo/redo, save-as, content-version checks, and verification after saving.
 - **Program and process tools:** execute commands in a selected directory, inspect output and exit status, list processes, and send SIGTERM.
 - **Device apps:** saved SSH/serial devices appear on the desktop; local Mac tools are available under Advanced settings. Multiple local, SSH, and serial sessions can coexist; each tool window is bound to one device. SSH supports password, private-key, and agent authentication.
+- **Serial console log:** boot messages and the last kernel error from serial sessions are kept on the PC (5 MiB, one rotated file, 0600) and can be viewed from the serial terminal window; see [console log](docs/console-log.md).
 - **Web apps:** turn a URL into a desktop entry that opens in a native WebView window.
 - **Custom apps:** define forms, tables, lists, buttons, and command-backed views in JSON, with separate targets for read and write operations.
 - **Session-folder search:** target-side `find` and `grep`, scoped to one session and the selected folder.
@@ -87,7 +88,7 @@ Open **Settings → Advanced → Open local Mac tools** to try the application w
 
 For a remote Linux device, select SSH and provide the host, port, username, and authentication method. Verify the host fingerprint before accepting the first connection. A changed fingerprint is rejected on subsequent connections.
 
-A new serial connection opens the terminal with login instructions. Sign in to the device's shell, then select **Logged In — Enable Serial GUI** to probe the device and open its file manager. Serial GUI operations require an authenticated POSIX shell with `base64` and `base64 -d`.
+A new serial connection opens the terminal with login instructions. Sign in to the device's shell, then select **Logged In — Enable Serial GUI** to probe the device and open its file manager. Serial GUI operations require an authenticated POSIX shell with `printf`, `cat` or `dd`, `rm`, `mv`, `mkdir`, a writable staging directory, and one of `base64`, `od` or `hexdump`; `cksum`, `sha256sum` or `md5sum` is used for verification when present.
 
 ### Build the application
 
@@ -242,12 +243,12 @@ See the [driver reference](docs/drivers.md) for routing examples and operation c
 | --- | --- | --- | --- |
 | Directory browsing and desktop mapping | Supported | Supported | Supported |
 | UTF-8 text reading, up to 1 MiB | Supported | Supported | Baud-rate dependent |
-| Text saving with content verification | Supported | Supported | Disabled |
+| Text saving with content verification | Supported | Supported | Supported; baud-rate dependent |
 | Create folders, rename, remove | Supported | Supported | Supported |
-| Chunked file/folder transfers | Supported | Supported | Not available; legacy downloads remain throughput limited |
+| Chunked file/folder transfers | Supported | Supported | Supported; baud-rate dependent |
 | Folder-scoped filename/content search | `find` / `grep` | Requires `find` / `grep` | Depends on available tools and throughput |
-| File metadata / permissions | Supported | Requires `stat` / `chmod` | Metadata only |
-| Command execution | Supported | Supported | Command-length limited |
+| File metadata / permissions | Supported | Requires `stat` / `chmod` | Requires `stat` / `chmod` |
+| Command execution | Supported | Supported | Supported (staged; no line-length limit) |
 | Process listing and SIGTERM | macOS `ps` | Linux `/proc` | Linux `/proc` |
 | Interactive terminal | Use the program launcher | Separate SSH PTY | Login mode; mutually exclusive with GUI mode |
 
@@ -297,7 +298,7 @@ Run commands from the repository root after `npm ci`:
 | `npm run test:mcp:agent` | Let a real Codex agent complete and verify an isolated MCP device task (manual; consumes model quota) |
 | `npm run package:release` | Build separate macOS arm64 archives and checksums |
 
-Rust tests cover source routing, real macOS file and process operations, content conflicts, SSH loopback transport, serial framing, configuration persistence, and custom-app validation and execution.
+Rust tests cover source routing, real macOS file and process operations, content conflicts, SSH loopback transport, the serial protocol against a real shell on a pseudo-terminal (with injected corruption, drops and noise), configuration persistence, and custom-app validation and execution.
 
 Native UI tests exercise actual Rust IPC, tool windows, editing, command execution, web-app lifecycle and permission isolation, and custom-app workflows. They also exit and restart the application to verify preference restoration, offline bindings, sensitive-value exclusion, and saving before exit. The report is written to `artifacts/tauri-smoke.json`. Tests use isolated temporary data; process-termination tests target their own `sleep` process.
 
@@ -339,7 +340,7 @@ This starts two independent OpenSSH containers and the native Tauri application 
 - Rename checks and PID identity checks can race with other processes. Process termination sends SIGTERM; it does not guarantee that the process has exited.
 - Removal does not use a trash folder. Only empty directories can be removed.
 - Local operations follow macOS permissions and privacy controls. The application does not automatically elevate privileges.
-- Serial commands execute sequentially. A timeout closes the connection to avoid protocol desynchronization.
+- Serial commands execute sequentially. Commands and stdin are staged in short, checksummed chunks and verified before they run; corrupted frames are retried, and the connection closes only on link failure or exhausted retries. A command timeout sends Ctrl-C and keeps the session when the shell answers again. Line noise that a tty interprets as a control character (Ctrl-C, or Ctrl-D at an empty prompt when `stty` is unavailable) can still interrupt a command or log the shell out.
 - Only the trusted local desktop can invoke native device operations. External web-app windows have no Tauri capabilities and do not receive connection or terminal events. External navigation is limited to HTTP/HTTPS URLs without embedded credentials.
 
 ## Repository layout

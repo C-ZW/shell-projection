@@ -102,7 +102,7 @@ impl ShellTarget {
         Ok(result.stdout)
     }
     pub fn probe(&self) -> Result<DeviceInfo> {
-        let raw = self.checked("printf '%s\\000' \"$HOME\"; uname -s; uname -r; uname -m; id -un; hostname; for c in cat head wc cp mv rm mkdir rmdir stat chmod dd find grep; do command -v \"$c\" >/dev/null 2>&1 && printf 'tool:%s\\n' \"$c\"; done; if [ -r /proc/self/stat ]; then printf 'cap:proc\\n'; fi; :", ExecOptions::default())?;
+        let raw = self.checked("printf '%s\\000' \"$HOME\"; uname -s; uname -r; uname -m; id -un; uname -n; for c in cat head wc cp mv rm mkdir rmdir stat chmod dd find grep; do command -v \"$c\" >/dev/null 2>&1 && printf 'tool:%s\\n' \"$c\"; done; if [ -r /proc/self/stat ]; then printf 'cap:proc\\n'; fi; :", ExecOptions::default())?;
         let zero = raw.iter().position(|b| *b == 0).ok_or("裝置資訊格式無效")?;
         let home = absolute_path(&utf8(raw[..zero].to_vec())?)?;
         let text = utf8(raw[zero + 1..].to_vec())?;
@@ -129,10 +129,9 @@ impl ShellTarget {
             user: lines[3].into(),
             hostname: lines[4].into(),
             processes: self.platform == Platform::Mac || lines.contains(&"cap:proc"),
-            writable: self.kind != "serial"
-                && ["cat", "head", "wc", "cp", "mv", "rm"]
-                    .iter()
-                    .all(|c| tools.iter().any(|s| s == c)),
+            writable: ["cat", "head", "wc", "cp", "mv", "rm"]
+                .iter()
+                .all(|c| tools.iter().any(|s| s == c)),
             terminal: self.kind != "local",
             driver: if self.platform == Platform::Mac {
                 "macos".into()

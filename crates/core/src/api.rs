@@ -158,7 +158,7 @@ impl crate::target::Driver {
                 );
             }
         }
-        if info["type"] == "serial" || info["writable"] == false {
+        if info["writable"] == false {
             for op in [
                 "files.write",
                 "files.create",

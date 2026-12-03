@@ -3,7 +3,12 @@ mod serial;
 mod ssh;
 use crate::Result;
 pub use local::LocalTransport;
-pub use serial::{SerialTransport, decode_frame};
+#[cfg(unix)]
+pub use serial::FdLink;
+pub use serial::{
+    BAUD_RATES, DigestTool, PortLink, SerialConfig, SerialLink, SerialTransport, open_device,
+    posix_cksum,
+};
 pub use ssh::{SshConfig, SshTransport};
 use std::{sync::Arc, time::Duration};
 #[derive(Clone)]
