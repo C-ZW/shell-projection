@@ -96,7 +96,7 @@ Send this to `device_read`. Searches remain in that session and folder; there is
 
 SSH agent, key-file, and password authentication are supported. For key files, use `keyPath` and an optional `passphrase`; for passwords, use `password`. Verify a fingerprint through a trusted device-management channel. The server requires the expected fingerprint and rejects a mismatch; it never automatically trusts an unknown host. Passwords and key passphrases are not written to disk by the server. Avoid putting secrets in committed client configuration or logs.
 
-See [the shared operation interface](operation-interface.md) for descriptor fields, custom App introspection, and planned HTTP provider boundaries.
+See [the shared operation interface](operation-interface.md) for descriptor fields and custom App introspection.
 
 ## Scope and execution
 
@@ -104,7 +104,7 @@ The MCP server uses the same Rust operation/source/target interfaces as the desk
 
 Calls execute sequentially in this stdio process. The desktop's asynchronous progress/cancellation UI is not exposed as a separate MCP job service; `files_transfer` is a bounded synchronous tool call. Session lists identify disconnected sessions and mark their capabilities unavailable. Fatal SSH transport errors mark sessions disconnected, so `session_connect` can reconnect directly without a preceding `session_disconnect`. Reconnecting a dead session returns a new generation; disconnecting a dead session still requires its matching generation. Neither action replays device writes. Ending the process closes its connections. Completed destination items may remain after a partial transfer; inspect state before retrying. Interactive PTY rendering belongs to the desktop terminal; MCP clients should use `programs.run` for non-interactive commands and `files_transfer` for binary files.
 
-Serial use requires a shell that is already authenticated; this adapter does not perform an interactive login conversation. Local operation currently uses the macOS driver.
+Serial use requires a shell that is already authenticated; this adapter does not perform an interactive login conversation. Serial through MCP is tested against OpenWrt in QEMU (`npm run test:serial-qemu`), not on physical hardware; see [testing](testing.md#validation-status). Local operation currently uses the macOS driver.
 
 ## Validation
 

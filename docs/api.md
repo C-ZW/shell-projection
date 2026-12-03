@@ -2,6 +2,12 @@
 
 The desktop and stdio MCP adapters share the Rust contracts in `crates/core/src/api.rs` and the typed sources in `operations.rs`. Implementations map each operation independently to a named target and handler. A transport does not select the target.
 
+## Language of messages
+
+Structure, field names and error codes are English and stable. Human-readable text produced by the core is Traditional Chinese: capability `reason` strings and error `message` strings. The `recovery` text is English. The JSON examples below show a placeholder in angle brackets where the core would emit Chinese text.
+
+The desktop maps common core error messages to English at the UI boundary (`src/renderer/error-i18n.js`), by exact match or anchored patterns. A message without a mapping is shown in its original Chinese. MCP clients receive the original text. Branch on `code`, not on message text.
+
 ## Request envelope
 
 ```json
@@ -34,12 +40,12 @@ A session descriptor includes `profile`, `info`, `generation`, and `capabilities
         "content": {
           "supported": true, "strategy": "hostEmulated", "via": "sh glob walk + cat → PC literal search",
           "precision": ["max-bytes:65536", "max-file-bytes:65536", "max-depth:32"],
-          "reason": "裝置缺少 grep；內容搜尋改由 PC 進行。Serial 連線較慢，每次最多讀取 64 KiB"
+          "reason": "<Traditional Chinese: the device has no grep, so content search runs on the PC; serial reads at most 64 KiB per search>"
         }
       }
     },
-    "files.chunk": { "supported": false, "reason": "缺少 dd，且缺少 tail 或 head", "strategy": "unsupported" },
-    "files.write": { "supported": false, "reason": "This connection does not provide file writes", "strategy": "unsupported" }
+    "files.chunk": { "supported": false, "reason": "<Traditional Chinese: dd is missing, and so is tail or head>", "strategy": "unsupported" },
+    "files.write": { "supported": false, "reason": "<Traditional Chinese text>", "strategy": "unsupported" }
   },
   "limits": {
     "textBytes": 1048576,
@@ -63,7 +69,7 @@ A session descriptor includes `profile`, `info`, `generation`, and `capabilities
 | `hostEmulated` | The PC does the work from data pulled through primitives (for example hashing or literal search on the PC). Budgets are listed in `precision`. |
 | `unsupported` | Not available; `reason` names what is missing. |
 
-`via` lists the commands used; `precision` lists machine-readable markers such as `mtime-seconds`, `mtime-unknown`, `signature-native`, `signature-content`, `signature-content-up-to:<bytes>`, `link-target-unknown`, `device-size-unknown`, `no-inode`, `owner-not-preserved`, `max-bytes:<n>`, `max-depth:<n>`. A supported capability may still carry a `reason` explaining a reduced mode (for example the smaller serial budget). `strategies` is the full resolution (also returned in `system.info`), including the internal `content.hash` and `files.search.content` entries. The resolution is chosen once at probe time and is the same object the backend uses to execute; discovery and execution cannot disagree. The probe also tests the options used, not only that a tool exists: `head -c`, `tail -c`, `find -print0` and `find -exec … +`. A tool that rejects an option counts as missing for the strategies that need it, so a fallback is chosen, or `unsupported` with a `reason` (for example `缺少 dd，且 tail 或 head 不支援 -c`). `limits.searchContentBytes` is present only when content search is PC-side.
+`via` lists the commands used; `precision` lists machine-readable markers such as `mtime-seconds`, `mtime-unknown`, `signature-native`, `signature-content`, `signature-content-up-to:<bytes>`, `link-target-unknown`, `device-size-unknown`, `no-inode`, `owner-not-preserved`, `max-bytes:<n>`, `max-depth:<n>`. A supported capability may still carry a `reason` explaining a reduced mode (for example the smaller serial budget). `strategies` is the full resolution (also returned in `system.info`), including the internal `content.hash` and `files.search.content` entries. The resolution is chosen once at probe time and is the same object the backend uses to execute; discovery and execution cannot disagree. The probe also tests the options used, not only that a tool exists: `head -c`, `tail -c`, `find -print0` and `find -exec … +`. A tool that rejects an option counts as missing for the strategies that need it, so a fallback is chosen, or `unsupported` with a `reason` (for example, no `dd` and a `tail` or `head` that rejects `-c`). `limits.searchContentBytes` is present only when content search is PC-side.
 
 An absent operation is unsupported. Custom implementations should register only their implemented bindings; their capabilities report `strategy: "native"`. Missing read/write bindings return `UNSUPPORTED_OPERATION`; the desktop shows a feature-unavailable dialog. The backend checks capabilities as well, so hiding or disabling a control is not the enforcement mechanism. Substitution never switches to another target or session; it only changes how the same target is driven. See [drivers](drivers.md#能力替代capability-substitution) for the primitive floor and each substitution.
 
@@ -150,7 +156,7 @@ Cut checks each file's digest and metadata immediately before removal, including
 Desktop IPC rejects with a JSON object:
 
 ```json
-{ "code": "UNSUPPORTED_OPERATION", "message": "This session has not implemented files.search", "recovery": "Discover operations for this session and choose a supported operation." }
+{ "code": "UNSUPPORTED_OPERATION", "message": "<Traditional Chinese: this device does not support files.search, plus the capability reason>", "recovery": "Discover operations for this session and adapter. Choose a supported operation or report the missing capability." }
 ```
 
 Stable codes currently include `UNSUPPORTED_OPERATION`, `STALE_SESSION`, `INVALID_REQUEST`, `CANCELLED`, `CONFLICT`, `LIMIT_EXCEEDED`, and the fallback `OPERATION_FAILED`. Clients must branch on `code`, not localized messages. Some legacy driver errors still use the fallback code. A missing capability is always reported explicitly by the v1 adapter.
