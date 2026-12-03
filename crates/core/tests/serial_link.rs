@@ -1437,7 +1437,8 @@ fn serial_stale_staging_cleanup_spares_live_sessions() {
     ] {
         let d = dir.join(format!("{prefix}{name}"));
         fs::create_dir(&d).unwrap();
-        fs::write(d.join("payload"), "x").unwrap();
+        // A captured output file: only staging file names count as staging.
+        fs::write(d.join("1.o"), "x").unwrap();
         if let Some(pid) = owner {
             fs::write(d.join("o"), format!("{pid} -\n")).unwrap();
         }
@@ -1955,4 +1956,265 @@ fn serial_gui_console_gui_round_trip() {
         .exec("echo gui-again", ExecOptions::default())
         .unwrap();
     assert_eq!(out.stdout, b"gui-again\n");
+}
+
+// ---- long silent commands -------------------------------------------------
+
+/// A healthy foreground command that prints nothing until it ends (the
+/// shell reads no input meanwhile, so it answers no ping) must not pass for
+/// a target that stopped reading: the result comes back and GUI mode stays,
+/// with the operation layer's 60 s timeout and the default 2 s latency.
+fn silent_commands(profile: Profile) {
+    let r = build(Opts {
+        profile,
+        ..Opts::default()
+    });
+    for secs in [3u64, 15, 40] {
+        let started = Instant::now();
+        let result = r.driver.write.invoke(
+            W::Run,
+            json!({"command":format!("sleep {secs}; echo slept-{secs}"),"cwd":r.dir}),
+        );
+        let elapsed = started.elapsed();
+        let v = result.unwrap_or_else(|e| {
+            panic!(
+                "{profile:?}: sleep {secs} failed after {elapsed:?}: {e}; gui={} connected={}",
+                r.transport.gui_active(),
+                r.transport.connected()
+            )
+        });
+        assert_eq!(v["stdout"], format!("slept-{secs}\n"), "{profile:?}");
+        assert_eq!(v["code"], 0, "{profile:?}");
+        assert!(
+            r.transport.connected() && r.transport.gui_active(),
+            "{profile:?}: sleep {secs} left GUI mode"
+        );
+        assert!(
+            elapsed < Duration::from_secs(secs + 15),
+            "{profile:?}: sleep {secs} took {elapsed:?}"
+        );
+        eprintln!("{profile:?}: silent sleep {secs}: {elapsed:?}");
+    }
+    let out = r
+        .transport
+        .exec("echo after", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"after\n");
+}
+#[test]
+fn serial_silent_long_commands_keep_gui_mode_full_toolset() {
+    silent_commands(Profile::Full);
+}
+#[test]
+fn serial_silent_long_commands_keep_gui_mode_openwrt_toolset() {
+    silent_commands(Profile::OpenWrt);
+}
+#[test]
+fn serial_silent_long_commands_keep_gui_mode_bare_toolset() {
+    silent_commands(Profile::Bare);
+}
+#[test]
+fn serial_silent_long_commands_keep_gui_mode_head_without_c_flag() {
+    silent_commands(Profile::HeadWithoutC);
+}
+
+// ---- output copy on a full staging area -----------------------------------
+
+/// stdout and stderr are captured to raw files, then copied for transfer. A
+/// staging area with room for the raw capture but not for its copy as well
+/// must not turn into a shorter output with exit code 0: it is reported as
+/// a full staging area, and the session stays usable.
+fn output_copy_on_full_staging(profile: Profile) {
+    let disk = SmallDisk::new();
+    let r = build(Opts {
+        profile,
+        tmpdir: Some(disk.mount.clone()),
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    assert_eq!(
+        staging_dirs(&disk.mount).len(),
+        1,
+        "staging must live on the small disk"
+    );
+    let size = 192 * 1024;
+    let dd = format!("dd if=/dev/zero bs=1024 count={} 2>/dev/null", size / 1024);
+    // A large stderr after a small stdout (on HFS+, a copy file cannot even
+    // be created once the disk is full, so stdout must be the small one to
+    // show a truncated copy), then a large stdout.
+    let commands = [format!("echo out; {{ {dd}; }} >&2"), dd.clone()];
+    let filler = disk.fill("output-filler", 256 * 1024);
+    eprintln!(
+        "{profile:?}: free after fill: {} bytes",
+        available(&disk.mount)
+    );
+    for command in &commands {
+        match r.transport.exec(command, ExecOptions::default()) {
+            Ok(out) => panic!(
+                "{profile:?}: `{command}` returned {} stdout and {} stderr bytes (of {size}) with exit code {}",
+                out.stdout.len(),
+                out.stderr.len(),
+                out.code
+            ),
+            Err(error) => assert!(error.starts_with(E_FULL), "{profile:?}: {error}"),
+        }
+        assert!(r.transport.connected() && r.transport.gui_active());
+    }
+    let out = r
+        .transport
+        .exec("echo still-here", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"still-here\n");
+    // With space again, the same commands return all of their output.
+    fs::remove_file(filler).unwrap();
+    let out = r
+        .transport
+        .exec(&commands[0], ExecOptions::default())
+        .unwrap();
+    assert_eq!(
+        (out.stdout.as_slice(), out.stderr.len(), out.code),
+        (&b"out\n"[..], size, 0),
+        "{profile:?}"
+    );
+    let out = r
+        .transport
+        .exec(&commands[1], ExecOptions::default())
+        .unwrap();
+    assert_eq!((out.stdout.len(), out.code), (size, 0), "{profile:?}");
+    assert!(out.stdout.iter().all(|b| *b == 0));
+}
+#[test]
+fn serial_output_copy_on_full_staging_is_reported_full_toolset() {
+    output_copy_on_full_staging(Profile::Full);
+}
+/// The copy goes through `dd` here (`head -c` is rejected).
+#[test]
+fn serial_output_copy_on_full_staging_is_reported_head_without_c_flag() {
+    output_copy_on_full_staging(Profile::HeadWithoutC);
+}
+
+// ---- stale staging: only what this tool provably created -------------------
+
+/// Stale-staging cleanup at takeover removes a directory only if this tool
+/// provably created it: exactly the generated name (the prefix and eight
+/// lowercase letters), an owner marker, nothing but staging files in it,
+/// and an owner that is gone. Anything else in a candidate directory (here
+/// `$HOME`) stays, however old: in particular a user's own
+/// `$HOME/.shell-projection-serial-notes`.
+#[test]
+fn serial_stale_staging_cleanup_never_removes_other_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let prefix = ".shell-projection-serial-";
+    let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    let marker = format!("{dead} -\n");
+    let marker = marker.as_str();
+    type Fixture<'a> = (&'a str, Vec<(&'a str, &'a str)>);
+    let keep: Vec<Fixture> = vec![
+        // The reviewer's example: a user's directory, no marker.
+        ("notes", vec![("todo.txt", "buy milk\n")]),
+        // A generated-looking name without a marker.
+        ("abcdefgh", vec![("photo.jpg", "jpeg")]),
+        // A dead owner marker, but names this tool never generates.
+        ("my-backup", vec![("o", marker), ("1.o", "x")]),
+        ("abcdefg", vec![("o", marker)]),
+        ("abcdefghi", vec![("o", marker)]),
+        ("upperCas", vec![("o", marker)]),
+        ("abcd1fgh", vec![("o", marker)]),
+        // The generated name and a dead owner, but contents that are not
+        // staging files.
+        (
+            "bcdefghi",
+            vec![("o", marker), ("h", "3\n"), ("notes.txt", "mine\n")],
+        ),
+        ("cdefghij", vec![("o", marker), ("sub/keep.txt", "mine\n")]),
+        ("defghijk", vec![("o", marker), ("3.s.x", "")]),
+        ("ijklmnop", vec![("o", marker), (".profile", "mine\n")]),
+        ("jklmnopq", vec![("o", "notapid\n"), ("h", "3\n")]),
+    ];
+    let reap: Vec<Fixture> = vec![
+        // What dead sessions really leave behind.
+        (
+            "efghijkl",
+            vec![
+                ("o", marker),
+                ("h", "3\n"),
+                ("h.n", "3\n"),
+                ("y", "gfmt1:cflag=4b00\n"),
+                ("q", "done:0:2:x:0:x"),
+                ("g", "echo\n"),
+                ("g.0", "echo\n"),
+                ("t", ""),
+                ("p", ""),
+                ("3.s", "echo hi\n"),
+                ("3.s.0", "echo hi\n"),
+                ("3.i.12", "in"),
+                ("3.o", "hi\n"),
+                ("3.e", ""),
+                ("3.r", "0\n"),
+                ("3.b", ""),
+            ],
+        ),
+        ("fghijklm", vec![("o", marker)]),
+    ];
+    for (name, files) in keep.iter().chain(&reap) {
+        let d = dir.join(format!("{prefix}{name}"));
+        fs::create_dir(&d).unwrap();
+        for (file, content) in files {
+            let path = d.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+        }
+    }
+    // A symlink with the generated name, to a directory that looks stale.
+    let elsewhere = dir.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("o"), marker).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.join(format!("{prefix}ghijklmn"))).unwrap();
+    // Everything is two days old or more.
+    for name in staging_dirs(&dir) {
+        let status = Command::new("/usr/bin/touch")
+            .args(["-h", "-t", "202001010000"])
+            .arg(dir.join(name))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let r = build(Opts {
+        dir: Some(dir.clone()),
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let names = staging_dirs(&dir);
+    for (name, files) in &keep {
+        let d = dir.join(format!("{prefix}{name}"));
+        assert!(
+            names.contains(&format!("{prefix}{name}")),
+            "{name} removed: {names:?}"
+        );
+        for (file, content) in files {
+            assert_eq!(
+                fs::read_to_string(d.join(file)).unwrap(),
+                *content,
+                "{name}/{file}"
+            );
+        }
+    }
+    assert!(
+        names.contains(&format!("{prefix}ghijklmn")),
+        "symlink removed: {names:?}"
+    );
+    assert_eq!(fs::read_to_string(elsewhere.join("o")).unwrap(), marker);
+    for (name, _) in &reap {
+        assert!(
+            !names.contains(&format!("{prefix}{name}")),
+            "{name} kept: {names:?}"
+        );
+    }
+    // The kept ones, the symlink and this session's own directory.
+    assert_eq!(names.len(), keep.len() + 2, "{names:?}");
+    let out = r.transport.exec("echo ok", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"ok\n");
 }

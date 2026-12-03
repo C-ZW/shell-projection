@@ -452,6 +452,8 @@ enum RunState {
     Started,
     None,
     NoSpace,
+    /// The script ran, but copying its output for transfer failed.
+    CopyFailed,
 }
 
 /// Status query. The reply content is
@@ -517,6 +519,8 @@ fn parse_status(sid: &str, caps: &Caps, xid: u64, f: &Frame) -> Option<Result<Ru
             match parts[1] {
                 // Capture files could not be created: the script did not run.
                 "f" => return Some(Ok(RunState::NoSpace)),
+                // The script ran, but its output could not be copied.
+                "c" => return Some(Ok(RunState::CopyFailed)),
                 // The status file exists but is empty or unreadable.
                 "e" => return Some(Ok(RunState::Started)),
                 _ => {}
@@ -634,21 +638,37 @@ fn run_inner(
             format!("cat {src}")
         }
     };
+    // A snapshot copy must be complete: one cut short by a staging area
+    // that filled up meanwhile must not pass for the output. It must
+    // succeed and, where `wc` exists, hold at least what the raw file held
+    // just before (up to the bound; a background child may still append).
+    let copy = |src: &str, dst: &str| {
+        let take = format!("{} >{dst}", bound(src));
+        if caps.wc {
+            let cap = max_bytes + 1;
+            format!(
+                "n=$(wc -c <{src})&&{{ [ $n -le {cap} ]||n={cap};}}&&{take}&&[ $(wc -c <{dst}) -ge $n ]"
+            )
+        } else {
+            take
+        }
+    };
     // stdout and stderr go straight to files (no pipe), so the shell waits
     // for the script only: a background child that inherits them cannot
     // delay the status file. The snapshot copies make the pulled bytes stable
     // even if such a child keeps writing to the raw files. If the capture
     // files cannot even be created (full staging), the status is `f` and the
-    // script does not run. The subshell dies with the script on Ctrl-C (a
-    // timeout), so an interrupted run leaves no status: "started".
+    // script does not run; if a copy fails, the copies are emptied and the
+    // status is `c` (the script ran). The subshell dies with the script on
+    // Ctrl-C (a timeout), so an interrupted run leaves no status: "started".
     // At most once: the run id must be in `h` (written aside, renamed over
     // it, read back) before anything starts. A failed write (full disk)
     // leaves the old `h` intact and reports `Z`: nothing ran.
     s += &format!(
-        "if [ \"${{h:-0}}\" -lt {xid} ]; then\nif {check}; then\nif {}; then\n: >$x.b\nprintf '\\036B%s\\037' {tag}\n(\nif : >$x.p && : >$x.q; then\nsh $x.s <{stdin} >$x.p 2>$x.q\necho $? >$x.t\n{} >$x.o\n{} >$x.e\nelse\necho f >$x.t\nfi\nrm -f $x.p $x.q\nmv $x.t $x.r\n) 2>/dev/null\nelse\nrm -f ${{_spd}}/h.n 2>/dev/null\nprintf '\\036Z%s\\037' {tag}\nfi\nelse\nprintf '\\036E%s\\037' {tag}\nfi\nfi\n",
+        "if [ \"${{h:-0}}\" -lt {xid} ]; then\nif {check}; then\nif {}; then\n: >$x.b\nprintf '\\036B%s\\037' {tag}\n(\nif : >$x.p && : >$x.q; then\nsh $x.s <{stdin} >$x.p 2>$x.q\necho $? >$x.t\nif {}&&{};then :;else : >$x.o;: >$x.e;echo c >$x.t;fi\nelse\necho f >$x.t\nfi\nrm -f $x.p $x.q\nmv $x.t $x.r\n) 2>/dev/null\nelse\nrm -f ${{_spd}}/h.n 2>/dev/null\nprintf '\\036Z%s\\037' {tag}\nfi\nelse\nprintf '\\036E%s\\037' {tag}\nfi\nfi\n",
         record_id(xid),
-        bound("$x.p"),
-        bound("$x.q")
+        copy("$x.p", "$x.o"),
+        copy("$x.q", "$x.e")
     );
     s += &status_line(caps, tag, xid);
     s.push('\n');
@@ -965,6 +985,29 @@ impl Proto {
             if done {
                 return Ok(true);
             }
+        }
+    }
+
+    /// Whether a status query may be typed while the command may still
+    /// run. The shell reads no input until the command ends, so a silent
+    /// target that does not answer `PING` is expected then, not a target
+    /// that stopped reading: the query waits for a later round as long as
+    /// the target took the ping byte. Only a ping still queued for the
+    /// target after `STALL` (see `drained`) means it stopped reading.
+    fn may_query(&mut self) -> Result<bool, Fail> {
+        let idle = self.last_rx.is_none_or(|t| t.elapsed() > IDLE);
+        // Nothing is typed once output waiting shows a restart (the run
+        // loop stops at it).
+        self.take_pending()?;
+        if self.boot_evidence() {
+            return Ok(false);
+        }
+        if !idle || !self.pings || self.pinged(STALL)? {
+            return Ok(true);
+        }
+        match self.link.pending().map_err(|e| Fail::Link(e.to_string()))? {
+            Some(left) if left > 0 => Err(self.not_reading(left)),
+            _ => Ok(false),
         }
     }
 
@@ -1619,20 +1662,39 @@ impl Proto {
         // Owner marker (shell PID and boot id), then cleanup of staging
         // directories that are provably dead: from another boot, from an
         // earlier session of this very shell, or whose owner shell no longer
-        // exists. Directories without a marker are only removed after a day
-        // (when `find` can tell). The current directory is never touched.
+        // exists. Only what this tool provably created is ever removed: the
+        // exact generated name (prefix and eight lowercase letters, not a
+        // symlink), an owner marker, and nothing in it but regular files
+        // with the names staging uses. Anything else stays, however old
+        // (a user's `$HOME/.shell-projection-serial-notes`, say). The
+        // current directory is never touched.
         let setup = move |tag: &str| {
             format!(
                 r#"{stty}b=;read b 2>/dev/null </proc/sys/kernel/random/boot_id
 echo $$ ${{b:--}} >$_spd/o
 for d in {CANDIDATES}; do for f in $d/{STAGING_PREFIX}*; do
 case $f in *-{sid}) continue;; esac
-[ -d "$f" ] || continue
+n=${{f##*/}}; n=${{n#{STAGING_PREFIX}}}
+case $n in ????????) ;; *) continue;; esac
+case $n in *[!abcdefghijklmnopqrstuvwxyz]*) continue;; esac
+[ -d "$f" ] && [ ! -L "$f" ] || continue
 p=; q=; read p q 2>/dev/null <"$f/o"
-case $p in ''|*[!0-9]*) p=;; esac
+case $p in ''|*[!0-9]*) continue;; esac
+k=1
+for e in "$f"/* "$f"/.[!.]* "$f"/..?*; do
+[ -e "$e" ] || [ -L "$e" ] || continue
+[ -f "$e" ] && [ ! -L "$e" ] || k=
+n=${{e##*/}}
+case $n in
+o|y|h|h.n|q|g|t|p) ;;
+g.*) case ${{n#g.}} in ''|*[!0-9]*) k=;; esac;;
+*) case ${{n%%.*}} in ''|*[!0-9]*) k=;; esac
+case ${{n#*.}} in [sioerbtpq]) ;; [si].*) case ${{n#*.?.}} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
+esac
+done
+[ -n "$k" ] || continue
 z=
-if [ -z "$p" ]; then [ -n "$(find "$f" -maxdepth 0 -mmin +1440 2>/dev/null)" ] && z=1
-elif [ "$p" = "$$" ]; then z=1
+if [ "$p" = "$$" ]; then z=1
 elif [ -n "$b" ] && [ -n "$q" ] && [ "$q" != - ] && [ "$q" != "$b" ]; then z=1
 elif [ -d /proc/self ]; then [ -d /proc/$p ] || z=1
 else kill -0 $p 2>/dev/null || z=1
@@ -1682,6 +1744,22 @@ printf '\036K%s\037' {tag}
     /// failed for another reason (a corrupted line). Returns the error to
     /// report if the staging area is the problem.
     fn check_staging(&mut self) -> Result<Option<Fail>, Fail> {
+        self.staging_failure(false)
+    }
+
+    /// The command ran, but a copy of its output failed (status `c`,
+    /// verified like any status): a staging write is known to have failed,
+    /// so this is reported as a full staging area, never as shorter output.
+    fn copy_failed(&mut self) -> Result<Fail, Fail> {
+        Ok(self
+            .staging_failure(true)?
+            .unwrap_or_else(|| Fail::Soft(E_OUTPUT_LOST.into())))
+    }
+
+    /// `check_staging`; with `known`, the target already reported a failed
+    /// staging write in a verified reply, and the probe only measures the
+    /// free space (the report is always made).
+    fn staging_failure(&mut self, known: bool) -> Result<Option<Fail>, Fail> {
         let caps = self.caps();
         let size = if caps.wc { "n=$(wc -c<$t);" } else { "" };
         let line = |tag: &str| {
@@ -1704,7 +1782,12 @@ printf '\036K%s\037' {tag}
             });
             match result {
                 Ok((true, text)) => df = text,
+                Ok((false, text)) if known => {
+                    df = text;
+                    break;
+                }
                 Ok((false, _)) => return Ok(None),
+                Err(Fail::Soft(_)) if known => break,
                 // Could not even ask: treat the original failure as noise.
                 Err(Fail::Soft(_)) => return Ok(None),
                 Err(fail) => return Err(fail),
@@ -2194,6 +2277,7 @@ printf '\036K%s\037' {tag}
             Ok(RunState::NoSpace) => Err(self
                 .check_staging()?
                 .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into()))),
+            Ok(RunState::CopyFailed) => Err(self.copy_failed()?),
             Err(Fail::Soft(_)) => Err(Fail::Soft(E_RETRY_UNKNOWN.into())),
             Err(fail) => Err(fail),
         }
@@ -2269,10 +2353,10 @@ printf '\036K%s\037' {tag}
                     break;
                 }
                 if now >= next_query {
-                    if queued < 3 {
+                    if queued < 3 && self.may_query()? {
                         let q = self.tag();
                         let line = format!("{}\r", status_line(&caps, &q, xid));
-                        self.send(&line)?;
+                        self.send_as(&line, false)?;
                         queued += 1;
                     }
                     next_query = now + backoff;
@@ -2339,6 +2423,7 @@ printf '\036K%s\037' {tag}
                                     .check_staging()?
                                     .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into())));
                             }
+                            RunState::CopyFailed => return Err(self.copy_failed()?),
                             RunState::None => {
                                 if started {
                                     // The run's files vanished: is it still our shell?
@@ -2376,6 +2461,7 @@ printf '\036K%s\037' {tag}
                         .check_staging()?
                         .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into())));
                 }
+                Ok(RunState::CopyFailed) => return Err(self.copy_failed()?),
                 Ok(RunState::None) if attempts < RUN_ATTEMPTS => {
                     self.retries += 1;
                     continue 'run;
