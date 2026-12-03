@@ -558,6 +558,21 @@ async fn request(
         state.active.fetch_sub(1, Ordering::SeqCst);
         return Err("操作過多，請稍候".into());
     }
+    // Test runs log each request's name (never its payload) so a hung call is visible.
+    #[cfg(debug_assertions)]
+    let (label, started) = {
+        let inner = payload.as_ref().and_then(|p| {
+            p.get("operation")
+                .or_else(|| p.get("command"))
+                .and_then(Value::as_str)
+        });
+        let label = match inner {
+            Some(inner) => format!("{command} {}", inner.chars().take(40).collect::<String>()),
+            None => command.clone(),
+        };
+        smoke_log(&app, &format!("> {label}"));
+        (label, std::time::Instant::now())
+    };
     let worker = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         dispatch(&worker, &command, payload.unwrap_or(Value::Null))
@@ -565,7 +580,51 @@ async fn request(
     .await
     .map_err(|e| e.to_string());
     state.active.fetch_sub(1, Ordering::SeqCst);
+    #[cfg(debug_assertions)]
+    smoke_log(
+        &app,
+        &format!(
+            "< {label} {} {}ms",
+            if matches!(result, Ok(Ok(_))) {
+                "ok"
+            } else {
+                "error"
+            },
+            started.elapsed().as_millis()
+        ),
+    );
     result?.map_err(Into::into)
+}
+/// Appends one line to `<smoke root>/progress.log`; a no-op outside test runs.
+#[cfg(debug_assertions)]
+fn smoke_log(app: &tauri::AppHandle, line: &str) {
+    use std::io::Write;
+    let state = app.state::<DesktopState>();
+    let Some(root) = state.smoke.as_ref() else {
+        return;
+    };
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("progress.log"))
+    {
+        let line: String = line.chars().take(2000).collect();
+        // One write per line keeps concurrent appends from interleaving.
+        let _ = file.write_all(format!("{millis} {}\n", line.replace('\n', " | ")).as_bytes());
+    }
+}
+#[cfg(debug_assertions)]
+#[tauri::command]
+fn smoke_progress(app: tauri::AppHandle, window: tauri::WebviewWindow, line: String) -> Result<()> {
+    if window.label() != "main" {
+        return Err("未授權的視窗".into());
+    }
+    smoke_log(&app, &line);
+    Ok(())
 }
 #[cfg(debug_assertions)]
 #[tauri::command]
@@ -575,6 +634,7 @@ fn smoke_report(app: tauri::AppHandle, window: tauri::WebviewWindow, result: Val
     }
     let state = app.state::<DesktopState>();
     let root = state.smoke.as_ref().ok_or("僅限測試模式")?;
+    smoke_log(&app, &format!("report ok={}", result["ok"] == true));
     std::fs::write(
         root.join("result.json"),
         serde_json::to_vec_pretty(&result).map_err(|e| e.to_string())?,
@@ -740,7 +800,11 @@ fn main() {
             }
         });
     #[cfg(debug_assertions)]
-    let builder = builder.invoke_handler(tauri::generate_handler![request, smoke_report]);
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        request,
+        smoke_report,
+        smoke_progress
+    ]);
     #[cfg(not(debug_assertions))]
     let builder = builder.invoke_handler(tauri::generate_handler![request]);
     builder
@@ -831,6 +895,9 @@ fn main() {
                 tauri::WebviewWindowBuilder::from_config(app, config)?
                     .data_store_identifier(identifier)
                     .data_directory(root.join("webview"))
+                    // WebKit suspends an inactive (covered or background) web view on macOS 14+,
+                    // which stalls an unattended test run until the window is shown again.
+                    .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
                     .build()?;
             }
             Ok(())
@@ -845,8 +912,10 @@ fn main() {
                 if let Some(root) = &state.smoke
                     && !root.join("demo-mode").exists()
                 {
+                    // Evaluated separately so a scenario that fails to parse is still reported.
+                    let _ = window.eval(include_str!("smoke_progress.js"));
                     let script = format!(
-                        "window.__smokeRoot = {}; window.__smokeWebUrl = {}; window.__smokeI18nIsolationProbe = {};\n{}\n{}\n{}",
+                        "window.__smokeRoot = {}; window.__smokeWebUrl = {}; window.__smokeI18nIsolationProbe = {};\n{}\n{}\n{}\n{}\nwindow.__smokeLoaded = true;",
                         serde_json::to_string(&root.to_string_lossy()).unwrap(),
                         serde_json::to_string(
                             &std::fs::read_to_string(root.join("web-url.txt")).unwrap_or_default()
@@ -855,6 +924,7 @@ fn main() {
                         root.join("i18n-isolation-probe").exists(),
                         include_str!("smoke_html.js"),
                         include_str!("smoke_history.js"),
+                        include_str!("smoke_console_log.js"),
                         if root.join("i18n-mode").exists() {
                             include_str!("smoke_i18n.js")
                         } else if root.join("html-agent.json").exists() {

@@ -25,6 +25,10 @@ Run these commands from the repository root after `npm ci`:
 
 Isolated native UI tests and debug demo sessions require **macOS 14 or later**. Each temporary test root uses a separate WebKit data-store identity, so language preferences and WebView data do not alter the normal desktop profile. The application refuses an isolated test launch on older macOS versions rather than falling back to the personal WebView store. See [interface languages](localization.md) for the user-facing behavior.
 
+A test window usually opens without focus or behind other windows. WebKit suspends such an inactive web view after a few seconds, so the test window (debug builds with `SHELL_PROJECTION_SMOKE` only) disables that background suspension; the normal desktop window keeps WebKit's default. While a native UI test runs, the debug build appends request names (never payloads), scenario steps, uncaught errors and unhandled rejections to `<test root>/progress.log`. `test:ui`, `test:i18n:ui` and `test:devices` print the end of that log, the last step and any unfinished requests when a run fails, and copy it to `artifacts/`; `test:devices` also keeps it after a pass and, on a timeout, saves a stack sample of the hung app to `artifacts/device-ui-hang-sample.txt`.
+
+`test:devices` also exercises the History and Snapshots windows against a Docker device, and the serial console log panel (open, path and size, Refresh, confirmed Clear of the log and its rotated file) on a simulated serial-login device whose log file the script seeds. No serial session runs there, so live logging during login is not covered by this test.
+
 ## MCP Agent acceptance
 
 The separate `npm run test:html:agent` evaluates agent-authored HTML Apps in the native desktop against explicit local and Docker SSH sources, including fresh values, refresh and restart. See [HTML App verification](html-apps.md#verification).
