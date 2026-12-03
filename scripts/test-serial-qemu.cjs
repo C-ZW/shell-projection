@@ -457,6 +457,18 @@ async function main() {
       check(result.exit === 0, `exit ${result.exit}`);
       return { stdoutLength: result.stdout.length, truncated: result.raw.truncated ?? null };
     });
+    // The shell reads no input while a foreground command runs, so it answers nothing until the
+    // command ends; that must not pass for a target that stopped reading (GUI mode must stay).
+    await runCase('programs.run silent 15 s command keeps GUI mode', async () => {
+      const started = Date.now();
+      const result = await shell('sleep 15; echo slept-15', ROOT);
+      const ms = Date.now() - started;
+      check(result.exit === 0 && result.stdout === 'slept-15\n', `unexpected after ${ms}ms: ${JSON.stringify(result.raw).slice(0, 300)}`);
+      check(ms >= 15000 && ms < 35000, `took ${ms}ms`);
+      const after = await shell('echo still-gui', ROOT);
+      check(after.exit === 0 && after.stdout === 'still-gui\n', `next command: ${JSON.stringify(after.raw).slice(0, 300)}`);
+      return { ms };
+    });
     await runCase('20 consecutive small operations', async () => {
       for (let i = 0; i < 20; i += 1) {
         const target = `${ROOT}/loop-${i}.txt`;
