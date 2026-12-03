@@ -41,10 +41,4 @@ Driver capability and adapter availability are distinct. SSH can support a PTY e
 
 The current custom App executor accepts string-valued parameters, including numeric form values. Descriptor input schemas preserve that existing wire format. Parameter defaults and runtime credentials are not included in the descriptors. Read/write classification for custom commands is author-declared, not an operating-system sandbox.
 
-Built-in driver operations still use Rust enums, and custom App operations still use names scoped to the App. Sharing descriptors does not yet merge those execution paths. Custom App execution through MCP, native HTTP sources, and arbitrary website-to-session bridges are not implemented by this change.
-
-## Extending to HTTP sources
-
-The intended extension is to keep this operation contract and add a provider implementation that binds an operation to an HTTP endpoint. An App could read `metrics.read` from an API and invoke `settings.write` on an explicitly selected SSH session. GUI and MCP should see the operation and schema rather than raw HTTP or shell details.
-
-Before exposing such a provider, its implementation must define authentication ownership, input mapping, response parsing, side effects, timeouts, cancellation and retry behavior. HTTP method alone is insufficient to establish read-only semantics. Existing web App WebViews remain isolated from native device IPC. Arbitrary websites are not automatically granted session access.
+Built-in driver operations still use Rust enums, and custom App operations still use names scoped to the App. Sharing descriptors does not yet merge those execution paths. Custom App execution through MCP, native HTTP sources and website-to-session bridges for web apps do not exist.

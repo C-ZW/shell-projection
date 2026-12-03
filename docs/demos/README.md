@@ -1,6 +1,6 @@
 # Recorded demos
 
-These recordings use the actual macOS application and two disposable SSH containers, not simulated responses. All device files, hostnames, credentials, and the web page are test fixtures. Serial hardware is not demonstrated.
+These recordings use the actual macOS application and two disposable SSH containers, not simulated responses. All device files, hostnames, credentials, and the web page are test fixtures. Every recording uses SSH devices. None shows a serial connection, neither real hardware nor the OpenWrt guest in QEMU, and none shows the serial console log or file history windows. Serial behavior is described in [drivers](../drivers.md) and its validation in [testing](../testing.md#validation-status). The recordings show what the SSH path looks like in the desktop; the file manager, editor, search and transfer windows are the same for a serial device, but only after login and **Enable Serial GUI**, and they are slower. On a serial device the terminal and the GUI are mutually exclusive.
 
 ## Watch
 

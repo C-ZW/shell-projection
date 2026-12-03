@@ -1,4 +1,18 @@
-# Target and agent acceptance testing
+# Testing and validation status
+
+## Validation status
+
+| Area | Status |
+| --- | --- |
+| Serial on real hardware | **Never tested.** No real UART, USB-serial adapter or board has been used. |
+| Serial on stock OpenWrt 25.12.6 (armsr/armv8, BusyBox) in QEMU, console on a host pseudo-terminal | Local scorecard `npm run test:serial-qemu`: 28 cases, all passing on the current branch, including reconnect after a reboot. A local pre-merge gate; it does not run in CI. |
+| Serial protocol on a pseudo-terminal against a local shell | `crates/core/tests/serial_link.rs` with injected corruption, drops and noise. macOS only. Runs in CI as part of `npm test` on the macOS job. |
+| SSH | Disposable Alpine/OpenSSH Docker container (`npm run test:ssh`, `npm run test:mcp:ssh`). Runs in CI on Linux. |
+| Desktop UI | Scripted smoke runs of the native app on macOS (`npm run test:ui`, `npm run test:devices`, `npm run test:i18n:ui`). `test:ui` runs in CI; the other two are local. |
+| Windows and Linux desktop builds | Not built or tested. |
+| Other boards, BusyBox builds and distributions | Not tested. One Alpine image and one OpenWrt image do not certify other devices. |
+
+The 28-case count is the number of `runCase` calls in `scripts/test-serial-qemu.cjs`. The pass result is recorded by the maintainer from local runs; CI does not reproduce it.
 
 ## What automated tests establish
 
@@ -14,9 +28,13 @@ GitHub-hosted CI runs the repeatable suites described in [releasing.md](releasin
 
 Serial fault injection is seeded. Every test that builds a link prints `fault seed: 0x… (replay with SP_FAULT_SEED=0x…)` on stderr (shown with `--nocapture` or on failure); setting `SP_FAULT_SEED` replays the same fault streams. Transmit, receive and noise decisions come from separate streams, so a different split of reads does not shift the write faults, but timing still decides how bytes are grouped into reads and writes, so a replay is close, not byte-exact. `SP_SERIAL_RAWLOG=<dir>` writes every byte each test link sent (after injected faults) and received (before them) to `<dir>/<test>-<pid>.log` with timestamps. The fault rounds are split over several tests (`serial_faults_<profile>_toolset_rounds_<a>_to_<b>`) so they run in parallel; rates and sizes are the same for every profile. The test shell starts with default signal dispositions, as a console login shell does: a harness that ignores SIGINT (any `cmd &` from a non-interactive shell) would otherwise pass that on, and Ctrl-C resynchronisation could not stop a program reading the console.
 
-`npm run test:serial-qemu` boots OpenWrt 25.12 (armsr, `qemu-system-aarch64`, serial on a pty) and drives the MCP server over that serial port; the scorecard is written to `artifacts/serial-qemu-openwrt.json`. Its last case reboots the guest, waits 12 s without sending anything, and reconnects until GUI mode works on the new boot (why it waits: [drivers.md](drivers.md), Serial details, QEMU reboot limitation). It is not part of CI.
+`npm run test:serial-qemu` boots OpenWrt 25.12.6 (armsr/armv8, `qemu-system-aarch64`, serial on a pty) and drives the MCP server over that serial port; the scorecard is written to `artifacts/serial-qemu-openwrt.json`. It needs `qemu-system-aarch64` and python3, and downloads the official OpenWrt image on first use (checked against a pinned SHA-256; set `SP_OPENWRT_IMAGE` to use a local copy). The 28 cases cover system info, file create/read/write/stale-write rejection, a 64 KiB text file, all 256 byte values in both directions, list/stat/search/rename/chmod/remove, process listing, command exit status, stderr separation, a command over 3000 characters, 20000 lines of output, 20 consecutive operations, history versions, snapshot, diff and restore, and the reconnect after reboot. Its last case reboots the guest, waits 12 s without sending anything, and reconnects until GUI mode works on the new boot (why it waits: [drivers.md](drivers.md), Serial details, QEMU reboot limitation). It is not part of CI.
 
 The deterministic MCP client is an integration test, not an LLM evaluation. Its command is suitable for CI on Linux and macOS with Docker; the target exists only for the duration of the test. It writes `artifacts/mcp-ssh-smoke.json` with outcomes, not connection secrets.
+
+## Docker SSH fixture
+
+`npm run test:ssh` builds `tests/ssh/Dockerfile` (Alpine/BusyBox with a real OpenSSH server) and publishes a random port on `127.0.0.1` only. It covers password authentication, a wrong password, a wrong fingerprint and reconnection; device discovery, unusual filenames, read/save/download, conflict detection, rename and removal; working directory, stdout, stderr, exit status, binary data and `/proc` process listing; PTY execution, resize, timeouts, output limits and disconnect behavior. The test account is `fixture` with the password `test-only`; no host directory is mounted, and the container is removed afterwards (the image is kept for reuse). `npm run test:devices` starts two such containers with the native app and checks concurrent sessions, independent editors, PTY output isolation, custom-app routing, window behavior, failed connections and stale requests after reconnecting. Its report is `artifacts/device-smoke.json`; the native UI report from `test:ui` is `artifacts/tauri-smoke.json`. Docker tests are opt-in and not started by `npm test`.
 
 ## Interface language checks
 
@@ -46,7 +64,7 @@ The command consumes model quota and is intentionally excluded from CI. Set `PRO
 A useful progression is:
 
 1. **Docker variations:** add target fixtures for the shell/tool combinations actually supported (for example, different BusyBox builds). Remove an expected utility deliberately and verify that failure is actionable rather than reporting success. Do not treat one Alpine image as certification of every BusyBox device.
-2. **Virtual Serial:** pair pseudo-terminals using `socat` and attach a Linux VM/test-shell harness that can emit login prompts, echo, split output, inject delays and disconnect. Drive the actual Serial transport through the other endpoint. The pseudo-terminal tests above drive the real transport against a local shell; a complete virtual login harness (login prompts, reboots) is not implemented yet.
+2. **Virtual Serial:** done in two forms, see the serial rows above. `serial_link.rs` drives the real transport against a local shell on a pseudo-terminal with injected faults. `npm run test:serial-qemu` boots a real OpenWrt guest, so it includes the kernel boot, the login shell and a reboot. The OpenWrt scorecard attaches to the console of an already booted guest and starts with a logged-in shell; it does not exercise the desktop's login instructions.
 3. **Physical board:** use a spare board/test account and a dedicated writable test directory. Record board model, OS, shell, BusyBox/tool versions, filesystem, UART adapter and baud rate. Verify capability discovery, file listings, Unicode/newline filenames, readback, permission failures, search bounds, SSH reboot recovery, and Serial login → probe → GUI operation. Test write/transfer only when the capability reports support; unsupported Serial operations must show an explicit message.
 
 For hardware interruption tests, disconnect the network or Serial cable only on the test board. Confirm stale results are rejected and writes are not automatically replayed. Test different baud rates and boot/login states. Serial GUI and interactive terminal modes are mutually exclusive; record the switch behavior (**Back to Console**, and the automatic return to the console after a reboot or logout). Preserve an independent copy of test-file contents to verify actual target state.
