@@ -1582,12 +1582,42 @@ impl SmallDisk {
             _tmp: tmp,
         }
     }
-    /// Fills the disk until about `leave` bytes are free.
-    fn fill(&self, name: &str, leave: u64) -> PathBuf {
-        let filler = self.mount.join(name);
-        let size = available(&self.mount).saturating_sub(leave);
-        let _ = fs::write(&filler, vec![0u8; size as usize]);
-        filler
+    /// Fills the disk until `leave` bytes (or less) are free and stays that
+    /// way. A single `write` of "all free bytes" is not enough on HFS+: with
+    /// the free space fragmented (staged files just removed) it can stop with
+    /// ENOSPC after one block although most of the space is still free (seen
+    /// under load: 139264 of 143360 bytes free after the "full" fill). So fill
+    /// in further files until nothing is left, and require the free space to
+    /// stay at or below `leave` for a moment, since blocks released by a
+    /// late `rm` on the device would show up only afterwards.
+    fn fill(&self, name: &str, leave: u64) -> Vec<PathBuf> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut files = Vec::new();
+        let mut settled = 0;
+        let mut block = u64::MAX;
+        while settled < 5 {
+            let free = available(&self.mount);
+            assert!(
+                Instant::now() < deadline,
+                "could not fill the disk down to {leave} bytes: {free} free after {} files",
+                files.len()
+            );
+            if free <= leave {
+                settled += 1;
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            settled = 0;
+            let filler = self.mount.join(format!("{name}.{}", files.len()));
+            let size = (free - leave).min(block);
+            let _ = fs::write(&filler, vec![0u8; size as usize]);
+            files.push(filler);
+            if available(&self.mount) >= free {
+                // No progress with this size: go block by block.
+                block = 4096;
+            }
+        }
+        files
     }
 }
 impl Drop for SmallDisk {
@@ -1622,7 +1652,7 @@ fn serial_full_staging_area_is_reported_and_keeps_the_session() {
     let staging = staging_dirs(&disk.mount);
     assert_eq!(staging.len(), 1, "staging must live on the small disk");
     let staging = disk.mount.join(&staging[0]);
-    let filler = disk.fill("filler", 96 * 1024);
+    let fillers = disk.fill("filler", 96 * 1024);
     eprintln!("free after fill: {} bytes", available(&disk.mount));
     let data = random_bytes(&r.faults, 300 * 1024);
     let target = r.dir.join("big.bin");
@@ -1634,7 +1664,12 @@ fn serial_full_staging_area_is_reported_and_keeps_the_session() {
         "{error}"
     );
     assert!(r.transport.connected() && r.transport.gui_active());
-    // What was staged for the failed operation is gone again.
+    // What was staged for the failed operation is gone again. (No extra
+    // command here to wait for the device: a successful command leaves its
+    // own `g` behind, and rewriting an existing file needs no new block, so
+    // the "completely full" step below would stop being a full disk for it.)
+    // `h.n` is the session's own bookkeeping: the temporary the high-water
+    // mark is written to before it is renamed over `h`.
     let left: Vec<String> = fs::read_dir(&staging)
         .unwrap()
         .flatten()
@@ -1642,19 +1677,20 @@ fn serial_full_staging_area_is_reported_and_keeps_the_session() {
         .collect();
     assert!(
         left.iter()
-            .all(|n| ["h", "o", "q", "y"].contains(&n.as_str())),
+            .all(|n| ["h", "h.n", "o", "q", "y"].contains(&n.as_str())),
         "{left:?}"
     );
     // Completely full: even a small command (one guarded frame) reports it.
-    let filler2 = disk.fill("filler2", 0);
+    let fillers2 = disk.fill("filler2", 0);
     let error = r
         .transport
         .exec("echo hi", ExecOptions::default())
         .unwrap_err();
     assert!(error.starts_with(E_FULL), "{error}");
     assert!(r.transport.connected() && r.transport.gui_active());
-    let _ = fs::remove_file(filler2);
-    let _ = fs::remove_file(filler);
+    for file in fillers2.iter().chain(&fillers) {
+        let _ = fs::remove_file(file);
+    }
     // With space again, the same write succeeds (to a new file: the failed
     // attempt had already created the first one, empty).
     assert!(fs::read(&target).unwrap_or_default().is_empty());
