@@ -130,7 +130,7 @@ DeviceApp.prototype.renderFiles=function(){
   }
   if(!this.visibleEntries.length)this.files.append(element('p',t("沒有符合的項目。","No matching items.")));
   this.selectionCount.textContent=t("{count} 已選取","{count} selected",{count:this.selection.size});
-  this.tools.get('files').status.textContent=t("{count} 個項目 · {time}{limit}{warning}","{count} items · {time}{limit}{warning}",{count:this.visibleEntries.length,time:date(this.listing.fetchedAt),limit:this.listing.truncated?t(' · 結果達上限',' · Result limit reached'):'',warning:this.listing.warning?` · ${this.listing.warning}`:''});
+  this.tools.get('files').status.textContent=t("{count} 個項目 · {time}{limit}{warning}","{count} items · {time}{limit}{warning}",{count:this.visibleEntries.length,time:date(this.listing.fetchedAt),limit:this.listing.budget?.exhausted?t(' · 已達 PC 端內容搜尋上限，結果不完整',' · PC-side content search budget reached; results are partial'):this.listing.budget?.changed?t(' · 搜尋期間檔案已變更，結果不完整',' · A file changed during the search; results are partial'):this.listing.truncated?t(' · 結果達上限',' · Result limit reached'):'',warning:this.listing.warning?` · ${this.listing.warning}`:''});
 };
 // Only a successfully loaded listing commits an operation's directory.
 DeviceApp.prototype.currentDirectory=function(){

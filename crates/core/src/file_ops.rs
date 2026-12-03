@@ -1,7 +1,7 @@
 //! Bounded POSIX file primitives shared by the local, SSH and serial drivers.
 use crate::{
     Result,
-    target::{Platform, ShellTarget, absolute_path, quote, string_input},
+    target::{ShellTarget, absolute_path, quote, string_input},
     transport::ExecOptions,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,12 +10,13 @@ pub const CHUNK: usize = 256 * 1024;
 impl ShellTarget {
     pub(crate) fn stat_file(&self, input: &Value) -> Result<Value> {
         let path = absolute_path(string_input(input)?)?;
-        let p = quote(&path);
-        let format = if self.platform == Platform::Mac {
-            "stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc'"
-        } else {
-            "stat -c '%s %Y %Z %i %a %u %g|%y|%z'"
+        let plan = self.plan("files.stat")?;
+        let format = match plan.method.as_str() {
+            "stat-bsd" => "stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc'",
+            "stat-gnu" => "stat -c '%s %Y %Z %i %a %u %g|%y|%z'",
+            _ => return self.stat_ls(&path, &self.facts()?, &self.resolution("content.hash")?),
         };
+        let p = quote(&path);
         let output = self.checked(&format!("if [ ! -e {p} ] && [ ! -L {p} ]; then printf absent; exit; fi; t=special; if [ -L {p} ]; then t=link; elif [ -d {p} ]; then t=directory; elif [ -f {p} ]; then t=file; fi; printf '%s\\n' \"$t\"; {format} {p} || exit; if [ -L {p} ]; then readlink {p}; fi"), ExecOptions::default())?;
         let text = String::from_utf8(output).map_err(|_| "檔案資訊不是 UTF-8")?;
         if text == "absent" {
@@ -33,7 +34,7 @@ impl ShellTarget {
         }
         let size = values[0].parse::<u64>().map_err(|_| "檔案大小無效")?;
         Ok(
-            json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":values[4],"uid":values[5],"gid":values[6],"signature":format!("{kind}:{signature}"),"link":lines.next().unwrap_or("").trim_end_matches('\n')}),
+            json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":values[4],"uid":values[5],"gid":values[6],"signature":format!("{kind}:{signature}"),"link":lines.next().unwrap_or("").trim_end_matches('\n'),"strategy":"native","precision":{"modified":"seconds","signature":"native","size":"exact","link":"exact"}}),
         )
     }
     pub(crate) fn create_file(&self, input: Value) -> Result<Value> {
@@ -75,11 +76,15 @@ impl ShellTarget {
         self.stat_file(&json!(path))
     }
     pub(crate) fn read_chunk(&self, input: Value) -> Result<Vec<u8>> {
-        let path = quote(&absolute_path(string_input(&input["path"])?)?);
+        let path = absolute_path(string_input(&input["path"])?)?;
         let index = input["index"]
             .as_u64()
             .filter(|n| *n <= 262144)
             .ok_or("分段位置無效")?;
+        if self.plan("files.chunk")?.method == "tail-head" {
+            return self.chunk_tail_head(&path, index);
+        }
+        let path = quote(&path);
         self.checked(&format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; dd if={path} bs={CHUNK} skip={index} count=1 2>/dev/null"), ExecOptions { max_bytes: CHUNK + 1024, ..Default::default() })
     }
     pub(crate) fn append_chunk(&self, input: Value) -> Result<Value> {
@@ -109,6 +114,9 @@ impl ShellTarget {
             }
         } else if target["type"] != "file" || target["signature"] != input["expected"] {
             return Err("CONFLICT: 目的項目已變更或不是一般檔案".into());
+        } else if crate::substitute::weak_signature(&input["expected"]) {
+            // Overwriting must not rely on a metadata-only fallback signature.
+            return Err(crate::substitute::WEAK_OVERWRITE.into());
         }
         let f = quote(&from);
         let t = quote(&to);
@@ -131,15 +139,20 @@ impl ShellTarget {
             .map(string_input)
             .transpose()?
             .unwrap_or("name");
-        let info = self.info.read().map_err(|_| "裝置資訊鎖錯誤")?;
-        if mode == "content"
-            && !info
-                .as_ref()
-                .is_some_and(|info| info.tools.iter().any(|tool| tool == "grep"))
-        {
-            return Err("UNSUPPORTED_OPERATION: 內容搜尋需要 grep".into());
-        }
-        drop(info);
+        let plan = match mode {
+            "name" => self.plan("files.search")?,
+            "content" => self.plan("files.search.content")?,
+            _ => return Err("INVALID_REQUEST: 未知搜尋模式".into()),
+        };
+        let budget = match input.get("budget") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or("INVALID_REQUEST: budget must be a positive integer")?,
+            ),
+        };
         let recursive = input
             .get("recursive")
             .map(|value| {
@@ -149,6 +162,56 @@ impl ShellTarget {
             })
             .transpose()?
             .unwrap_or(true);
+        let r = quote(&root);
+        let mut extra = json!({"strategy":plan.strategy});
+        let command = match plan.method.as_str() {
+            "glob" => crate::substitute::walk_command(
+                &root,
+                recursive,
+                &crate::substitute::name_body(query),
+            ),
+            "glob-grep" => crate::substitute::walk_command(
+                &root,
+                recursive,
+                &crate::substitute::grep_body(query),
+            ),
+            "glob-host" => {
+                let limit = crate::capability::content_search_budget(self.kind == "serial");
+                let limit = budget.map_or(limit, |b| (b as usize).min(limit));
+                let found = self.host_content_search(&root, query, recursive, limit)?;
+                extra["budget"] = json!({"limitBytes":limit,"scannedBytes":found.scanned,"skippedLarge":found.skipped_large,"skippedUnreadable":found.skipped_unreadable,"exhausted":found.exhausted,"changed":found.changed});
+                let mut stdout = Vec::new();
+                for name in &found.matches {
+                    stdout.extend_from_slice(name.as_bytes());
+                    stdout.push(0);
+                }
+                let partial = found.exhausted || found.changed;
+                return self.search_result(
+                    &root,
+                    query,
+                    mode,
+                    crate::transport::CommandOutput {
+                        stdout,
+                        stderr: found.stderr.into_bytes(),
+                        code: found.code,
+                    },
+                    partial,
+                    extra,
+                );
+            }
+            _ => self.find_command(&r, query, mode, recursive)?,
+        };
+        let result = self.transport.exec(
+            &command,
+            ExecOptions {
+                timeout: std::time::Duration::from_secs(30),
+                max_bytes: 2 * 1024 * 1024,
+                ..Default::default()
+            },
+        )?;
+        self.search_result(&root, query, mode, result, false, extra)
+    }
+    fn find_command(&self, r: &str, query: &str, mode: &str, recursive: bool) -> Result<String> {
         let depth = if recursive { "" } else { "-maxdepth 1" };
         let predicate = if mode == "name" {
             let mut pattern = String::from("*");
@@ -172,25 +235,27 @@ impl ShellTarget {
         } else {
             return Err("INVALID_REQUEST: 未知搜尋模式".into());
         };
-        let r = quote(&root);
         // Relative output avoids shell newline trimming of the root. No global index is used.
-        let command = format!(
+        Ok(format!(
             "[ -d {r} ] && [ ! -L {r} ] || exit 1; cd {r} || exit; find . {depth} {predicate}"
-        );
-        let result = self.transport.exec(
-            &command,
-            ExecOptions {
-                timeout: std::time::Duration::from_secs(30),
-                max_bytes: 2 * 1024 * 1024,
-                ..Default::default()
-            },
-        )?;
+        ))
+    }
+    fn search_result(
+        &self,
+        root: &str,
+        query: &str,
+        mode: &str,
+        result: crate::transport::CommandOutput,
+        partial: bool,
+        extra: Value,
+    ) -> Result<Value> {
+        let root = root.to_owned();
         let text = String::from_utf8(result.stdout).map_err(|_| "結果包含無法顯示的檔名")?;
         if !text.is_empty() && !text.ends_with('\0') {
             return Err("搜尋回傳格式不完整".into());
         }
         let mut entries = Vec::new();
-        let mut truncated = false;
+        let mut truncated = partial;
         for relative in text.split_terminator('\0') {
             if relative == "." {
                 continue;
@@ -208,8 +273,10 @@ impl ShellTarget {
             }
             entries.push(json!({"path":path,"name":relative.rsplit('/').next().unwrap_or(relative),"relative":relative,"type":"unknown","hidden":relative.rsplit('/').next().unwrap_or(relative).starts_with('.')}));
         }
-        Ok(
-            json!({"path":root,"root":root,"query":query,"mode":mode,"entries":entries,"truncated":truncated,"warning":if !result.stderr.is_empty() || result.code != 0 {String::from_utf8_lossy(&result.stderr).into_owned()} else {String::new()},"fetchedAt":crate::now(),"search":true}),
-        )
+        let mut output = json!({"path":root,"root":root,"query":query,"mode":mode,"entries":entries,"truncated":truncated,"warning":if !result.stderr.is_empty() || result.code != 0 {String::from_utf8_lossy(&result.stderr).into_owned()} else {String::new()},"fetchedAt":crate::now(),"search":true});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            output[key] = value.clone();
+        }
+        Ok(output)
     }
 }

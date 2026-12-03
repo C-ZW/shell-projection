@@ -15,27 +15,57 @@ The desktop and stdio MCP adapters share the Rust contracts in `crates/core/src/
 
 Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection. Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. The desktop's older unversioned request shape remains available for compatibility, but new clients must use v1.
 
-A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the target's detected tools, and connection restrictions:
+A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the strategy resolved for each operation when the target was probed, and connection restrictions:
 
 ```json
 {
   "apiVersion": 1,
   "operations": {
-    "files.list": { "supported": true, "reason": null },
-    "files.write": { "supported": false, "reason": "This connection does not provide file writes" }
+    "files.list": { "supported": true, "reason": null, "strategy": "native" },
+    "files.stat": {
+      "supported": true, "reason": null, "strategy": "shellFallback",
+      "via": "ls -lnid + date -r + readlink + sha256sum",
+      "precision": ["mtime-seconds", "signature-content", "device-size-unknown"]
+    },
+    "files.search": {
+      "supported": true, "reason": null, "strategy": "native", "via": "find",
+      "modes": {
+        "name": { "supported": true, "reason": null, "strategy": "native", "via": "find" },
+        "content": {
+          "supported": true, "strategy": "hostEmulated", "via": "sh glob walk + cat → PC literal search",
+          "precision": ["max-bytes:65536", "max-file-bytes:65536", "max-depth:32"],
+          "reason": "裝置缺少 grep；內容搜尋改由 PC 進行。Serial 連線較慢，每次最多讀取 64 KiB"
+        }
+      }
+    },
+    "files.chunk": { "supported": false, "reason": "缺少 dd，且缺少 tail 或 head", "strategy": "unsupported" },
+    "files.write": { "supported": false, "reason": "This connection does not provide file writes", "strategy": "unsupported" }
   },
   "limits": {
     "textBytes": 1048576,
     "chunkBytes": 262144,
     "searchResults": 2000,
     "searchContent": true,
+    "searchContentBytes": 65536,
     "searchScope": "session-folder",
     "followSymlinks": false
-  }
+  },
+  "strategies": { "files.stat": { "strategy": "shellFallback", "method": "ls", "via": "…", "precision": ["…"] } }
 }
 ```
 
-An absent operation is unsupported. Custom implementations should register only their implemented bindings. Missing read/write bindings return `UNSUPPORTED_OPERATION`; the desktop shows a feature-unavailable dialog. The backend checks capabilities as well, so hiding or disabling a control is not the enforcement mechanism. No fallback to another target occurs.
+`strategy` is one of:
+
+| Strategy | Meaning |
+| --- | --- |
+| `native` | The target's own tool does the work (or a non-shell implementation provides the binding). |
+| `shellFallback` | A substitute built from primitive shell commands the target does have (for example `ls -lnid` instead of `stat`). |
+| `hostEmulated` | The PC does the work from data pulled through primitives (for example hashing or literal search on the PC). Budgets are listed in `precision`. |
+| `unsupported` | Not available; `reason` names what is missing. |
+
+`via` lists the commands used; `precision` lists machine-readable markers such as `mtime-seconds`, `mtime-unknown`, `signature-native`, `signature-content`, `signature-content-up-to:<bytes>`, `link-target-unknown`, `device-size-unknown`, `no-inode`, `owner-not-preserved`, `max-bytes:<n>`, `max-depth:<n>`. A supported capability may still carry a `reason` explaining a reduced mode (for example the smaller serial budget). `strategies` is the full resolution (also returned in `system.info`), including the internal `content.hash` and `files.search.content` entries. The resolution is chosen once at probe time and is the same object the backend uses to execute; discovery and execution cannot disagree. `limits.searchContentBytes` is present only when content search is PC-side.
+
+An absent operation is unsupported. Custom implementations should register only their implemented bindings; their capabilities report `strategy: "native"`. Missing read/write bindings return `UNSUPPORTED_OPERATION`; the desktop shows a feature-unavailable dialog. The backend checks capabilities as well, so hiding or disabling a control is not the enforcement mechanism. Substitution never switches to another target or session; it only changes how the same target is driven. See [drivers](drivers.md#能力替代capability-substitution) for the primitive floor and each substitution.
 
 ## Operation discovery
 
@@ -48,9 +78,9 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Source | Operation | Input | Result |
 | --- | --- | --- | --- |
 | Read | `files.list` | Absolute folder path | `{path, entries, fetchedAt}` |
-| Read | `files.stat` | Absolute path | `{path, exists, type, size, modified, mode, uid, gid, signature, link}`; missing paths have `exists: false` |
+| Read | `files.stat` | Absolute path | `{path, exists, type, size, modified, mode, uid, gid, signature, link, strategy, precision}`; missing paths have `exists: false`; fields a fallback cannot determine are omitted and marked `unknown` in `precision` |
 | Read | `files.read` | Absolute file path | `{path, content, version, bytes}` |
-| Read | `files.search` | `{root, query, mode, recursive}` | Folder-shaped result with `entries`, `root`, `query`, `mode`, `search`, `truncated`, `warning`, `fetchedAt` |
+| Read | `files.search` | `{root, query, mode, recursive, budget?}` | Folder-shaped result with `entries`, `root`, `query`, `mode`, `search`, `truncated`, `warning`, `fetchedAt`, `strategy`; PC-side content search adds `budget` |
 | Write | `files.create` | `{path, content}` | New text file; fails if the path exists |
 | Write | `files.write` | `{path, content, version}` | Verified file with its new version |
 | Write | `files.mkdir` | Absolute path | `null` |
@@ -69,13 +99,13 @@ PC-side file history and snapshots use a separate envelope addressed by device i
 
 The transfer engine also uses typed `files.chunk`, `files.append`, and `files.install` primitives. The desktop does not expose those primitives as arbitrary device commands. Binary transfer uses the job API below rather than loading a whole file into a WebView.
 
-File content versions are SHA-256 hashes. Metadata signatures are opaque equality tokens, not content hashes. `modified` is Unix time in seconds; `mode` is octal text; UID/GID are numeric identifiers. Neither metadata checks nor shell replacement provide an atomic cross-process transaction.
+File content versions are SHA-256 hashes computed on the PC from the bytes read; they never depend on target tools or on metadata. Metadata signatures are opaque equality tokens. With native `stat` they combine size, inode, mode, owner and sub-second mtime/ctime. A `stat` substitute has only one-second mtime (or none), so for regular files it adds a content digest (target `sha256sum`/`md5sum`, or SHA-256 on the PC up to `signature-content-up-to` bytes) and for symbolic links a digest of the link target; `precision.signature` is `content`. Above the PC budget the token is metadata-only (`precision.signature: "metadata"`): `files.install` refuses to overwrite through such a token (`UNSUPPORTED_OPERATION`; choose rename or skip), and transfers re-read the source to verify content instead of trusting it. `files.chmod` accepts it (metadata-only change; inode, size, mode, owner, link count and type are still compared). `modified` is Unix time in seconds; `mode` is octal text; UID/GID are numeric identifiers. Neither metadata checks nor shell replacement provide an atomic cross-process transaction.
 
 ## Session-folder search
 
 `root` is an explicit absolute folder in exactly one session. The GUI captures the current folder when starting a search and renders results as that folder's search view. Navigating elsewhere cancels/discards its old search. There is no cross-session search or global index.
 
-`mode` is `name` (literal substring of a basename) or `content` (literal text using `grep -F`). `recursive` defaults to true. POSIX drivers use target-side `find` and NUL-delimited paths, and do not follow symbolic-link directories. Content search requires the additional `grep` capability. No target installation is performed. A different driver may implement the same operation without using shell commands.
+`mode` is `name` (literal substring of a basename) or `content` (literal text, as `grep -F`). `recursive` defaults to true. POSIX drivers use target-side `find` and NUL-delimited paths, and do not follow symbolic-link directories. Without `find`, a shell glob walk (no symlink traversal, at most 32 levels, same 2,000-result cap) replaces it. Without `grep`, content search is `hostEmulated`: regular files are pulled with `cat` and searched on the PC under an explicit byte budget (16 MiB per search over Local/SSH, 64 KiB over serial; at most 1 MiB per file; the optional `budget` input can only lower it). When the budget runs out, the result has `truncated: true` and `budget.exhausted: true`; `budget` also reports `limitBytes`, `scannedBytes`, `skippedLarge`, `skippedUnreadable` and `changed` (a file changed while it was read; the search stopped there). PC-side search matches the query anywhere in the file, including across line breaks. No target installation is performed. A different driver may implement the same operation without using shell commands.
 
 The current shell implementation has a 30-second timeout, a 2 MiB response limit, and a 2,000-result display limit. Permission failures may produce partial results and a warning. A cancelled search discards the result when the bounded remote command returns; cancellation does not disconnect other sessions. BusyBox builds differ in their included commands and options; unsupported configurations must be reported rather than silently treated as an empty result.
 
