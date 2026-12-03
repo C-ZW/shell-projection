@@ -961,6 +961,8 @@ fn main() {
                             include_str!("smoke_i18n.js")
                         } else if root.join("html-agent.json").exists() {
                             include_str!("smoke_html_agent.js")
+                        } else if root.join("serial-desktop.json").exists() {
+                            include_str!("smoke_serial_desktop.js")
                         } else if root.join("devices.json").exists() {
                             include_str!("smoke_devices.js")
                         } else if root.join("restore-phase").exists() {
