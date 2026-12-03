@@ -21,6 +21,7 @@
     "package:release": "node scripts/package-release.cjs",
     "test:mcp:ssh": "node scripts/test-mcp-ssh.cjs",
     "test:serial-qemu": "node scripts/test-serial-qemu.cjs",
+    "test:serial-desktop": "node scripts/test-serial-desktop.cjs",
     "test:i18n": "node scripts/test-i18n.cjs && node scripts/test-error-i18n.cjs",
     "test:i18n:ui": "node scripts/test-i18n-ui.cjs",
     "test:terminal": "node scripts/test-terminal-input.cjs"
