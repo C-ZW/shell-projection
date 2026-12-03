@@ -340,6 +340,53 @@ const tests = {
     assert.equal(write.input, "'/tmp/it'\\''s ok'");
     write.resolve(null); await done;
   },
+  // Snapshot diff: unknown rows show the reason and can never be restored.
+  async 'snapshot unknown rows show the reason and are not restorable'() {
+    const h = setup(), r = h.runtime, ui = r.snapshotsUi;
+    ui.selected = { id: 's1', name: 'snap', roots: ['/s'] };
+    const comparing = r.snapshotCompare();
+    (await h.historyCall('history.diff')).resolve({ files: [{ path: '/s/a.txt', status: 'changed', currentSha256: 'x' }, { path: '/s/u.txt', status: 'unknown', reason: 'not covered by the snapshot (outside its roots)' }], skipped: [], changed: ['/s/a.txt'], removed: [], added: [] });
+    await comparing;
+    const row = [...ui.fileBox.querySelectorAll('div')].find(item => item.dataset.path === '/s/u.txt');
+    assert.ok(row, 'unknown row rendered');
+    assert.ok(row.textContent.includes('outside its roots'), 'unknown row shows its reason');
+    assert.ok(row.querySelector('input').disabled, 'unknown row checkbox is disabled');
+    ui.selectAll.click();
+    assert.ok(!ui.checked.has('/s/u.txt') && ui.checked.has('/s/a.txt'), 'Select All skips unknown rows');
+    ui.checked.add('/s/u.txt');
+    const done = r.snapshotRestore();
+    (await h.nextAsk('snapshot confirmation')).resolve(true);
+    const restore = await h.historyCall('history.restore');
+    assert.deepEqual([...restore.input.paths], ['/s/a.txt'], 'unknown path is not sent to restore');
+    restore.resolve({ results: [{ path: '/s/a.txt', outcome: 'restored' }] });
+    await h.drain(done, () => null);
+  },
+  // Restore results carry a per-path historyWarning that must reach the user.
+  async 'snapshot restore shows historyWarning'() {
+    const h = setup(), r = h.runtime, ui = r.snapshotsUi;
+    ui.selected = { id: 's1', name: 'snap', roots: ['/s'] };
+    const comparing = r.snapshotCompare();
+    (await h.historyCall('history.diff')).resolve({ files: [{ path: '/s/a.txt', status: 'changed', currentSha256: 'x' }], skipped: [], changed: ['/s/a.txt'], removed: [], added: [] });
+    await comparing;
+    ui.checked.add('/s/a.txt');
+    const done = r.snapshotRestore();
+    (await h.nextAsk('snapshot confirmation')).resolve(true);
+    (await h.historyCall('history.restore')).resolve({ results: [{ path: '/s/a.txt', outcome: 'restored', historyWarning: 'WARN-NOT-RECORDED' }] });
+    await h.drain(done, () => null);
+    assert.ok(ui.results.textContent.includes('WARN-NOT-RECORDED'), 'warning shown in the restore results');
+    assert.ok(h.toasts.some(item => item.message.includes('歷史記錄警告') || item.message.includes('history warning')), 'toast mentions the warning');
+  },
+  async 'history restore shows historyWarning'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/a.txt', 'one\n');
+    r.historyUi.selected = version('/a.txt');
+    const done = r.historyRestore();
+    (await h.nextAsk('restore confirmation')).resolve(true);
+    (await h.historyCall('history.restore')).resolve({ results: [{ path: '/a.txt', outcome: 'restored', historyWarning: 'WARN-NOT-RECORDED' }] });
+    await h.drain(done, () => ({ path: '/a.txt', content: 'restored\n', version: 'v2' }));
+    assert.ok(r.tools.get('history').status.textContent.includes('WARN-NOT-RECORDED'), 'history status shows the warning');
+    assert.ok(h.toasts.some(item => item.message.includes('WARN-NOT-RECORDED')), 'toast shows the warning');
+  },
   // A9: offline file actions do not open input dialogs, and snapshot selection is disabled.
   async 'offline actions do not open dialogs'() {
     const h = setup(), r = h.runtime, ui = r.snapshotsUi;
