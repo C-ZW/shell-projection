@@ -18,7 +18,8 @@ const NATIVE_DIGEST: &str = "|sha256:";
 /// `stat` format behind a native signature.
 fn native_format(method: &str) -> Option<&'static str> {
     match method {
-        "stat-bsd" => Some("stat -f '%z %m %c %i %Lp %u %g|%.9Fm|%.9Fc'"),
+        // `%Mp` adds the setuid/setgid/sticky digit that `%Lp` leaves out.
+        "stat-bsd" => Some("stat -f '%z %m %c %i %Mp%Lp %u %g|%.9Fm|%.9Fc'"),
         "stat-gnu" => Some("stat -c '%s %Y %Z %i %a %u %g|%y|%z'"),
         _ => None,
     }
@@ -37,6 +38,19 @@ fn strong_signature(signature: &Value) -> bool {
     } else {
         text.contains(NATIVE_DIGEST)
     }
+}
+/// The `mode` text of `files.stat`, the same with every stat strategy: the
+/// permission and setuid/setgid/sticky bits in octal, at least three digits
+/// (`000`, `007`, `644`, `4755`). Accepts any octal spelling of such a mode
+/// (`0`, `0644`), as native `stat` and older history records give it.
+pub(crate) fn canonical_mode(text: &str) -> Option<String> {
+    if text.is_empty() || text.len() > 6 || !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    u32::from_str_radix(text, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+        .map(|mode| format!("{mode:03o}"))
 }
 /// Permission string of `ls -l` (without the type) for mode bits.
 fn mode_string(mode: u32) -> String {
@@ -135,12 +149,13 @@ impl ShellTarget {
             return Err("stat 格式不支援".into());
         }
         let size = values[0].parse::<u64>().map_err(|_| "檔案大小無效")?;
+        let mode = canonical_mode(values[4]).ok_or("檔案權限無效")?;
         let sha256 = sha256.map(|d| d.to_ascii_lowercase());
         let signature = match &sha256 {
             Some(digest) => format!("{kind}:{signature}{NATIVE_DIGEST}{digest}"),
             None => format!("{kind}:{signature}"),
         };
-        let mut result = json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":values[4],"uid":values[5],"gid":values[6],"signature":signature,"link":link,"strategy":"native","precision":{"modified":"seconds","signature":"native","size":"exact","link":"exact"}});
+        let mut result = json!({"path":path,"exists":true,"type":kind,"size":size,"modified":values[1],"mode":mode,"uid":values[5],"gid":values[6],"signature":signature,"link":link,"strategy":"native","precision":{"modified":"seconds","signature":"native","size":"exact","link":"exact"}});
         if let Some(sha256) = sha256 {
             result["sha256"] = json!(sha256);
         }
@@ -161,7 +176,7 @@ impl ShellTarget {
     }
     /// The shell prefix of [`Self::unchanged_guard`], for a signature that
     /// was already compared.
-    fn retest(&self, path: &str, expected: &Value) -> Result<String> {
+    pub(crate) fn retest(&self, path: &str, expected: &Value) -> Result<String> {
         let signature = expected.as_str().ok_or(FILE_CHANGED)?;
         let changed = || FILE_CHANGED.to_string();
         let p = quote(path);
@@ -249,7 +264,9 @@ impl ShellTarget {
     pub(crate) fn chmod_file(&self, input: Value) -> Result<Value> {
         let path = absolute_path(string_input(&input["path"])?)?;
         let mode = string_input(&input["mode"])?;
-        if mode.len() != 3 || !mode.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
+        // Three octal digits, or four with setuid/setgid/sticky (as `mode`
+        // of files.stat reports them).
+        if !(3..=4).contains(&mode.len()) || !mode.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
             return Err("INVALID_REQUEST: 請輸入三位八進位權限，例如 644 或 755".into());
         }
         // chmod accepts metadata-only tokens; compare in the form supplied.

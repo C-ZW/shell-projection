@@ -564,6 +564,8 @@ fn current(driver: &Driver, path: &str) -> Result<Current> {
 /// (path, size, mode, content when requested)
 type WalkedFile = (String, u64, Option<String>, Option<Arc<Vec<u8>>>);
 const ENTRY_LIMIT: &str = "entry limit reached (20000)";
+/// Skip reason of a walk root that does not exist: nothing is at or below it.
+const ABSENT: &str = "does not exist";
 struct Walked {
     files: Vec<WalkedFile>,
     skipped: Vec<Skipped>,
@@ -628,7 +630,7 @@ fn walk(
         let kind = match &stat {
             None => "directory".to_owned(),
             Some(stat) if stat["exists"] != true => {
-                skip(&mut walked, &path, "does not exist");
+                skip(&mut walked, &path, ABSENT);
                 continue;
             }
             Some(stat) => stat["type"].as_str().unwrap_or("special").to_owned(),
@@ -1016,8 +1018,14 @@ fn diff(
                     continue;
                 }
                 // Not found as a regular file now: removed, or skipped or
-                // never reached by the walk.
-                if let Some(skip) = walked.skipped.iter().find(|s| under(&entry.path, &s.path)) {
+                // never reached by the walk. A walk root (a snapshot root, or
+                // a filtered path) that does not exist is a removal of
+                // everything captured at or below it.
+                if let Some(skip) = walked
+                    .skipped
+                    .iter()
+                    .find(|s| s.reason != ABSENT && under(&entry.path, &s.path))
+                {
                     files.push(json!({"path":entry.path,"status":"unknown","reason":skip.reason}));
                 } else if walked.unvisited.iter().any(|p| under(&entry.path, p)) {
                     files.push(json!({"path":entry.path,"status":"unknown","reason":ENTRY_LIMIT}));
@@ -1439,10 +1447,11 @@ fn restore_one(
         }
     }
 }
+/// A recorded or observed mode as `files.chmod` takes it, setuid, setgid and
+/// sticky included. Leading zeros may be missing (`0`, `7`): older records
+/// of the `ls` fallback stored mode 000 as `0`.
 fn mode_digits(mode: &str) -> Option<String> {
-    let digits = &mode[mode.len().saturating_sub(3)..];
-    (digits.len() == 3 && digits.bytes().all(|b| (b'0'..=b'7').contains(&b)))
-        .then(|| digits.to_owned())
+    crate::file_ops::canonical_mode(mode)
 }
 fn fix_mode(driver: &Driver, path: &str, mode: Option<&str>) -> Result<()> {
     let Some(want) = mode.and_then(mode_digits) else {

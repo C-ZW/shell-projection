@@ -199,7 +199,7 @@ impl ShellTarget {
             _ => "metadata",
         };
         let mut result = json!({
-            "path": path, "exists": true, "type": kind, "mode": format!("{:o}", ls.mode),
+            "path": path, "exists": true, "type": kind, "mode": format!("{:03o}", ls.mode),
             "uid": ls.uid, "gid": ls.gid, "signature": signature,
             "strategy": if hash.strategy == crate::capability::Strategy::HostEmulated { "hostEmulated" } else { "shellFallback" },
             "precision": {

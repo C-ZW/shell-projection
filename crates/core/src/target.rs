@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 pub const MAX_FILE: usize = 1024 * 1024;
+const SAVE_CONFLICT: &str = "CONFLICT: 檔案已被其他程序修改。請重新開啟並合併变更後再儲存。";
 pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -236,9 +237,29 @@ impl ShellTarget {
             return Err("INVALID_REQUEST: 文字內容或版本無效".into());
         }
         let path = absolute_path(&save.path)?;
+        // The version is re-tested in the moving command below, so an edit
+        // made while the new content is uploaded is not overwritten. With
+        // `sha256sum` the device re-tests the content itself; without it, the
+        // metadata signature observed before the content was read.
+        let device_hash = self.facts()?.has("sha256sum");
+        let observed = if device_hash {
+            Value::Null
+        } else {
+            self.stat_file(&json!(path))?["signature"].clone()
+        };
         if self.read_file(&path)?["version"] != save.version {
-            return Err("CONFLICT: 檔案已被其他程序修改。請重新開啟並合併变更後再儲存。".into());
+            return Err(SAVE_CONFLICT.into());
         }
+        let guard = if device_hash {
+            let p = quote(&path);
+            format!(
+                "[ -f {p} ] && [ ! -L {p} ] && d=$(sha256sum < {p}) && [ \"${{d%% *}}\" = {} ] || {{ printf '%s' {} >&2; exit 1; }}; ",
+                quote(&save.version.to_ascii_lowercase()),
+                quote(SAVE_CONFLICT)
+            )
+        } else {
+            self.retest(&path, &observed)?
+        };
         let temp = join(
             parent(&path),
             &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
@@ -258,7 +279,7 @@ impl ShellTarget {
             format!("chmod {mode} {t}")
         };
         let script = format!(
-            "set -e; [ -f {p} ] && [ ! -L {p} ]; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; mv -f {t} {p}; trap - 0",
+            "set -e; [ -f {p} ] && [ ! -L {p} ]; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; trap - 0",
             save.content.len()
         );
         self.checked(
