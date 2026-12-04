@@ -254,8 +254,10 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(target_os = "macos")]
     use shell_projection_core::operations::WriteOperation as W;
 
+    #[cfg(target_os = "macos")]
     fn temp(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "sp-desktop-history-{name}-{}-{}",
