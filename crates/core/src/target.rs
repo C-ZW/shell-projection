@@ -45,13 +45,13 @@ fn utf8(bytes: Vec<u8>) -> Result<String> {
 fn version(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn parent(value: &str) -> &str {
+pub(crate) fn parent(value: &str) -> &str {
     value
         .rsplit_once('/')
         .map(|(p, _)| if p.is_empty() { "/" } else { p })
         .unwrap_or("/")
 }
-fn join(dir: &str, name: &str) -> String {
+pub(crate) fn join(dir: &str, name: &str) -> String {
     format!("{}/{}", dir.trim_end_matches('/'), name)
 }
 #[derive(Clone, Copy, PartialEq)]

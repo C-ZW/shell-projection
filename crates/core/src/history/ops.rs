@@ -8,10 +8,10 @@ use super::{History, Skipped, Snapshot, SnapshotFile, State, Version, hook, sha2
 use crate::{
     Result,
     api::{SessionRef, require},
-    file_ops::CHUNK,
+    file_ops::{CHUNK, canonical_mode},
     operation_catalog::{OperationDescriptor, SourceKind, descriptor, object, output},
     operations::{ReadOperation as R, ReadOutput, WriteOperation as W},
-    target::{Driver, MAX_FILE, absolute_path},
+    target::{Driver, MAX_FILE, absolute_path, join, parent},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -1238,6 +1238,19 @@ struct Now {
     mode: Option<String>,
     signature: Value,
     sha: Option<String>,
+    /// Content in hand when it had to be downloaded for the hash.
+    bytes: Option<Vec<u8>>,
+}
+impl Now {
+    /// Hash an existing file the stat gave no hash for by downloading it
+    /// (up to `READ_LIMIT`; `sha` stays `None` above that).
+    fn hash(&mut self, driver: &Driver, path: &str) -> Result<()> {
+        if self.exists && self.sha.is_none() {
+            self.bytes = download(driver, path, self, READ_LIMIT)?;
+            self.sha = self.bytes.as_deref().map(sha256);
+        }
+        Ok(())
+    }
 }
 fn now_state(driver: &Driver, path: &str) -> Result<Now> {
     let stat = driver
@@ -1254,6 +1267,7 @@ fn now_state(driver: &Driver, path: &str) -> Result<Now> {
             .as_str()
             .filter(|s| super::valid_sha(s))
             .map(str::to_owned),
+        bytes: None,
     })
 }
 /// Current content, downloaded (bounded by `limit`); `None` when larger.
@@ -1286,17 +1300,12 @@ fn restore_one(
             now.kind
         ));
     }
-    // Content in hand when it had to be downloaded for the hash.
-    let mut bytes_now: Option<Vec<u8>> = None;
     let expected = expected.get(path);
     if let Some(expected) = expected {
         let actual = if !now.exists {
             Value::Null
         } else {
-            if now.sha.is_none() {
-                bytes_now = download(driver, path, &now, READ_LIMIT)?;
-                now.sha = bytes_now.as_deref().map(sha256);
-            }
+            now.hash(driver, path)?;
             now.sha.clone().map(Value::String).ok_or_else(|| {
                 format!("CONFLICT: {path} is too large to compare with the expected content")
             })?
@@ -1340,15 +1349,13 @@ fn restore_one(
                 .as_deref()
                 .ok_or("history store: version has no content")?;
             let bytes = history.blob(device, sha)?;
-            if now.exists && now.sha.is_none() {
-                bytes_now = download(driver, path, &now, READ_LIMIT)?;
-                now.sha = bytes_now.as_deref().map(sha256);
-            }
+            now.hash(driver, path)?;
             if now.exists && now.sha.as_deref() == Some(sha) {
                 // Only the mode may differ. Changing it is recorded (the
                 // content is known), so it can be undone.
-                let want = target.mode.as_deref().and_then(mode_digits);
-                let changes = want.is_some() && now.mode.as_deref().and_then(mode_digits) != want;
+                let want = target.mode.as_deref().and_then(canonical_mode);
+                let changes =
+                    want.is_some() && now.mode.as_deref().and_then(canonical_mode) != want;
                 let mode_error = hook::with_known(path, Arc::new(bytes), || {
                     fix_mode(driver, path, target.mode.as_deref())
                 })
@@ -1362,7 +1369,7 @@ fn restore_one(
             // Saving needs the current content to be editable text.
             let current_text = now.exists
                 && now.sha.is_some()
-                && match &bytes_now {
+                && match &now.bytes {
                     Some(b) => text(b).is_some_and(|t| t.len() <= MAX_FILE),
                     None => download(driver, path, &now, MAX_FILE as u64)?
                         .is_some_and(|b| text(&b).is_some() && Some(sha256(&b)) == now.sha),
@@ -1389,7 +1396,7 @@ fn restore_one(
             // previous mode was to be kept by the staged copy.
             let mode_error = match fix_mode(driver, path, target.mode.as_deref()) {
                 Err(error) => Some(error),
-                Ok(()) if target.mode.as_deref().and_then(mode_digits).is_none() => {
+                Ok(()) if target.mode.as_deref().and_then(canonical_mode).is_none() => {
                     stage_mode_error
                 }
                 Ok(()) => None,
@@ -1401,18 +1408,15 @@ fn restore_one(
         }
     }
 }
-/// A recorded or observed mode as `files.chmod` takes it, setuid, setgid and
-/// sticky included. Leading zeros may be missing (`0`, `7`): older records
-/// of the `ls` fallback stored mode 000 as `0`.
-fn mode_digits(mode: &str) -> Option<String> {
-    crate::file_ops::canonical_mode(mode)
-}
+/// Apply a recorded mode unless the file already has it. Modes are compared
+/// in `canonical_mode` form: older records of the `ls` fallback stored mode
+/// 000 as `0`.
 fn fix_mode(driver: &Driver, path: &str, mode: Option<&str>) -> Result<()> {
-    let Some(want) = mode.and_then(mode_digits) else {
+    let Some(want) = mode.and_then(canonical_mode) else {
         return Ok(());
     };
     let stat = driver.read.invoke(R::Stat, json!(path))?.json()?;
-    if stat["mode"].as_str().and_then(mode_digits).as_deref() == Some(want.as_str()) {
+    if stat["mode"].as_str().and_then(canonical_mode).as_deref() == Some(want.as_str()) {
         return Ok(());
     }
     driver.write.invoke(
@@ -1437,14 +1441,12 @@ fn install_bytes(
     for op in ["files.append", "files.install"] {
         require(&caps, op)?;
     }
-    let parent = path
-        .rsplit_once('/')
-        .map(|(p, _)| if p.is_empty() { "/" } else { p })
-        .unwrap_or("/");
-    let stage = format!(
-        "{}/.shell-projection-restore-{}",
-        parent.trim_end_matches('/'),
-        uuid::Uuid::new_v4().simple()
+    let stage = join(
+        parent(path),
+        &format!(
+            ".shell-projection-restore-{}",
+            uuid::Uuid::new_v4().simple()
+        ),
     );
     driver
         .write
@@ -1456,7 +1458,7 @@ fn install_bytes(
                 json!({"path":stage,"offset":index * CHUNK,"data":STANDARD.encode(chunk)}),
             )?;
         }
-        let mode = mode.or(now.mode.as_deref()).and_then(mode_digits);
+        let mode = mode.or(now.mode.as_deref()).and_then(canonical_mode);
         let mode_error = fix_mode(driver, &stage, mode.as_deref()).err();
         let mut install = json!({"from":stage,"to":path,"expected":Value::Null});
         if now.exists {
