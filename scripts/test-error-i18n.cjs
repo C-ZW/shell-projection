@@ -14,9 +14,12 @@ assert.equal(translate(original, 'CONFLICT'), 'CONFLICT: Another process changed
 assert.equal(translate('SSH 驗證失敗'), 'SSH authentication failed.');
 assert.equal(translate('STALE_SESSION: 裝置未連線'), 'STALE_SESSION: The device is not connected.');
 assert.equal(translate('INVALID_REQUEST: 需要有效的絕對路徑'), 'INVALID_REQUEST: A valid absolute path is required.');
+assert.equal(translate('INVALID_REQUEST: 多個來源會貼到同一個目的項目；請改用重新命名'), 'INVALID_REQUEST: Several sources would be pasted to the same destination item. Choose Rename instead.');
+assert.equal(translate('無法確認目的位置與來源在裝置上是否為同一位置'), 'Could not confirm on the device whether the destination and the source are the same location.');
 assert.equal(translate('LIMIT_EXCEEDED: 最多同時執行 4 個檔案工作'), 'LIMIT_EXCEEDED: At most 4 file jobs can run at once.');
 assert.equal(translate('LIMIT_EXCEEDED: 單檔上限 64 GiB'), 'LIMIT_EXCEEDED: Each file may be at most 64 GiB.');
 assert.equal(translate('命令失敗 (137)'), 'The command failed (exit status 137).');
+assert.equal(translate('INVALID_REQUEST: files.install 不接受欄位 expectedSha256'), 'INVALID_REQUEST: files.install does not accept the field expectedSha256.');
 assert.equal(translate('寫入不完整，未建立檔案'), 'The write was incomplete, so the file was not created.');
 assert.equal(translate('Serial 傳輸重試次數已用盡，已關閉連線'), 'Serial transfer retries were exhausted. The connection was closed.');
 assert.equal(translate('Target 缺少 base64、od 或 hexdump，無法啟用 Serial GUI 模式'), 'The device has none of base64, od or hexdump, so serial GUI mode cannot be enabled.');
@@ -44,11 +47,31 @@ const ranFull = translate(`Serial 命令已執行，但輸出無法寫入 Target
 assert.equal(ranFull, `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${stagingDir} (12 KiB free). The staged files were removed; the connection is still usable.`);
 assert.equal(translate(ranFull), ranFull, 'output-copy error is idempotent');
 assert.equal(translate(`Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：${stagingDir}（可用空間未知）；已清除本次暫存檔，連線仍可使用`), `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${stagingDir} (free space unknown). The staged files were removed; the connection is still usable.`);
+const fullUncleared = translate(`Target 暫存目錄無法寫入（空間不足？）：${stagingDir}（可用 12 KiB）；未能確認已清除本次暫存檔，連線仍可使用`);
+assert.equal(fullUncleared, `Cannot write to the device staging folder (out of space?): ${stagingDir} (12 KiB free). Could not confirm that the staged files were removed; the connection is still usable.`);
+assert.equal(translate(fullUncleared), fullUncleared, 'uncleared staging error is idempotent');
+assert.equal(translate(`Target 暫存目錄無法寫入（空間不足？）：${stagingDir}（可用空間未知）；未能確認已清除本次暫存檔，連線仍可使用`), `Cannot write to the device staging folder (out of space?): ${stagingDir} (free space unknown). Could not confirm that the staged files were removed; the connection is still usable.`);
+assert.equal(translate(`Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：${stagingDir}（可用 12 KiB）；未能確認已清除本次暫存檔，連線仍可使用`), `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${stagingDir} (12 KiB free). Could not confirm that the staged files were removed; the connection is still usable.`);
+assert.equal(translate(`Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：${stagingDir}（可用空間未知）；未能確認已清除本次暫存檔，連線仍可使用`), `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${stagingDir} (free space unknown). Could not confirm that the staged files were removed; the connection is still usable.`);
 assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.search。內容搜尋需要 grep'), 'UNSUPPORTED_OPERATION: This device does not support files.search. Content search requires grep on the device.');
 assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.chunk。缺少 dd，且缺少 tail 或 head'), 'UNSUPPORTED_OPERATION: This device does not support files.chunk. The device has no dd, and lacks tail or head.');
-assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.chmod。缺少必要工具 chmod'), 'UNSUPPORTED_OPERATION: This device does not support files.chmod. The device lacks the required tool chmod.');
+assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.read。請先登入並啟用 Serial GUI 模式'), 'UNSUPPORTED_OPERATION: This device does not support files.read. Log in and enable serial GUI mode first.');
+assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.read。裝置尚未完成探測'), 'UNSUPPORTED_OPERATION: This device does not support files.read. The device has not been probed yet.');
+assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.chmod。缺少必要工具 chmod'),'UNSUPPORTED_OPERATION: This device does not support files.chmod. The device lacks the required tool chmod.');
 assert.equal(translate('裝置缺少 grep；內容搜尋改由 PC 進行。Serial 連線較慢，每次最多讀取 64 KiB'), 'The device has no grep; content search runs on the PC. The serial link is slow, so at most 64 KiB is read per search.');
 assert.equal(translate('UNSUPPORTED_OPERATION: 無法以內容驗證目的檔案是否已變更（裝置缺少雜湊工具且檔案超過 PC 端雜湊上限）；請改用重新命名或略過'), 'UNSUPPORTED_OPERATION: Cannot verify by content whether the destination file changed (the device has no hashing tool and the file exceeds the PC-side hashing limit). Choose rename or skip instead.');
+// History restores (crates/core/src/history): messages naming a path, and the parent re-test of the file writes.
+assert.equal(translate('CONFLICT: 上層目錄已變更（例如已換成符號連結），未進行變更'), 'CONFLICT: A parent directory has changed (for example, it was replaced by a symbolic link). Nothing was changed.');
+assert.equal(translate('INVALID_REQUEST: parents 無效'), 'INVALID_REQUEST: Invalid parents.');
+assert.equal(translate('UNSUPPORTED_OPERATION: 缺少必要工具 readlink'), 'UNSUPPORTED_OPERATION: The device lacks the required tool readlink.');
+const historyPath = '/etc/設定/app.conf';
+const stored = translate(`CONFLICT: 歷史：${historyPath} 在目前內容存到 PC 期間已變更，存下的副本不是這次變更要取代的內容；未寫入任何內容`);
+assert.equal(stored, `CONFLICT: History: ${historyPath} changed while its current content was being stored on the PC, so the stored copy is not what this change would replace. Nothing was written.`);
+assert.equal(translate(stored), stored, 'history error is idempotent');
+assert.equal(translate(`歷史：無法計算 ${historyPath} 目前內容的雜湊值來與存到 PC 的副本比對，這次變更將無法復原；未寫入任何內容`), `History: the current content of ${historyPath} could not be hashed to compare it with the copy stored on the PC, so this change could not be undone. Nothing was written.`);
+const modeNotApplied = translate(`CONFLICT: 歷史：${historyPath} 在還原寫入內容後已變更，未套用記錄的權限`);
+assert.equal(modeNotApplied, `CONFLICT: History: ${historyPath} changed after the restore wrote its content, so the recorded mode was not applied.`);
+assert.equal(translate(modeNotApplied), modeNotApplied, 'history error is idempotent');
 const filename = '/tmp/中文.txt';
 const unusualPath = '/tmp/中文.txt\n檔案已被其他程序修改。請重新開啟並合併变更後再儲存。';
 assert.equal(translate(`UNSUPPORTED_OPERATION: 無法傳輸符號連結或特殊檔案：${unusualPath}`), `UNSUPPORTED_OPERATION: Symbolic links and special files cannot be transferred: ${unusualPath}`, 'a captured path must not be recursively translated');
@@ -67,6 +90,16 @@ assert.equal(fallback, `The underlying data has changed. Read it again and resol
 assert.equal(translate(fallback, 'CONFLICT'), fallback);
 assert.equal(translate('Permission denied (os error 13)'), 'Permission denied (os error 13)');
 assert.equal(translate('UNSUPPORTED_OPERATION: Wrong read/write source'), 'UNSUPPORTED_OPERATION: Wrong read/write source');
+// Transfers and saves (crates/core file_jobs.rs, target.rs), and transfer job warnings.
+assert.equal(translate('CONFLICT: 目的項目可能就是裝置上的來源本身；保留來源'), 'CONFLICT: The destination item may be the source itself on the device. The source was kept.');
+assert.equal(translate('CONFLICT: 目的項目可能就是裝置上的來源本身；保留來源；來源仍在暫用名稱：/data/.shell-projection-cut-1f'), 'CONFLICT: The destination item may be the source itself on the device. The source was kept.\nThe source is still under a temporary name: /data/.shell-projection-cut-1f');
+assert.equal(translate('CONFLICT: 複製成功，但複本權限未完全套用；保留來源'), 'CONFLICT: Copying succeeded, but the copy did not get all of its permissions. The source was kept.');
+assert.equal(translate('未保留 setuid（複本擁有者與來源不同）：/usr/bin/工具'), "setuid was not kept (the copy's owner differs from the source's): /usr/bin/工具");
+assert.equal(translate('未保留 setgid（複本群組與來源不同）：/srv/a b'), "setgid was not kept (the copy's group differs from the source's): /srv/a b");
+assert.equal(translate('複本權限未完全套用（預期 4755，實際 755）：/mnt/usb/tool'), 'The copy did not get all of its permissions (expected 4755, got 755): /mnt/usb/tool');
+assert.equal(translate(translate('複本權限未完全套用（預期 4755，實際 755）：/mnt/usb/工具')), 'The copy did not get all of its permissions (expected 4755, got 755): /mnt/usb/工具');
+assert.equal(translate('無法讀取檔案以確認內容未變更；未儲存'), 'The file could not be read to confirm that it is unchanged. Nothing was saved.');
+assert.equal(translate('裝置無法限制暫存複本的大小（缺少 head -c、dd 與 ulimit -f）；未儲存'), 'The device cannot limit the size of its temporary copy (it has no head -c, dd or ulimit -f). Nothing was saved.');
 // Errors made by the web server (crates/web): a request from a tab without the lease, pc-list failures, native-only commands.
 assert.equal(translate('此分頁不是目前的控制分頁', 'PAGE_INACTIVE'), 'This tab is not the tab that controls Shell Projection.');
 assert.equal(translate('無法讀取資料夾：No such file or directory (os error 2)', 'OPERATION_FAILED'), 'Could not read the folder: No such file or directory (os error 2)');

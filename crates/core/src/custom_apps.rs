@@ -266,13 +266,8 @@ impl AppDefinition {
             {
                 return Err("program 需為命令名稱或路徑；Shell 腳本請使用 sh 與 -c 參數".into());
             }
-            let executable = binding.program.rsplit('/').next().unwrap_or("");
-            if ["sh", "bash", "dash", "zsh", "ksh"].contains(&executable) {
-                for pair in binding.args.windows(2) {
-                    if pair[0].starts_with('-') && pair[0].contains('c') && pair[1].contains("{{") {
-                        return Err("Shell 程式碼不可插入表單值；請透過位置參數 $1、$2 傳入".into());
-                    }
-                }
+            if shell_script_embeds_placeholder(&binding.program, &binding.args) {
+                return Err("Shell 程式碼不可插入表單值；請透過位置參數 $1、$2 傳入".into());
             }
             if binding.args.len() > 64 || !(1..=60).contains(&binding.timeout_seconds) {
                 return Err("命令參數或逾時設定無效".into());
@@ -333,6 +328,95 @@ impl AppDefinition {
         }
         Ok(output)
     }
+}
+const SHELLS: [&str; 10] = [
+    "sh", "bash", "dash", "zsh", "ksh", "ash", "mksh", "fish", "csh", "tcsh",
+];
+fn basename(text: &str) -> &str {
+    text.rsplit('/').next().unwrap_or("")
+}
+/// Index of the command word after a wrapper's own options and operands, or
+/// None when `name` is not a wrapper this guard knows (`env`, `busybox`,
+/// `nice`, `nohup`, `timeout`, `sudo`, `doas`, `setsid`, `exec`, `command`).
+fn wrapped_command(name: &str, words: &[&str], at: usize) -> Option<usize> {
+    // Options that take a separate value, per wrapper.
+    let valued: &[&str] = match name {
+        "env" => &["-u", "-C", "-S"],
+        "nice" => &["-n"],
+        "timeout" => &["-s", "-k"],
+        "sudo" | "doas" => &["-u", "-g", "-C", "-h", "-p", "-U", "-D", "-R"],
+        "busybox" | "nohup" | "setsid" | "exec" | "command" => &[],
+        _ => return None,
+    };
+    let mut i = at + 1;
+    while let Some(word) = words.get(i) {
+        if *word == "--" {
+            i += 1;
+            break;
+        }
+        if name == "busybox" {
+            break;
+        }
+        if valued.contains(word) {
+            i += 2;
+        } else if (word.starts_with('-') && word.len() > 1) || (name == "env" && word.contains('='))
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if name == "timeout" {
+        i += 1; // the duration
+    }
+    (i < words.len()).then_some(i)
+}
+/// A guard for a trusted author, not a sandbox. A shell is recognised only in
+/// command position: the program itself, or the command word after the
+/// wrappers `wrapped_command` knows (`busybox sh`, `env -i A=1 bash`,
+/// `nice -n 5 env sh`). Operands of any other program are data, even when one
+/// is named `sh`. After the shell, a `-c`-style flag (`-c`, `-ec`, `-lc`;
+/// option words and `--` may sit before it) is followed by the script (the
+/// first word after it that is not an option, `-o NAME` included); the guard
+/// is true when that script contains a `{{placeholder}}`. Words after the
+/// script are positional parameters and may use placeholders.
+fn shell_script_embeds_placeholder(program: &str, args: &[String]) -> bool {
+    let words: Vec<&str> = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let name = basename(word);
+        if SHELLS.contains(&name) {
+            return script_embeds_placeholder(&words[at + 1..]);
+        }
+        match wrapped_command(name, &words, at) {
+            Some(next) => at = next,
+            None => return false,
+        }
+    }
+    false
+}
+fn script_embeds_placeholder(words: &[&str]) -> bool {
+    let mut rest = words.iter();
+    let mut flagged = false;
+    while let Some(word) = rest.next() {
+        let option = word.starts_with('-') || word.starts_with('+');
+        if !flagged {
+            if word.starts_with('-') && !word.starts_with("--") && word.contains('c') {
+                flagged = true;
+            } else if !option {
+                break; // a script file: the later words are its arguments
+            } else if matches!(*word, "-o" | "+o") {
+                rest.next();
+            }
+        } else if matches!(*word, "-o" | "+o") {
+            rest.next();
+        } else if !option {
+            return word.contains("{{");
+        }
+    }
+    false
 }
 fn validate_number(input: &Input, text: &str) -> Result<()> {
     let value: i64 = text

@@ -563,6 +563,59 @@ fn slow_request_headers_are_cut_off() {
 }
 
 #[test]
+fn connections_past_the_budget_are_closed_at_accept() {
+    let server = TestServer::with(
+        "conn-budget",
+        Limits {
+            max_connections: 3,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(Limits::default().max_connections, 128);
+    // Idle sockets that never send a request hold the budget.
+    let idle: Vec<TcpStream> = (0..3)
+        .map(|_| TcpStream::connect(("127.0.0.1", server.port)).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    let mut extra = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut rest = Vec::new();
+    // Closed at once: EOF (or a reset), not a read timeout.
+    match extra.read_to_end(&mut rest) {
+        Ok(_) => assert!(rest.is_empty()),
+        Err(error) => assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}"),
+    }
+    // Ending a connection releases its slot.
+    drop(idle);
+    let started = Instant::now();
+    loop {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = stream.write_all(
+            format!(
+                "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                server.host()
+            )
+            .as_bytes(),
+        );
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        if reply.starts_with(b"HTTP/1.1 ") {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "slot not released"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn ui_documents_carry_the_security_headers_and_never_cors() {
     let server = TestServer::start("headers");
     let reply = server.get("/");
@@ -1427,6 +1480,8 @@ fn exit_proceeds_when_the_page_does_not_answer_or_did_not_save() {
     assert_eq!(ws.ok(1, "finish-exit", json!(false)), Value::Null);
     assert_eq!(ws.recv(), json!({"type":"shutdown"}));
     assert_eq!(server.wait_exit(), 0);
+    // A failed flush must still leave the service closing (no new connections).
+    assert!(server.handle.service().closing());
     // No page: exits at once.
     let mut server = TestServer::with("exit-alone", limits);
     let mut unauthenticated = server.socket();

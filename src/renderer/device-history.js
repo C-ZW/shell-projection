@@ -325,7 +325,7 @@ DeviceApp.prototype.historyReloadDocument = async function(path, outcome, genera
     }
     this.renderTabs(); this.updateEditor(); return;
   }
-  const file = editorFile(await this.rpc('read', path, generation));
+  const file = editorFile(await this.rpc('read', path, generation), undefined, generation);
   if (generation !== this.entry.generation || !this.documents.has(path)) return;
   this.documents.set(path, editorDocument(file));
   // Decide after the read which tab is visible: the content only ever goes to its own tab.

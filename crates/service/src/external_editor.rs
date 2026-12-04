@@ -574,9 +574,9 @@ mod tests {
             profile: json!({"type":"ssh","label":"Test device"}),
             info: Mutex::new(info),
             profile_id: "test-device".into(),
-            driver,
+            driver: driver.into(),
             generation: 7,
-            writes: Mutex::new(()),
+            writes: Default::default(),
             serial: None,
         }
     }
@@ -860,9 +860,9 @@ mod tests {
                     profile: json!({"type":"ssh","label":"Test device"}),
                     info: Mutex::new(info),
                     profile_id: id.into(),
-                    driver,
+                    driver: driver.into(),
                     generation: 1,
-                    writes: Mutex::new(()),
+                    writes: Default::default(),
                     serial: None,
                 });
                 self.service

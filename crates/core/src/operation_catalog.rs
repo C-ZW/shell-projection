@@ -181,9 +181,9 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "files.remove",
             Write,
-            "Permanently remove a file or an empty directory. No trash or recursive removal. Inspect files.stat first.",
+            "Permanently remove a file or an empty directory. No trash or recursive removal. Inspect files.stat first; pass its signature of a regular file as expected to remove the file only while it is unchanged (re-tested in the removing command, CONFLICT otherwise).",
             object(
-                json!({"path":path,"directory":{"type":"boolean"}}),
+                json!({"path":path,"directory":{"type":"boolean"},"expected":{"type":["string","null"],"description":"Optional files.stat signature of a regular file (files only, not with directory: true)."}}),
                 &["path", "directory"],
             ),
             null.clone(),
@@ -266,9 +266,12 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "serial.probe",
             Session,
-            "Switch an authenticated serial shell into desktop GUI command mode.",
-            null.clone(),
-            info,
+            "Switch an authenticated serial shell into desktop GUI command mode (input null), or return to the console (input false). Answers with the session reference the transition registered: adopt it from here, not from a later device list, which may already show another client's next transition.",
+            json!({"oneOf":[{"type":"null"},{"const":false}]}),
+            output(
+                json!({"session":session_schema(),"state":{"enum":["connected","serial-login"]},"info":{"oneOf":[info,{"type":"null"}]}}),
+                &["session", "state", "info"],
+            ),
             Value::Null,
         ),
         descriptor(
@@ -334,6 +337,46 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         }
     }
     operations
+}
+/// Refuse fields a public caller's `input` does not have in the operation's
+/// published schema. Device writes also take inputs that only history restores
+/// may give (`parents`, `expectedSha256`): the restore code calls the driver
+/// directly, while every public request (desktop or web `device-request`, MCP
+/// `device_read`/`device_write`) passes this check first, so those inputs are
+/// unreachable from outside. Only object inputs are checked; the shape and
+/// values are validated by the operation itself.
+pub fn check_public_input(operation: &str, input: &Value) -> crate::Result<()> {
+    let Some(fields) = input.as_object() else {
+        return Ok(());
+    };
+    let Some(op) = builtins().into_iter().find(|op| op.operation == operation) else {
+        return Ok(());
+    };
+    let schema = &op.input_schema;
+    let variants: Vec<&serde_json::Map<String, Value>> = match schema["oneOf"].as_array() {
+        Some(variants) => variants.iter().collect(),
+        None => vec![schema],
+    }
+    .into_iter()
+    .filter(|variant| variant["type"] == "object")
+    .filter_map(|variant| variant["properties"].as_object())
+    .collect();
+    if variants.is_empty()
+        || variants
+            .iter()
+            .any(|declared| fields.keys().all(|key| declared.contains_key(key)))
+    {
+        return Ok(());
+    }
+    let undeclared = fields
+        .keys()
+        .find(|key| !variants.iter().any(|declared| declared.contains_key(*key)))
+        .or_else(|| fields.keys().find(|key| !variants[0].contains_key(*key)))
+        .map(String::as_str)
+        .unwrap_or_default();
+    Err(format!(
+        "INVALID_REQUEST: {operation} 不接受欄位 {undeclared}"
+    ))
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Surface {

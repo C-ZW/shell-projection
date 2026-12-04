@@ -15,6 +15,43 @@ use std::{
 };
 pub const MAX_FILE: usize = 1024 * 1024;
 const SAVE_CONFLICT: &str = "CONFLICT: 檔案已被其他程序修改。請重新開啟並合併变更後再儲存。";
+const NOT_REGULAR: &str = "僅支援一般檔案，不直接編輯符號連結";
+const TOO_LARGE: &str = "文字編輯器上限為 1 MiB";
+/// A save could not read the file (or its device copy) to compare it.
+const SAVE_UNREADABLE: &str = "無法讀取檔案以確認內容未變更；未儲存";
+/// A save without a hash tool could not bound its device copy.
+const SAVE_UNBOUNDED: &str = "裝置無法限制暫存複本的大小（缺少 head -c、dd 與 ulimit -f）；未儲存";
+/// Shell commands that give the staged file `t` (quoted) the mode `mode` of
+/// the file it replaces, after its content was written: a read-only mode
+/// would prevent the write, and a write clears setuid and setgid. A setuid
+/// bit is kept only when the staged file has the original's owner `uid`, a
+/// setgid bit only when it has its group `gid` (as `ls -lnd` reports them):
+/// a copy made by another login (root, say) must not become a setuid
+/// program of that login.
+fn mode_command(mode: u32, uid: &str, gid: &str, t: &str) -> String {
+    if mode & 0o6000 == 0 {
+        return format!("chmod {mode:03o} {t}; ");
+    }
+    let pick = |setuid: bool, setgid: bool| {
+        let mut m = mode & !0o6000;
+        if setuid {
+            m |= mode & 0o4000;
+        }
+        if setgid {
+            m |= mode & 0o2000;
+        }
+        format!("{m:03o}")
+    };
+    format!(
+        "set -f; set -- $(LC_ALL=C command ls -lnd {t}); u=0; g=0; [ \"$3\" = {} ] && u=1; [ \"$4\" = {} ] && g=1; case $u$g in 11) chmod {} {t};; 10) chmod {} {t};; 01) chmod {} {t};; *) chmod {} {t};; esac; ",
+        quote(uid),
+        quote(gid),
+        pick(true, true),
+        pick(true, false),
+        pick(false, true),
+        pick(false, false)
+    )
+}
 pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -206,10 +243,7 @@ impl ShellTarget {
             )
         };
         let data = self.checked(
-            &format!(
-                "{} || {{ printf '僅支援一般檔案，不直接編輯符號連結' >&2; exit 1; }}; {take}",
-                regular_file(&p)
-            ),
+            &format!("{}{take}", fail_unless(&regular_file(&p), NOT_REGULAR)),
             ExecOptions {
                 max_bytes: MAX_FILE + 8192,
                 ..Default::default()
@@ -233,6 +267,8 @@ impl ShellTarget {
             content: String,
             version: String,
         }
+        // Internal (history restores): see `parents_guard`.
+        let parents = input["parents"].clone();
         let save: Save =
             serde_json::from_value(input).map_err(|_| "INVALID_REQUEST: 儲存參數無效")?;
         let writable = self
@@ -252,52 +288,168 @@ impl ShellTarget {
             return Err("INVALID_REQUEST: 文字內容或版本無效".into());
         }
         let path = absolute_path(&save.path)?;
-        // The version is re-tested in the moving command below, so an edit
-        // made while the new content is uploaded is not overwritten. With
-        // `sha256sum` the device re-tests the content itself; without it, the
-        // metadata signature observed before the content was read.
-        let device_hash = self.facts()?.has("sha256sum");
-        let observed = if device_hash {
-            Value::Null
-        } else {
-            self.stat_file(&json!(path))?["signature"].clone()
-        };
-        if self.read_file(&path)?["version"] != save.version {
-            return Err(SAVE_CONFLICT.into());
-        }
         let p = quote(&path);
-        let guard = if device_hash {
-            fail_unless(
-                &format!(
-                    "{} && {}",
-                    regular_file(&p),
-                    digest_test("sha256sum", &p, &save.version.to_ascii_lowercase())
-                ),
-                SAVE_CONFLICT,
+        // Every command below that writes (the copy, the save, the removal of
+        // the copy) re-tests the directories above the path first, before
+        // it creates or removes anything next to it.
+        let parents = self.parents_guard(&path, &parents)?;
+        let staging = || {
+            join(
+                parent(&path),
+                &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
+            )
+        };
+        // The content the version was read from is re-tested in the moving
+        // command below, so an edit made while the new content is uploaded is
+        // not overwritten. The device repeats that comparison itself: with
+        // `sha256sum` against the version, with `md5sum` against the MD5 of
+        // the bytes read, and with neither against a copy it took before the
+        // version was read (`cmp -s`, or else the same size and the same
+        // text; the files saved here hold no NUL byte). A read that fails is
+        // reported as such, not as a change. Metadata is never enough: an
+        // in-place edit can keep the size, the inode and the second.
+        let facts = self.facts()?;
+        let temp = staging();
+        let t = quote(&temp);
+        // The staged file gets the original's mode after its content is
+        // written (see `mode_command`). `cp -p` first also keeps the owner
+        // and group where the login may (root); the copy is then made
+        // writable for the write. Without chmod, `cp -p` alone remains.
+        let cp = self.plan("files.write")?.method == "cp";
+        let (before, after) = if facts.has("chmod") {
+            let stat = self.stat_file(&json!(path))?;
+            let mode = stat["mode"]
+                .as_str()
+                .and_then(crate::file_ops::canonical_mode)
+                .and_then(|m| u32::from_str_radix(&m, 8).ok())
+                .ok_or("無法取得檔案權限")?;
+            let owner = |key: &str| stat[key].as_str().unwrap_or("?").to_owned();
+            (
+                if cp {
+                    format!("cp -p {p} {t}; chmod u+w {t}; ")
+                } else {
+                    String::new()
+                },
+                mode_command(mode, &owner("uid"), &owner("gid"), &t),
             )
         } else {
-            self.retest(&path, &observed)?
+            (format!("cp -p {p} {t}; "), String::new())
         };
-        let temp = join(
-            parent(&path),
-            &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
-        );
-        let t = quote(&temp);
-        let cleanup = quote(&format!("rm -f {t}"));
-        let preserve = if self.plan("files.write")?.method == "cp" {
-            format!("cp -p {p} {t}")
+        let snapshot = (!facts.has("sha256sum") && !facts.has("md5sum")).then(staging);
+        let read = match &snapshot {
+            Some(copy) => {
+                let o = quote(copy);
+                // The copy holds at most one byte more than the editor
+                // opens, so a file that grew after its size was read is
+                // refused without filling the device's file system: `head
+                // -c`, else `dd` (one more 1 KiB block), else `cat` under
+                // `ulimit -f 2049` (at least 1 MiB + 1 byte whether the
+                // shell counts 512- or 1024-byte blocks, at most 2 MiB +
+                // 1 KiB).
+                let (take, unbounded) = if facts.has("head") && facts.head_c {
+                    (
+                        format!("head -c {} {p} 2>/dev/null > {o}", MAX_FILE + 1),
+                        "",
+                    )
+                } else if facts.has("dd") {
+                    (
+                        format!(
+                            "dd if={p} bs=1024 count={} 2>/dev/null > {o}",
+                            MAX_FILE / 1024 + 1
+                        ),
+                        "",
+                    )
+                } else {
+                    (
+                        format!(
+                            "(ulimit -f 2049 2>/dev/null || exit 125; exec cat {p} 2>/dev/null) > {o}"
+                        ),
+                        "[ \"$r\" != 125 ] || ",
+                    )
+                };
+                let taken = self
+                    .checked(
+                        &format!(
+                            "set -e; {parents}{}[ ! -e {o} ]; (umask 077; set -C; : > {o}); trap {} 0; r=0; {take} || r=$?; {}n=$(wc -c < {o}); {}{}trap - 0",
+                            fail_unless(&regular_file(&p), NOT_REGULAR),
+                            quote(&format!("rm -f {o}")),
+                            if unbounded.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{unbounded}{{ printf '%s' {} >&2; exit 1; }}; ", quote(SAVE_UNBOUNDED))
+                            },
+                            fail_unless(&format!("[ \"$((n+0))\" -le {MAX_FILE} ]"), TOO_LARGE),
+                            fail_unless("[ \"$r\" = 0 ]", SAVE_UNREADABLE),
+                        ),
+                        ExecOptions::default(),
+                    )
+                    .and_then(|_| self.read_file(copy));
+                if taken.is_err() {
+                    let _ = self.checked(&format!("{parents}rm -f {o}"), ExecOptions::default());
+                }
+                taken?
+            }
+            None => self.read_file(&path)?,
+        };
+        // From here the snapshot is removed by the save command (on every
+        // exit), or here when the save does not start.
+        if read["version"] != save.version {
+            if let Some(copy) = &snapshot {
+                let _ = self.checked(
+                    &format!("{parents}rm -f {}", quote(copy)),
+                    ExecOptions::default(),
+                );
+            }
+            return Err(SAVE_CONFLICT.into());
+        }
+        let (same, early, cleanup, done) = match &snapshot {
+            Some(copy) => {
+                let o = quote(copy);
+                // `c`: 0 the same, 1 different, 2 a read failed. `cmp -s`
+                // where the device has it; otherwise the sizes, then the
+                // text of both (no NUL byte; `x` keeps trailing newlines),
+                // each read's status checked.
+                (
+                    format!(
+                        "c=0; if command -v cmp >/dev/null 2>&1; then cmp -s {p} {o} 2>/dev/null || c=$?; else s=$(wc -c 2>/dev/null < {p}) || c=2; z=$(wc -c 2>/dev/null < {o}) || c=2; if [ \"$c\" = 0 ] && [ \"$((s+0))\" -ne \"$((z+0))\" ]; then c=1; fi; if [ \"$c\" = 0 ]; then a=$(cat {p} 2>/dev/null && printf x) || c=2; b=$(cat {o} 2>/dev/null && printf x) || c=2; if [ \"$c\" = 0 ] && [ \"$a\" != \"$b\" ]; then c=1; fi; fi; fi; {}{}",
+                        fail_unless("[ \"$c\" != 1 ]", SAVE_CONFLICT),
+                        fail_unless("[ \"$c\" = 0 ]", SAVE_UNREADABLE),
+                    ),
+                    format!("trap {} 0; ", quote(&format!("rm -f {o}"))),
+                    format!("rm -f {t} {o}"),
+                    format!("rm -f {o} || :; "),
+                )
+            }
+            None if facts.has("sha256sum") => (
+                digest_test("sha256sum", &p, &save.version.to_ascii_lowercase()),
+                String::new(),
+                format!("rm -f {t}"),
+                String::new(),
+            ),
+            None => {
+                // `read` holds exactly the bytes whose SHA-256 is the version.
+                let content = read["content"].as_str().unwrap_or_default();
+                let md5 = format!("{:x}", md5::Md5::digest(content.as_bytes()));
+                (
+                    digest_test("md5sum", &p, &md5),
+                    String::new(),
+                    format!("rm -f {t}"),
+                    String::new(),
+                )
+            }
+        };
+        let guard = if snapshot.is_some() {
+            format!("{}{same}", fail_unless(&regular_file(&p), SAVE_CONFLICT))
         } else {
-            // Substitute for cp -p: keep the permission bits only.
-            let mode = self.stat_file(&json!(path))?["mode"]
-                .as_str()
-                .filter(|m| !m.is_empty() && m.bytes().all(|b| (b'0'..=b'7').contains(&b)))
-                .ok_or("無法取得檔案權限")?
-                .to_owned();
-            format!("chmod {mode} {t}")
+            fail_unless(&format!("{} && {same}", regular_file(&p)), SAVE_CONFLICT)
         };
+        // `parents` runs before the trap that removes the copy is set: when
+        // it fails, nothing next to the path is touched, not even that copy
+        // (which then stays in the directory that was replaced).
         let script = format!(
-            "set -e; {}; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; trap - 0",
+            "set -e; {parents}{early}{}; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {} 0; {before}cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {after}{guard}mv -f {t} {p}; {done}trap - 0",
             regular_file(&p),
+            quote(&cleanup),
             save.content.len()
         );
         self.checked(
@@ -446,6 +598,8 @@ impl WriteTarget for ShellTarget {
                 }
                 let directory = input["directory"].as_bool().unwrap_or(false);
                 let command = if directory { "rmdir" } else { "rm" };
+                // Internal (history restores): see `parents_guard`.
+                let parents = self.parents_guard(&path, &input["parents"])?;
                 // Optional `expected`: a files.stat signature the file must
                 // still have, re-tested by the removing command itself.
                 let guard = match &input["expected"] {
@@ -456,7 +610,7 @@ impl WriteTarget for ShellTarget {
                     expected => self.unchanged_guard(&path, expected)?,
                 };
                 self.checked(
-                    &format!("{guard}{command} {}", quote(&path)),
+                    &format!("{parents}{guard}{command} {}", quote(&path)),
                     ExecOptions::default(),
                 )?;
                 Ok(Value::Null)

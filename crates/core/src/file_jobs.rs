@@ -3,7 +3,8 @@ use crate::{
     Result,
     file_ops::CHUNK,
     operations::{ReadOperation as R, WriteOperation as W},
-    target::{Driver, absolute_path},
+    target::{Driver, absolute_path, quote},
+    transport::ExecOptions,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,66 @@ fn chmod(driver: &Driver, path: &str, mode: &str) -> Result<()> {
         json!({"path":path,"mode":mode,"signature":metadata["signature"]}),
     )?;
     Ok(())
+}
+/// The source's whole mode, setuid, setgid and sticky bits included (three
+/// octal digits, four with special bits). See [`apply_mode`] for the mode a
+/// copy gets.
+fn mode_of(item: &Item) -> Result<String> {
+    item.metadata["mode"]
+        .as_str()
+        .and_then(crate::file_ops::canonical_mode)
+        .ok_or_else(|| {
+            if item.metadata["type"] == "directory" {
+                "資料夾權限無效".into()
+            } else {
+                "檔案權限無效".into()
+            }
+        })
+}
+/// Give the copy at `path` the mode of the source `item`, and check what the
+/// device applied. The copy belongs to the login user, so a setuid bit is
+/// kept only when the copy has the source's owner (uid), and a setgid bit on
+/// a file only when it has the source's group (gid): otherwise a root
+/// session would turn another user's setuid program into a root one. A
+/// dropped bit is reported with a `warning` progress event. Directory setgid
+/// and sticky bits, and ordinary permissions, are always kept. Returns
+/// whether the mode the device reports afterwards differs from the intended
+/// one (a file system can accept `chmod` and silently not apply a bit); that
+/// is reported with a `warning` too.
+fn apply_mode(driver: &Driver, path: &str, item: &Item, progress: &dyn Fn(Value)) -> Result<bool> {
+    // chmod accepts a metadata signature; no content digest is needed.
+    let copy = driver.read.invoke(R::Stat, json!(path))?.json()?;
+    let mut mode = u32::from_str_radix(&mode_of(item)?, 8).map_err(|_| "檔案權限無效")?;
+    // Owners are numeric text on every stat strategy; anything missing
+    // counts as different.
+    let same = |key: &str| copy[key].is_string() && copy[key] == item.metadata[key];
+    if mode & 0o4000 != 0 && !same("uid") {
+        mode &= !0o4000;
+        progress(
+            json!({"warning":format!("未保留 setuid（複本擁有者與來源不同）：{}", item.path)}),
+        );
+    }
+    if item.metadata["type"] == "file" && mode & 0o2000 != 0 && !same("gid") {
+        mode &= !0o2000;
+        progress(json!({"warning":format!("未保留 setgid（複本群組與來源不同）：{}", item.path)}));
+    }
+    let intended = format!("{mode:03o}");
+    let applied = driver.write.invoke(
+        W::Chmod,
+        json!({"path":path,"mode":intended,"signature":copy["signature"]}),
+    )?;
+    let applied = applied["mode"]
+        .as_str()
+        .and_then(crate::file_ops::canonical_mode);
+    if applied.as_deref() == Some(intended.as_str()) {
+        return Ok(false);
+    }
+    progress(json!({"warning":format!(
+        "複本權限未完全套用（預期 {intended}，實際 {}）：{}",
+        applied.as_deref().unwrap_or("?"),
+        item.path
+    )}));
+    Ok(true)
 }
 fn list(driver: &Driver, path: &str) -> Result<Vec<Value>> {
     Ok(driver.read.invoke(R::List, json!(path))?.json()?["entries"]
@@ -93,6 +154,84 @@ fn content_digest(
 }
 /// A cut source changed after it was copied (or no longer matches the copy).
 const CUT_CHANGED: &str = "CONFLICT: 複製成功，但來源已變更；未完成剪下";
+/// The destination is the source itself or lies inside it.
+const INTO_SOURCE: &str = "INVALID_REQUEST: 不能貼到原位置或來源的子資料夾";
+/// Two items of one batch would land on one destination entry.
+const SAME_DESTINATION: &str = "INVALID_REQUEST: 多個來源會貼到同一個目的項目；請改用重新命名";
+/// The device could not answer [`inside`].
+const PLACE_UNKNOWN: &str = "無法確認目的位置與來源在裝置上是否為同一位置";
+/// A cut between two sessions found its copy to be (possibly) the source
+/// itself; see [`remove_across_sessions`].
+const NOT_DISTINCT: &str = "CONFLICT: 目的項目可能就是裝置上的來源本身；保留來源";
+/// A cut whose copy did not get the intended mode (see [`apply_mode`]).
+const MODE_NOT_APPLIED: &str = "CONFLICT: 複製成功，但複本權限未完全套用；保留來源";
+/// For each `(inner, outer)` pair: whether, physically on the device,
+/// `inner` is the entry `outer` or lies inside it. Entries are compared by
+/// device and inode (`test -ef`), walking up from `inner`'s parent folder
+/// with `cd -P ..`, so a symbolic link in either path (`/view` -> `/disk`)
+/// cannot hide it. Returns the index of the first such pair. One device
+/// command; any doubt (no `-ef`, a folder that cannot be entered) is an
+/// error, never "not inside".
+fn inside(driver: &Driver, pairs: &[(&str, &str)]) -> Result<Option<usize>> {
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let mut script = String::from(
+        "[ / -ef / ] || exit 3; w() { [ \"$1\" -ef \"$3\" ] && return 0; (cd -P \"$2\" 2>/dev/null || exit 3; n=0; while :; do [ . -ef \"$3\" ] && exit 0; [ . -ef / ] && exit 1; n=$((n+1)); [ \"$n\" -le 4096 ] || exit 3; cd -P .. || exit 3; done); }; ",
+    );
+    for (index, (inner, outer)) in pairs.iter().enumerate() {
+        script += &format!(
+            "w {} {} {}; r=$?; [ \"$r\" = 3 ] && exit 3; [ \"$r\" = 0 ] && {{ printf {index}; exit 0; }}; ",
+            quote(inner),
+            quote(crate::target::parent(inner)),
+            quote(outer)
+        );
+    }
+    script += "printf none";
+    let output = driver.transport.exec(&script, ExecOptions::default())?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    if output.code != 0 {
+        return Err(PLACE_UNKNOWN.into());
+    }
+    match text.as_ref() {
+        "none" => Ok(None),
+        index => index
+            .parse::<usize>()
+            .ok()
+            .filter(|i| *i < pairs.len())
+            .map(Some)
+            .ok_or_else(|| PLACE_UNKNOWN.into()),
+    }
+}
+/// Whether the folder `directory` is, physically on the device, one of the
+/// `folders` (`test -ef`: device and inode). Unlike [`inside`] it does not
+/// walk up from `directory`, so it also sees a folder of a source mounted
+/// elsewhere (`mount --bind /data/tree/sub /view`), from which `cd -P ..`
+/// leaves the source tree. A few device commands for many folders; any
+/// doubt is an error.
+fn same_folder(driver: &Driver, directory: &str, folders: &[&str]) -> Result<bool> {
+    let mut rest = folders;
+    while !rest.is_empty() {
+        let mut script = format!("[ / -ef / ] || exit 3; d={}; ", quote(directory));
+        let mut taken = 0;
+        while taken < rest.len() && (taken == 0 || script.len() < 16 * 1024) {
+            script += &format!(
+                "[ \"$d\" -ef {} ] && {{ printf hit; exit 0; }}; ",
+                quote(rest[taken])
+            );
+            taken += 1;
+        }
+        script += "printf none";
+        let output = driver.transport.exec(&script, ExecOptions::default())?;
+        match (output.code, output.stdout.as_slice()) {
+            (0, b"hit") => return Ok(true),
+            (0, b"none") => {}
+            _ => return Err(PLACE_UNKNOWN.into()),
+        }
+        rest = &rest[taken..];
+    }
+    Ok(false)
+}
 struct Item {
     path: String,
     relative: String,
@@ -195,17 +334,41 @@ fn remove_source(source: &Driver, items: &[Item], check: &dyn Fn() -> Result<()>
 /// Finish a cut whose copy of `root` an earlier job installed at `target`:
 /// the source is removed only where every entry still matches the copy (same
 /// type; files with the same content), so the data stays at `target`. A root
-/// that no longer exists was already removed.
+/// that no longer exists was already removed. On one device, a `target` that
+/// is physically the root itself (or inside it, or around it) is refused:
+/// comparing a source with itself would delete the only copy. Between two
+/// sessions the device cannot compare the two paths, which may still name
+/// one entry (two profiles of one device): see [`remove_across_sessions`].
 fn finish_removal(
+    source: &Driver,
+    destination: &Driver,
+    root: &str,
+    target: &str,
+    same_session: bool,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    if stat(source, root)?["exists"] != true {
+        return Ok(());
+    }
+    if !same_session {
+        return remove_across_sessions(source, destination, root, target, check);
+    }
+    if inside(source, &[(target, root), (root, target)])?.is_some() {
+        return Err(INTO_SOURCE.into());
+    }
+    remove_matching(source, destination, root, target, check)
+}
+/// Remove the tree at `root` where every entry matches its copy under
+/// `target` (same type; files with the same content), with
+/// [`remove_source`]. The caller has established that `target` is not
+/// `root` itself.
+fn remove_matching(
     source: &Driver,
     destination: &Driver,
     root: &str,
     target: &str,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    if stat(source, root)?["exists"] != true {
-        return Ok(());
-    }
     let mut items = enumerate(source, root, check)?;
     for item in &mut items {
         check()?;
@@ -230,6 +393,74 @@ fn finish_removal(
         item.digest = Some(digest);
     }
     remove_source(source, &items, check)
+}
+/// Remove the source `root` of a cut between two sessions, whose copy is at
+/// `target` on the destination session. Two sessions can reach one device
+/// (two SSH profiles, or SSH and serial), and the device cannot compare a
+/// path of one session with a path of the other, so `target` may name the
+/// source itself, through another spelling, a symbolic link or a mount.
+/// Comparing the source with "its copy" would then compare it with itself,
+/// and removing it would delete the only copy. So the source is first
+/// renamed aside, to a new name in its own folder; then:
+///
+/// - `target` must still exist (a path that reached the source through its
+///   name no longer does);
+/// - for a folder, an empty folder made inside the renamed source must not
+///   appear inside `target` (a mount of the source folder itself);
+/// - every entry must match its copy, as in [`remove_matching`] (a copy
+///   inside the source, through a mount of one of its folders, cannot match
+///   the deepest entry).
+///
+/// Only then is the renamed source removed, entry by entry. On any failure
+/// (cancellation included) the source is renamed back; if that fails, the
+/// error names the temporary name. A copy that is another hard link of a
+/// source file passes, and keeps the data. Not atomic: while it runs the
+/// source is under the temporary name, and a lost connection can leave it
+/// there; a mount made inside the copy itself is not detected.
+fn remove_across_sessions(
+    source: &Driver,
+    destination: &Driver,
+    root: &str,
+    target: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let id = uuid::Uuid::new_v4().simple();
+    let aside = crate::target::join(
+        crate::target::parent(root),
+        &format!(".shell-projection-cut-{id}"),
+    );
+    source
+        .write
+        .invoke(W::Rename, json!({"from":root,"to":aside}))?;
+    let result = (|| -> Result<()> {
+        let copy = stat(destination, target)?;
+        if copy["exists"] != true {
+            return Err(NOT_DISTINCT.into());
+        }
+        if copy["type"] == "directory" && stat(source, &aside)?["type"] == "directory" {
+            let name = format!(".shell-projection-probe-{id}");
+            let marker = crate::target::join(&aside, &name);
+            source.write.mkdir_private(&marker)?;
+            let seen = stat(destination, &path_join(target, &name));
+            source
+                .write
+                .invoke(W::Remove, json!({"path":marker,"directory":true}))?;
+            if seen?["exists"] != false {
+                return Err(NOT_DISTINCT.into());
+            }
+        }
+        remove_matching(source, destination, &aside, target, check)
+    })();
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => match source
+            .write
+            .invoke(W::Rename, json!({"from":aside,"to":root}))
+        {
+            Ok(_) => Err(error),
+            Err(_) => Err(format!("{error}；來源仍在暫用名稱：{aside}")),
+        },
+    }
 }
 pub fn transfer(
     source: &Driver,
@@ -303,24 +534,86 @@ pub fn transfer_with_pending(
                 || target.starts_with(&format!("{root}/"))
                 || root.starts_with(&format!("{target}/")))
         {
-            return Err("INVALID_REQUEST: 不能貼到原位置或來源的子資料夾".into());
+            return Err(INTO_SOURCE.into());
         }
     }
+    // Resolve every root's destination before anything changes. Each lands in
+    // `directory` under its own name; only rename looks for a free name
+    // (after the roots before it were installed). Two roots with one name, or
+    // a root named like the installed copy of a pending root, would replace
+    // or skip one another, so such a batch is refused.
+    let names: Vec<(&str, String)> = roots
+        .iter()
+        .map(|root| {
+            let name = root.rsplit('/').next().ok_or("無效的來源")?;
+            Ok((name, path_join(&directory, name)))
+        })
+        .collect::<Result<_>>()?;
+    if options.conflict != "rename" {
+        let mut taken: Vec<&str> = pending.iter().map(|(_, target)| target.as_str()).collect();
+        for (_, target) in &names {
+            if taken.contains(&target.as_str()) {
+                return Err(SAME_DESTINATION.into());
+            }
+            taken.push(target);
+        }
+    }
+    // Rename never touches an existing destination entry (it picks a free
+    // name), so then only the destination folder is compared with the
+    // sources.
+    let rename = options.conflict == "rename";
+    if same_session {
+        for (root, (_, target)) in roots.iter().zip(&names) {
+            if (!rename && *target == *root)
+                || directory == *root
+                || directory.starts_with(&format!("{root}/"))
+            {
+                return Err(INTO_SOURCE.into());
+            }
+        }
+        // The same, physically: `directory` may reach a source, or a folder
+        // inside one, through a symbolic link. Without rename the
+        // destination entry being the source itself is covered too.
+        let folder = format!("{}/.", directory.trim_end_matches('/'));
+        let pairs: Vec<(&str, &str)> = roots
+            .iter()
+            .zip(&names)
+            .map(|(root, (_, target))| {
+                let inner = if rename { &folder } else { target };
+                (inner.as_str(), root.as_str())
+            })
+            .collect();
+        if inside(destination, &pairs)?.is_some() {
+            return Err(INTO_SOURCE.into());
+        }
+    }
+    // Entries this batch installed (or an earlier job did, for pending roots):
+    // never overwritten by a later root, even under another spelling of the
+    // name (a case-insensitive file system) or through a symbolic link.
+    let mut installed: Vec<String> = pending.iter().map(|(_, target)| target.clone()).collect();
     for (root, target) in pending {
         check()?;
-        finish_removal(source, destination, &root, &target, check)?;
+        finish_removal(source, destination, &root, &target, same_session, check)?;
         progress(json!({"completed":root,"target":target}));
     }
-    for root in roots {
+    for (root, (name, target)) in roots.iter().zip(names) {
         check()?;
-        let name = root.rsplit('/').next().ok_or("無效的來源")?;
-        let mut target = path_join(&directory, name);
-        if same_session
-            && (target == root || directory == root || directory.starts_with(&format!("{root}/")))
-        {
-            return Err("INVALID_REQUEST: 不能貼到原位置或來源的子資料夾".into());
-        }
+        let root = root.clone();
+        let mut target = target;
         let mut existing = stat(destination, &target)?;
+        if existing["exists"] == true && !rename && !installed.is_empty() {
+            // The entry there may be one this batch installed, under another
+            // spelling (a case-insensitive file system) or through a link:
+            // the batch stops and says so, rather than skipping the item or
+            // refusing it as an ordinary existing entry.
+            let pairs: Vec<(&str, &str)> = installed
+                .iter()
+                .map(|copy| (target.as_str(), copy.as_str()))
+                .collect();
+            if inside(destination, &pairs)?.is_some() {
+                return Err(SAME_DESTINATION.into());
+            }
+        }
         if existing["exists"] == true {
             match options.conflict.as_str() {
                 "skip" => {
@@ -357,6 +650,17 @@ pub fn transfer_with_pending(
         if existing["exists"] == true && items[0].metadata["type"] != "file" {
             return Err("CONFLICT: 不以資料夾覆寫檔案".into());
         }
+        if same_session && items[0].metadata["type"] == "directory" {
+            // `directory` may be a folder of this tree mounted elsewhere.
+            let folders: Vec<&str> = items
+                .iter()
+                .filter(|item| item.metadata["type"] == "directory")
+                .map(|item| item.path.as_str())
+                .collect();
+            if same_folder(destination, &directory, &folders)? {
+                return Err(INTO_SOURCE.into());
+            }
+        }
         let mut total: u64 = items
             .iter()
             .filter(|i| i.metadata["type"] == "file")
@@ -371,6 +675,8 @@ pub fn transfer_with_pending(
         );
         let mut cleanup = Vec::<(String, bool)>::new();
         let mut bytes_done = 0u64;
+        // Some copy did not get the mode it was given (see `apply_mode`).
+        let mut mode_differs = false;
         let result: Result<()> = (|| {
             for item in &mut items {
                 check()?;
@@ -452,9 +758,7 @@ pub fn transfer_with_pending(
                     return Err("CONFLICT: 傳輸驗證失敗，來源保留".into());
                 }
                 item.digest = Some(expected);
-                let mode = item.metadata["mode"].as_str().unwrap_or("600");
-                let mode = &mode[mode.len().saturating_sub(3)..];
-                chmod(destination, &path, &format!("{mode:0>3}"))?;
+                mode_differs |= apply_mode(destination, &path, item, progress)?;
             }
             // Keep staging directories private and writable while building the tree.
             // Restore children first so restrictive parent modes cannot block traversal.
@@ -467,9 +771,7 @@ pub fn transfer_with_pending(
             {
                 check()?;
                 let path = path_join(&stage, &item.relative);
-                let mode = item.metadata["mode"].as_str().ok_or("資料夾權限無效")?;
-                let mode = &mode[mode.len().saturating_sub(3)..];
-                chmod(destination, &path, &format!("{mode:0>3}"))?;
+                mode_differs |= apply_mode(destination, &path, item, progress)?;
             }
             check()?;
             destination.write.invoke(
@@ -477,16 +779,27 @@ pub fn transfer_with_pending(
                 json!({"from":stage,"to":target,"expected":existing["signature"]}),
             )?;
             cleanup.clear();
+            installed.push(target.clone());
             if items[0].metadata["type"] == "directory" {
-                let mode = items[0].metadata["mode"].as_str().ok_or("資料夾權限無效")?;
-                let mode = &mode[mode.len().saturating_sub(3)..];
                 // Do not cancel between installation and restoring the root mode.
                 // If chmod fails, retain both the installed copy and the source.
-                chmod(destination, &target, &format!("{mode:0>3}"))?;
+                mode_differs |= apply_mode(destination, &target, &items[0], progress)?;
             }
             progress(json!({"copied":root,"target":target,"phase":"committed"}));
             if options.cut {
-                remove_source(source, &items, check)?;
+                if mode_differs {
+                    return Err(MODE_NOT_APPLIED.into());
+                }
+                if same_session {
+                    // Checked before copying; checked again before deleting,
+                    // as the installed copy must not be the source itself.
+                    if inside(source, &[(&target, &root)])?.is_some() {
+                        return Err(INTO_SOURCE.into());
+                    }
+                    remove_source(source, &items, check)?;
+                } else {
+                    remove_across_sessions(source, destination, &root, &target, check)?;
+                }
             }
             progress(json!({"completed":root,"target":target,"bytes":bytes_done,"total":total}));
             Ok(())

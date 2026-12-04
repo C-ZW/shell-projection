@@ -155,7 +155,7 @@ DeviceApp.prototype.transferFiles=async function(source,paths,cut=false,destinat
 };
 DeviceApp.prototype.uploadFiles=function(){if(refuseWithoutLocalTools()||this.offlineRefused())return;return work(t("選擇上傳檔案…","Choose files to upload…"),async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const paths=await api['device-pick-files']();if(!paths.length)return;const local=await localSessionReference();await this.transferFiles(local,paths,false,destination,directory);});};
 DeviceApp.prototype.downloadFiles=function(){if(refuseWithoutLocalTools()||this.offlineRefused())return;return work(t("下載檔案…","Downloading files…"),async()=>{if(!this.selection.size)return toast(t("先選取檔案或資料夾","Select files or folders first."));const source=sessionReference(this),paths=[...this.selection];const directory=await api['device-pick-folder']();if(!directory)return;const local=await localSessionReference();await this.transferFiles(source,paths,false,local,directory);});};
-DeviceApp.prototype.deleteFiles=function(){if(this.offlineRefused())return;return this.task('files',async rpc=>{const entries=this.listing.entries.filter(entry=>this.selection.has(entry.path));if(!entries.length)return;if(!await ask(t("刪除 {count} 個項目？","Delete {count} items?",{count:entries.length}),t("{device}\n{paths}\n資料夾只刪除空目錄。","{device}\n{paths}\nOnly empty folders can be deleted.",{device:this.entry.profile.label,paths:entries.map(e=>e.path).join('\n')}),{danger:true,confirm:t("刪除","Delete")}))return;let removed=0;try{for(const entry of entries){const info=await rpc('stat',entry.path);await rpc('remove',{path:entry.path,directory:info.type==='directory'});removed++;}}finally{await this.loadFiles(this.currentDirectory());toast(t("已刪除 {count} 個項目","Deleted {count} items",{count:removed}));}});};
+DeviceApp.prototype.deleteFiles=function(){if(this.offlineRefused())return;return this.task('files',async rpc=>{const entries=this.listing.entries.filter(entry=>this.selection.has(entry.path));if(!entries.length)return;if(!await ask(t("刪除 {count} 個項目？","Delete {count} items?",{count:entries.length}),t("{device}\n{paths}\n資料夾只刪除空目錄。","{device}\n{paths}\nOnly empty folders can be deleted.",{device:this.entry.profile.label,paths:entries.map(e=>e.path).join('\n')}),{danger:true,confirm:t("刪除","Delete")}))return;let removed=0;try{for(const entry of entries){const info=await rpc('stat',entry.path);const directory=info.type==='directory';await rpc('remove',directory||info.type!=='file'?{path:entry.path,directory}:{path:entry.path,directory,expected:info.signature});removed++;}}finally{await this.loadFiles(this.currentDirectory());toast(t("已刪除 {count} 個項目","Deleted {count} items",{count:removed}));}});};
 DeviceApp.prototype.renameFile=function(entry){if(this.offlineRefused())return;return this.task('files',async rpc=>{const name=await ask(t("重新命名","Rename"),`${this.entry.profile.label} · ${entry.path}`,{input:entry.name});if(!name||name===entry.name)return;await rpc('rename',{from:entry.path,to:join(parent(entry.path),fileNameValid(name))});await this.loadFiles(this.currentDirectory());});};
 DeviceApp.prototype.searchFiles=function(){return work(t("搜尋目前資料夾…","Searching the current folder…"),async()=>{
   const source=sessionReference(this),root=this.currentDirectory(),sequence=++this.listSequence;
@@ -187,7 +187,7 @@ function shellQuote(path){return `'${path.replaceAll("'","'\\''")}'`;}
 function associationKey(entry){const name=entry.name||entry.path.split('/').pop();return name.includes('.')?name.split('.').pop().toLowerCase():'(none)';}
 DeviceApp.prototype.openWith=async function(entry){
   if(this.offlineRefused())return;
-  const choice=await chooseFileOption(t("開啟方式","Open With"),[['editor',t("內建文字編輯器","Built-in Text Editor")],['external',t("本機預設編輯器（遠端檔案先建立副本）","Default Local Editor (Copy Remote Files First)")],...(localToolsMissing()?[]:[['download',t("下載至 PC","Download to This Computer")]]),['launcher',t("程式啟動器（先檢查再執行）","Run Command (Review Before Running)")],['terminal',t("終端機（帶入指令，按 Enter 執行）","Terminal (Press Enter to Run)")]],entry.path);if(!choice)return;
+  const choice=await chooseFileOption(t("開啟方式","Open With"),[['editor',t("內建文字編輯器","Built-in Text Editor")],...(localToolsMissing()?[]:[['external',t("本機預設編輯器（遠端檔案先建立副本）","Default Local Editor (Copy Remote Files First)")],['download',t("下載至 PC","Download to This Computer")]]),['launcher',t("程式啟動器（先檢查再執行）","Run Command (Review Before Running)")],['terminal',t("終端機（帶入指令，按 Enter 執行）","Terminal (Press Enter to Run)")]],entry.path);if(!choice)return;
   const ext=associationKey(entry);
   if(await ask(t("設為預設開啟方式？","Use as the default app?"),t("副檔名：{extension}","File extension: {extension}",{extension:ext}),{confirm:t("設為預設","Set as Default")})){desktopPrefs.value.associations[ext]=choice;storeDesktopSettings();}
   return this.openEntry(entry,choice);
@@ -198,11 +198,12 @@ DeviceApp.prototype.openWith=async function(entry){
 // A <textarea> turns CRLF and a lone CR into LF, so the editor works on LF text and the file's own style
 // is kept in file.eol: 'crlf' (every break is CRLF) is restored on save, 'lf' needs nothing, 'mixed' (CRLF
 // together with LF, or a lone CR) cannot be kept per line and is saved with LF throughout; the user is told.
-function editorFile(file,fallback='lf'){
+// generation: the session generation that supplied the file; Save asks before writing it under another (device-apps.js).
+function editorFile(file,fallback='lf',generation){
   const raw=file&&file.content;if(typeof raw!=='string')return file;
   const crlf=/\r\n/.test(raw),bare=/\r(?!\n)|(?<!\r)\n/.test(raw),cr=/\r(?!\n)/.test(raw);
   const eol=!crlf&&!bare?fallback:!bare?'crlf':!crlf&&!cr?'lf':'mixed';
-  return {...file,content:raw.replace(/\r\n?/g,'\n'),eol};
+  return {...file,content:raw.replace(/\r\n?/g,'\n'),eol,generation};
 }
 function editorWire(file,text){return file&&file.eol==='crlf'?text.replace(/\n/g,'\r\n'):text;}
 function editorEolNote(file){return file&&file.eol==='mixed'?t("；此檔混用 CRLF 與 LF，儲存時會統一為 LF","; this file mixes CRLF and LF line endings and will be saved with LF throughout"):'';}
@@ -244,7 +245,9 @@ DeviceApp.prototype.discardDocuments=function(){if(!this.documents)return;for(co
 DeviceApp.prototype.openEntry=function(entry,override){
   if(entry.type==='directory')return this.loadFiles(entry.path);
   const ext=associationKey(entry);
-  const choice=override||desktopPrefs.value.associations[ext]||'editor';
+  let choice=override||desktopPrefs.value.associations[ext]||'editor';
+  // The external editor and the download need PC-side tools; a stored association falls back to the built-in editor.
+  if((choice==='external'||choice==='download')&&localToolsMissing())choice='editor';
   if(choice==='external')return openExternalEditor(this,entry);
   if(choice==='download'){this.selection=new Set([entry.path]);return this.downloadFiles();}
   // Terminal input is keystrokes: a control character in the name (DEL, Ctrl-U, newline, ESC) would edit or run the line.
@@ -255,7 +258,7 @@ DeviceApp.prototype.openEntry=function(entry,override){
   if(this.documents.has(entry.path)){this.switchDocument(entry.path);return Promise.resolve();}
   return this.task('editor',async(rpc,generation)=>{
     if(entry.type==='unknown'){const info=await rpc('stat',entry.path);if(info.type==='directory'){await this.loadFiles(entry.path);this.open('files');return;}}
-    const file=editorFile(await rpc('read',entry.path));if(generation!==this.entry.generation)return;
+    const file=editorFile(await rpc('read',entry.path),undefined,generation);if(generation!==this.entry.generation)return;
     this.captureDocument();this.documents.set(file.path,editorDocument(file));this.currentDocument=file.path;this.file=file;this.editorText.value=file.content;this.editorText.disabled=false;this.updateEditor();this.tools.get('editor').status.textContent=t("已讀取裝置內容","Device content loaded")+editorEolNote(file);
   });
 };
@@ -278,8 +281,8 @@ DeviceApp.prototype.saveAs=function(){if(this.offlineRefused())return;return thi
   const draft=path!==this.currentDocument&&this.documents.get(path);
   if(draft&&draft.value!==draft.file.content&&!await askDiscardOtherTab(path))return false;
   let result;const existing=await rpc('stat',path);
-  if(existing.exists){if(!await ask(t("覆寫既有檔案？","Overwrite the existing file?"),path,{danger:true,confirm:t("覆寫","Overwrite")}))return false;const original=await rpc('read',path);result=editorFile(await rpc('save',{path,version:original.version,content:editorWire({eol},content)}),eol);}
-  else result=editorFile(await rpc('create',{path,content:editorWire({eol},content)}),eol);
+  if(existing.exists){if(!await ask(t("覆寫既有檔案？","Overwrite the existing file?"),path,{danger:true,confirm:t("覆寫","Overwrite")}))return false;const original=await rpc('read',path);result=editorFile(await rpc('save',{path,version:original.version,content:editorWire({eol},content)}),eol,generation);}
+  else result=editorFile(await rpc('create',{path,content:editorWire({eol},content)}),eol,generation);
   if(generation!==this.entry.generation)return;
   // The backend may resolve the path differently than foreseen here; never replace another tab's draft unasked.
   const other=result.path!==path&&result.path!==this.currentDocument&&this.documents.get(result.path);
@@ -289,7 +292,7 @@ DeviceApp.prototype.saveAs=function(){if(this.offlineRefused())return;return thi
 // Refresh really rereads the current file instead of selecting its existing tab.
 DeviceApp.prototype.reloadEditorFile=function(){return this.offlineRefused()||this.task('editor',async(rpc,generation)=>{
   if(!this.file)return false;const path=this.file.path;if(this.file.content!==this.editorText.value&&!await ask(t("放棄目前檔案的變更？","Discard changes to the current file?"),path,{danger:true,confirm:t("重新讀取","Reload")}))return false;
-  const file=editorFile(await rpc('read',path));if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,editorDocument(file));this.updateEditor();this.tools.get('editor').status.textContent=t("已重新讀取裝置內容","Device content reloaded")+editorEolNote(file);
+  const file=editorFile(await rpc('read',path),undefined,generation);if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,editorDocument(file));this.updateEditor();this.tools.get('editor').status.textContent=t("已重新讀取裝置內容","Device content reloaded")+editorEolNote(file);
 });};
 
 DeviceApp.prototype.updateSelection=function(){for(const row of this.files.children){const selected=this.selection.has(row.dataset.path);row.classList.toggle('selected',selected);row.setAttribute('aria-selected',String(selected));}this.selectionCount.textContent=t("{count} 已選取","{count} selected",{count:this.selection.size});};

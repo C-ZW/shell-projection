@@ -115,7 +115,7 @@ The shared backend means these are the same: devices, profiles, trusted host key
 The web server uses the desktop app's data directory, so profiles, trusted host keys, history, apps and settings carry over:
 
 - macOS: `~/Library/Application Support/dev.shell-projection.desktop/`
-- Other systems: `$XDG_DATA_HOME/dev.shell-projection.desktop/`, or `~/.local/share/dev.shell-projection.desktop/` when `XDG_DATA_HOME` is not an absolute path or is not set.
+- Other systems: `$XDG_DATA_HOME/dev.shell-projection.desktop/`, or `~/.local/share/dev.shell-projection.desktop/` when `XDG_DATA_HOME` is not an absolute path or is not set. `HOME` must itself be an absolute path (unset, empty or relative is an error): a relative one would give each launch directory its own data directory and lock file.
 
 The desktop app, the web server and the MCP server resolve this directory the same way (the MCP server's history and HTML-app catalog live in it), so they agree on every platform.
 
@@ -126,6 +126,7 @@ The desktop app and the web server each take an exclusive lock on `front-end.loc
 ## Limits and known limitations
 
 - **Terminal output under backpressure is dropped.** If the browser cannot keep up (more than 4 MiB queued for the socket), terminal output frames are dropped and one `[output dropped]` marker is shown when the queue drains. The control connection is not closed for that. Other messages are not dropped: progress updates of a file job are replaced by the newer one for the same job (each update carries the whole status, so nothing is lost), and everything else is queued in order.
+- **Connections are capped.** At most 128 HTTP connections are served at once; this is checked when a socket is accepted, before any request is read, and one more is closed at once. A connection that ends frees its slot, and the header timeout (5 s) ends one that never sends a request. A WebSocket leaves this budget when it is upgraded and is limited separately (the controller plus four waiting pages).
 - **A tab that stops reading is disconnected.** If more than 64 MiB of messages other than terminal output are queued for one socket (a background tab that the browser froze during a long transfer, for example), the server ends that connection without a close frame and discards the queue instead of growing without bound. The server treats it as any lost connection: the controller's lease is freed, a question that was open is answered "no", and requests in flight end with the "result is unknown" error (the operation itself may have completed; file jobs keep running). When the tab runs again it reconnects, takes control again and re-reads devices and jobs, as described under "The connection drops".
 - **Unsaved text and background tabs.** Browsers may discard or freeze background tabs. A discarded tab loses its unsaved editor text. Keep unsaved work in a visible tab, and save before leaving.
 - **A server restart needs a new address**, as the token changes on each start.

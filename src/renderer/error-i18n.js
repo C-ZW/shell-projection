@@ -85,16 +85,23 @@ const errorI18nExact = new Map([
   ['複製成功，但來源已變更；未完成剪下', 'Copying succeeded, but the source has changed. The move was not completed.'],
   ['複製成功，但來源內容已變更；保留來源', 'Copying succeeded, but the source contents have changed. The source was preserved.'],
   ['傳輸驗證失敗，來源保留', 'Transfer verification failed. The source was preserved.'],
+  ['目的項目可能就是裝置上的來源本身；保留來源', 'The destination item may be the source itself on the device. The source was kept.'],
+  ['複製成功，但複本權限未完全套用；保留來源', 'Copying succeeded, but the copy did not get all of its permissions. The source was kept.'],
+  ['無法讀取檔案以確認內容未變更；未儲存', 'The file could not be read to confirm that it is unchanged. Nothing was saved.'],
+  ['裝置無法限制暫存複本的大小（缺少 head -c、dd 與 ulimit -f）；未儲存', 'The device cannot limit the size of its temporary copy (it has no head -c, dd or ulimit -f). Nothing was saved.'],
   ['目的項目已存在', 'The destination already exists.'],
   ['目的路徑已存在', 'The destination path already exists.'],
   ['目的項目已存在；資料夾請選擇重新命名或略過', 'The destination already exists. For folders, choose Rename or Skip.'],
   ['不以資料夾覆寫檔案', 'A folder cannot overwrite a file.'],
   ['目的項目已變更或不是一般檔案', 'The destination has changed or is not a regular file.'],
   ['檔案已變更或是符號連結，請重新讀取資訊', 'The file has changed or is a symbolic link. Read its details again.'],
+  ['上層目錄已變更（例如已換成符號連結），未進行變更', 'A parent directory has changed (for example, it was replaced by a symbolic link). Nothing was changed.'],
   ['目的位置必須是一般資料夾（不跟隨符號連結）', 'The destination must be a regular folder. Symbolic links are not followed.'],
   ['来源不能重複或包含彼此', 'Source paths must not overlap or contain duplicates.'],
   ['來源不能重複或包含彼此', 'Source paths must not overlap or contain duplicates.'],
   ['不能貼到原位置或來源的子資料夾', 'You cannot paste into the original location or a subfolder of the source.'],
+  ['多個來源會貼到同一個目的項目；請改用重新命名', 'Several sources would be pasted to the same destination item. Choose Rename instead.'],
+  ['無法確認目的位置與來源在裝置上是否為同一位置', 'Could not confirm on the device whether the destination and the source are the same location.'],
   ['無法找到可用名稱', 'No available destination name was found.'],
   ['使用者取消工作', 'The job was cancelled.'],
   ['來源裝置正在修改，請稍後重試', 'Another operation is modifying the source device. Try again later.'],
@@ -169,6 +176,7 @@ const errorI18nExact = new Map([
   ['內容搜尋需要 grep', 'Content search requires grep on the device.'],
   ['此 session 未提供內容搜尋（需要 grep）', 'Content search is unavailable for this session; grep is required.'],
   ['此 session 未提供此操作', 'This operation is unavailable for this session.'],
+  ['裝置尚未完成探測', 'The device has not been probed yet.'],
   ['此 target 不支援私有傳輸目錄', 'This device does not support private transfer directories.'],
   ['此 ReadSource 未實作此操作', 'This read source does not implement the operation.'],
   ['此 WriteSource 未實作此操作', 'This write source does not implement the operation.'],
@@ -194,8 +202,6 @@ const errorI18nExact = new Map([
   ['App 定義已變更，請重新開啟視窗', 'The app definition has changed. Reopen its window.'],
   ['App 定義已變更，請重新開啟編輯器', 'The app definition has changed. Reopen the editor.'],
   ['App 已變更或不存在', 'The app has changed or no longer exists.'],
-  ['App 操作執行中，請稍後修改定義', 'An app operation is running. Wait before changing the definition.'],
-  ['另一個 App 操作執行中，請稍後重試', 'Another app operation is running. Try again later.'],
   ['App 草稿狀態無效', 'Invalid app draft state.'],
   ['App 使用設定格式無效', 'Invalid app preferences.'],
   ['表單參數格式無效', 'Invalid form parameters.'],
@@ -250,17 +256,26 @@ const errorI18nFallback = {
 };
 const errorI18nPatterns = [
   [/^無法傳輸符號連結或特殊檔案：([\s\S]+)$/, (_, path) => `Symbolic links and special files cannot be transferred: ${path}`],
+  // Transfer job warnings.
+  [/^未保留 setuid（複本擁有者與來源不同）：([\s\S]+)$/, (_, path) => `setuid was not kept (the copy's owner differs from the source's): ${path}`],
+  [/^未保留 setgid（複本群組與來源不同）：([\s\S]+)$/, (_, path) => `setgid was not kept (the copy's group differs from the source's): ${path}`],
+  [/^複本權限未完全套用（預期 ([0-7]{3,4})，實際 ([0-7]{3,4}|\?)）：([\s\S]+)$/, (_, expected, actual, path) => `The copy did not get all of its permissions (expected ${expected}, got ${actual}): ${path}`],
   [/^Serial 連接埠正由另一個 Shell Projection 程序使用（PID (\d+)）$/, (_, pid) => `The serial port is in use by another Shell Projection process (PID ${pid}).`],
   [/^Target 暫存目錄無法寫入（空間不足？）：([\s\S]+)（可用 (\d+) KiB）；已清除本次暫存檔，連線仍可使用$/, (_, dir, kib) => `Cannot write to the device staging folder (out of space?): ${dir} (${kib} KiB free). The staged files were removed; the connection is still usable.`],
   [/^Target 暫存目錄無法寫入（空間不足？）：([\s\S]+)（可用空間未知）；已清除本次暫存檔，連線仍可使用$/, (_, dir) => `Cannot write to the device staging folder (out of space?): ${dir} (free space unknown). The staged files were removed; the connection is still usable.`],
   [/^Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：([\s\S]+)（可用 (\d+) KiB）；已清除本次暫存檔，連線仍可使用$/, (_, dir, kib) => `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${dir} (${kib} KiB free). The staged files were removed; the connection is still usable.`],
   [/^Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：([\s\S]+)（可用空間未知）；已清除本次暫存檔，連線仍可使用$/, (_, dir) => `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${dir} (free space unknown). The staged files were removed; the connection is still usable.`],
+  [/^Target 暫存目錄無法寫入（空間不足？）：([\s\S]+)（可用 (\d+) KiB）；未能確認已清除本次暫存檔，連線仍可使用$/, (_, dir, kib) => `Cannot write to the device staging folder (out of space?): ${dir} (${kib} KiB free). Could not confirm that the staged files were removed; the connection is still usable.`],
+  [/^Target 暫存目錄無法寫入（空間不足？）：([\s\S]+)（可用空間未知）；未能確認已清除本次暫存檔，連線仍可使用$/, (_, dir) => `Cannot write to the device staging folder (out of space?): ${dir} (free space unknown). Could not confirm that the staged files were removed; the connection is still usable.`],
+  [/^Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：([\s\S]+)（可用 (\d+) KiB）；未能確認已清除本次暫存檔，連線仍可使用$/, (_, dir, kib) => `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${dir} (${kib} KiB free). Could not confirm that the staged files were removed; the connection is still usable.`],
+  [/^Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：([\s\S]+)（可用空間未知）；未能確認已清除本次暫存檔，連線仍可使用$/, (_, dir) => `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${dir} (free space unknown). Could not confirm that the staged files were removed; the connection is still usable.`],
   [/^Serial 鎖定目錄不安全：([\s\S]+)$/, (_, dir) => `The serial lock folder is not private: ${dir}`],
   [/^Serial 逾時或中斷，結果未知；已關閉連線：([\s\S]*)$/, (_, detail) => `Serial communication timed out or was interrupted. The connection was closed; the result is unknown.\nOriginal diagnostic: ${detail}`],
   [/^命令失敗 \((-?\d+)\)$/, (_, status) => `The command failed (exit status ${status}).`],
   [/^缺少必要工具 ([A-Za-z0-9_.+-]+)$/, (_, tool) => `The device lacks the required tool ${tool}.`],
   [/^未解析的操作 ([a-z][a-z0-9_.-]*)$/, (_, op) => `The operation ${op} was not resolved for this device.`],
   [/^([a-z][a-z0-9_.-]*) 無法使用$/, (_, op) => `${op} is unavailable on this device.`],
+  [/^([a-z][a-z0-9_.-]*) 不接受欄位 ([\s\S]+)$/, (_, op, field) => `${op} does not accept the field ${field}.`],
   [/^裝置缺少 grep；內容搜尋改由 PC 進行。Serial 連線較慢，每次最多讀取 (\d+ [KMG]iB)$/, (_, size) => `The device has no grep; content search runs on the PC. The serial link is slow, so at most ${size} is read per search.`],
   [/^裝置缺少 grep；內容搜尋改由 PC 進行，每次最多讀取 (\d+ [KMG]iB)$/, (_, size) => `The device has no grep; content search runs on the PC, reading at most ${size} per search.`],
   [/^每次傳輸最多 (\d+) 個項目$/, (_, count) => `A transfer can contain at most ${count} items.`],
@@ -270,6 +285,9 @@ const errorI18nPatterns = [
   [/^最多可保存 (\d+) 個連線$/, (_, count) => `At most ${count} connections can be saved.`],
   [/^最多可加入 (\d+) 個網頁應用$/, (_, count) => `At most ${count} web apps can be added.`],
   [/^最多 (\d+) 個自訂 App$/, (_, count) => `At most ${count} custom apps can be installed.`],
+  [/^歷史：([\s\S]+) 在目前內容存到 PC 期間已變更，存下的副本不是這次變更要取代的內容；未寫入任何內容$/, (_, path) => `History: ${path} changed while its current content was being stored on the PC, so the stored copy is not what this change would replace. Nothing was written.`],
+  [/^歷史：無法計算 ([\s\S]+) 目前內容的雜湊值來與存到 PC 的副本比對，這次變更將無法復原；未寫入任何內容$/, (_, path) => `History: the current content of ${path} could not be hashed to compare it with the copy stored on the PC, so this change could not be undone. Nothing was written.`],
+  [/^歷史：([\s\S]+) 在還原寫入內容後已變更，未套用記錄的權限$/, (_, path) => `History: ${path} changed after the restore wrote its content, so the recorded mode was not applied.`],
   [/^無法啟動預設文字編輯器：([\s\S]*)$/, (_, detail) => `Could not launch the default text editor: ${detail}`],
   [/^無法讀取資料夾：([\s\S]*)$/, (_, detail) => `Could not read the folder: ${detail}`],
   [/^([A-Za-z][A-Za-z0-9_]*) 輸入無效$/, (_, field) => `Invalid input for ${field}.`],
@@ -284,7 +302,8 @@ const errorI18nEnglishPrefixes = [
   'Could not launch the default text editor:', 'Could not read the folder:', 'This device does not support ',
   'Transfer cleanup failed.', 'Invalid input for ', 'Invalid numeric value for ',
   'The device lacks the required tool ', 'The device has no grep; content search runs on the PC',
-  'Cannot write to the device staging folder', 'The serial lock folder is not private:',
+  'Cannot write to the device staging folder', 'The serial lock folder is not private:', 'History: ',
+  'setuid was not kept', 'setgid was not kept', 'The copy did not get all of its permissions',
 ];
 function localizeError(message, code) {
   const original = String(message ?? '');
@@ -303,6 +322,8 @@ function localizeError(message, code) {
     if (parts) return `${translate(parts[1])}\nLocal copy preserved: ${parts[2]}`;
     parts = /^([\s\S]+)；暫存項目未能清除：([\s\S]+)$/.exec(text);
     if (parts) return `${translate(parts[1])}\nTemporary items could not be removed: ${parts[2]}`;
+    parts = /^([\s\S]+)；來源仍在暫用名稱：([\s\S]+)$/.exec(text);
+    if (parts) return `${translate(parts[1])}\nThe source is still under a temporary name: ${parts[2]}`;
     parts = /^此裝置不支援 ([a-z][a-z0-9_.-]*)。([\s\S]*)$/.exec(text);
     if (parts) return `This device does not support ${parts[1]}.${parts[2] ? ` ${translate(parts[2])}` : ''}`;
     if (!/[\u3400-\u9fff]/u.test(text) || errorI18nEnglishPrefixes.some(english => text.startsWith(english))) return text;

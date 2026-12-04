@@ -330,7 +330,9 @@ fn main() {
     let builder = builder.invoke_handler(tauri::generate_handler![request]);
     builder
         .setup(|app| {
-            let directory = app.path().app_data_dir()?;
+            // The one resolver the web server and the MCP server use too (on
+            // macOS and Linux it is the path Tauri's `app_data_dir()` gave).
+            let directory = shell_projection_core::html_apps::data_directory()?;
             #[cfg(debug_assertions)]
             let smoke = std::env::var_os("SHELL_PROJECTION_SMOKE").map(PathBuf::from);
             #[cfg(debug_assertions)]

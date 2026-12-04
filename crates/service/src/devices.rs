@@ -80,6 +80,11 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
         )?;
         let command = shell_projection_core::api::command(&request.operation)
             .ok_or("UNSUPPORTED_OPERATION: 未知操作")?;
+        // Restore-only inputs (history calls the driver itself) stop here.
+        shell_projection_core::operation_catalog::check_public_input(
+            &request.operation,
+            &request.input,
+        )?;
         json!({"id":request.session.id,"generation":request.session.generation,"command":command,"payload":request.input})
     } else {
         payload
@@ -159,7 +164,10 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
             let operation = input_text(&payload, "command", 32)?;
             let result =
                 dispatch_session(service, &current, operation, payload["payload"].clone())?;
-            if !crate::valid_session(service, &current) {
+            // A serial probe (either direction) ends the generation it was
+            // sent with by design, and only on success: it re-registers the
+            // connection under a fresh one, announced with `devices-changed`.
+            if operation != "serial-probe" && !crate::valid_session(service, &current) {
                 return Err("STALE_SESSION: 執行期間裝置已斷線；結果未知，請重新查證".into());
             }
             Ok(result)

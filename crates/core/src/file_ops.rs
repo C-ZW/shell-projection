@@ -15,6 +15,10 @@ const FILE_CHANGED: &str = "CONFLICT: 檔案已變更或是符號連結，請重
 const EXISTS: &str = "CONFLICT: 目的項目已存在";
 const DESTINATION_CHANGED: &str = "CONFLICT: 目的項目已變更或不是一般檔案";
 const INCOMPLETE: &str = "寫入不完整，未建立檔案";
+/// A directory above the written path is no longer what the caller checked
+/// (see [`ShellTarget::parents_guard`]).
+const PARENT_CHANGED: &str = "CONFLICT: 上層目錄已變更（例如已換成符號連結），未進行變更";
+const PARENTS_INVALID: &str = "INVALID_REQUEST: parents 無效";
 /// Marks the content digest inside a strong native signature.
 pub(crate) const NATIVE_DIGEST: &str = "|sha256:";
 /// Shell test that the quoted path `p` is a regular file, not a symbolic link.
@@ -111,7 +115,8 @@ fn stat_input(input: &Value) -> Result<(String, bool)> {
             .as_bool()
             .ok_or("INVALID_REQUEST: strong must be a boolean")?,
     };
-    Ok((absolute_path(string_input(&object["path"])?)?, strong))
+    let path = object.get("path").unwrap_or(&Value::Null);
+    Ok((absolute_path(string_input(path)?)?, strong))
 }
 impl ShellTarget {
     /// `files.stat`. Input is a path, or `{path, strong}`. A plain stat never
@@ -278,8 +283,71 @@ impl ShellTarget {
         }
         Ok(fail_unless(&test, FILE_CHANGED))
     }
+    /// Shell prefix for the internal `parents` field of `files.create`,
+    /// `files.write`, `files.append`, `files.install`, `files.chmod` and
+    /// `files.remove`, set by history restores (it is not in the public
+    /// operation schemas): what each directory above `path` (the destination
+    /// of an install) must still be, re-tested in the command that writes, so
+    /// a directory replaced by a symbolic link after the caller's own check
+    /// is refused with `CONFLICT` instead of followed. Each entry is
+    /// `{path, type, link?}`, outermost first: `directory` (a directory, not
+    /// a symbolic link), `link` (a symbolic link, to `link` when given),
+    /// `file` or `special`; every `path` must be a directory above `path`.
+    /// The prefix only adds a condition: it replaces none of the write's own
+    /// preconditions, and like them it is not atomic with the write. Empty
+    /// when the field is absent.
+    pub(crate) fn parents_guard(&self, path: &str, parents: &Value) -> Result<String> {
+        let entries = match parents {
+            Value::Null => return Ok(String::new()),
+            Value::Array(entries) => entries,
+            _ => return Err(PARENTS_INVALID.into()),
+        };
+        let mut tests = Vec::new();
+        for entry in entries {
+            let object = entry.as_object().ok_or(PARENTS_INVALID)?;
+            if object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "path" | "type" | "link"))
+            {
+                return Err(PARENTS_INVALID.into());
+            }
+            let dir = entry["path"].as_str().ok_or(PARENTS_INVALID)?;
+            if dir == "/" || absolute_path(dir)? != dir || !path.starts_with(&format!("{dir}/")) {
+                return Err(PARENTS_INVALID.into());
+            }
+            let d = quote(dir);
+            let link = match &entry["link"] {
+                Value::Null => None,
+                link => Some(link.as_str().ok_or(PARENTS_INVALID)?),
+            };
+            tests.push(match (entry["type"].as_str(), link) {
+                (Some("directory"), None) => format!("[ -d {d} ] && [ ! -L {d} ]"),
+                (Some("link"), None) => format!("[ -L {d} ]"),
+                (Some("link"), Some(target)) => {
+                    if !self.facts()?.has("readlink") {
+                        return Err("UNSUPPORTED_OPERATION: 缺少必要工具 readlink".into());
+                    }
+                    // `x` keeps a target's trailing newlines from being cut.
+                    format!(
+                        "[ -L {d} ] && [ \"$(readlink {d}; printf x)\" = {} ]",
+                        quote(&format!("{target}\nx"))
+                    )
+                }
+                (Some("file"), None) => regular_file(&d),
+                (Some("special"), None) => {
+                    format!("[ -e {d} ] && [ ! -L {d} ] && [ ! -f {d} ] && [ ! -d {d} ]")
+                }
+                _ => return Err(PARENTS_INVALID.into()),
+            });
+        }
+        if tests.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(fail_unless(&tests.join(" && "), PARENT_CHANGED))
+    }
     pub(crate) fn create_file(&self, input: Value) -> Result<Value> {
         let path = absolute_path(string_input(&input["path"])?)?;
+        let parents = self.parents_guard(&path, &input["parents"])?;
         let content = input
             .get("content")
             .map(string_input)
@@ -288,6 +356,8 @@ impl ShellTarget {
         if content.len() > crate::target::MAX_FILE || content.contains('\0') {
             return Err("文字內容無效或超過 1 MiB".into());
         }
+        // The tools discovery requires (see the `files.create` rule).
+        self.plan("files.create")?;
         // Write a private sibling first and publish it only when it holds all
         // of the content, so a failed write (a full filesystem) leaves nothing
         // at the name. The name is never opened: noclobber would still write
@@ -310,7 +380,7 @@ impl ShellTarget {
             String::new()
         };
         let script = format!(
-            "{}umask 077; (set -C; : > {t}) || exit 1; trap {} 0; cat > {t} || exit 1; {length}if ln {t} {p} 2>/dev/null; then rm -f {t}; elif [ -e {p} ] || [ -L {p} ]; then printf '%s' {} >&2; exit 1; else mv -f {t} {p} || exit 1; fi; trap - 0",
+            "{parents}{}umask 077; (set -C; : > {t}) || exit 1; trap {} 0; cat > {t} || exit 1; {length}if ln {t} {p} 2>/dev/null; then rm -f {t}; elif [ -e {p} ] || [ -L {p} ]; then printf '%s' {} >&2; exit 1; else mv -f {t} {p} || exit 1; fi; trap - 0",
             fail_unless(&format!("[ ! -e {p} ] && [ ! -L {p} ]"), EXISTS),
             quote(&format!("rm -f {t}")),
             quote(EXISTS),
@@ -332,6 +402,7 @@ impl ShellTarget {
         if !(3..=4).contains(&mode.len()) || !mode.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
             return Err("INVALID_REQUEST: 請輸入三位八進位權限（含 setuid/setgid/sticky 時為四位），例如 644、755 或 4755".into());
         }
+        let parents = self.parents_guard(&path, &input["parents"])?;
         // chmod accepts metadata-only tokens; compare in the form supplied.
         let current = self.stat_like(&path, &input["signature"])?;
         if current["signature"] != input["signature"]
@@ -345,7 +416,7 @@ impl ShellTarget {
         // above is refused instead of having its mode, or its target's, set.
         let guard = self.retest_entry(&path, &input["signature"])?;
         self.checked(
-            &format!("{guard}chmod {mode} {}", quote(&path)),
+            &format!("{parents}{guard}chmod {mode} {}", quote(&path)),
             ExecOptions::default(),
         )?;
         self.stat_file(&json!(path))
@@ -372,7 +443,9 @@ impl ShellTarget {
         )
     }
     pub(crate) fn append_chunk(&self, input: Value) -> Result<Value> {
-        let path = quote(&absolute_path(string_input(&input["path"])?)?);
+        let path = absolute_path(string_input(&input["path"])?)?;
+        let parents = self.parents_guard(&path, &input["parents"])?;
+        let path = quote(&path);
         let offset = input["offset"].as_u64().ok_or("分段位置無效")?;
         let data = string_input(&input["data"])?;
         if data.len() > CHUNK * 2 {
@@ -382,7 +455,7 @@ impl ShellTarget {
         if bytes.len() > CHUNK {
             return Err("分段過大".into());
         }
-        self.checked(&format!("{} || exit 1; n=$(wc -c < {path}) || exit; [ \"$n\" -eq {offset} ] || exit 1; cat >> {path}", regular_file(&path)), ExecOptions { input: bytes, ..Default::default() })?;
+        self.checked(&format!("{parents}{} || exit 1; n=$(wc -c < {path}) || exit; [ \"$n\" -eq {offset} ] || exit 1; cat >> {path}", regular_file(&path)), ExecOptions { input: bytes, ..Default::default() })?;
         Ok(Value::Null)
     }
     pub(crate) fn install_file(&self, input: Value) -> Result<Value> {
@@ -391,6 +464,7 @@ impl ShellTarget {
         if from == to || to == "/" {
             return Err("目的路徑無效".into());
         }
+        let parents = self.parents_guard(&to, &input["parents"])?;
         let target = self.stat_like(&to, &input["expected"])?;
         let absent = input["expected"].is_null();
         if absent {
@@ -429,7 +503,7 @@ impl ShellTarget {
             // are unavailable (directories, filesystems without them, no `ln`)
             // the absence test and `mv` remain.
             format!(
-                "{}if ln {f} {t} 2>/dev/null; then rm -f {f}; elif [ -e {t} ] || [ -L {t} ]; then printf '%s' {} >&2; exit 1; else mv -f {f} {t}; fi",
+                "{parents}{}if ln {f} {t} 2>/dev/null; then rm -f {f}; elif [ -e {t} ] || [ -L {t} ]; then printf '%s' {} >&2; exit 1; else mv -f {f} {t}; fi",
                 fail_unless(
                     &format!("[ ! -e {t} ] && [ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ]"),
                     EXISTS
@@ -439,7 +513,7 @@ impl ShellTarget {
         } else {
             // `expected` is re-tested in the moving command itself.
             format!(
-                "{}{}mv -f {f} {t}",
+                "{parents}{}{}mv -f {f} {t}",
                 self.retest(&to, &input["expected"])?,
                 fail_unless(
                     &format!("[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ]"),

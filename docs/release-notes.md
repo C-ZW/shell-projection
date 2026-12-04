@@ -4,7 +4,7 @@ Shell Projection 0.2.0 is an early single-user desktop and standalone stdio MCP 
 - Separate macOS Apple Silicon desktop and MCP packages are provided. MCP does not require the desktop application.
 - File browsing, scoped search, versioned text editing, transfers, command execution, custom Apps and web Apps are available according to target capabilities.
 - Pending editor operations protect the buffer, transfers use the opened directory, SSH failures permit direct reconnection, and Serial connections show login instructions.
-- Directory transfers preserve source rwx permission bits and keep staging directories private while copying. Ownership, ACLs, and special permission bits are not preserved.
+- Transfers preserve the full source mode, setuid, setgid and sticky bits included, and keep staging directories private while copying. Ownership and ACLs are not preserved.
 - Repeated HTML App opens share one runtime, and closing the window unloads it. File range selection remains valid after navigation, filtering, and sorting.
 - MCP checks the requested SSH fingerprint before reusing a connection and rejects invalid port or baud-rate types instead of silently using defaults.
 - Cut transfers recheck each source file immediately before deletion. Opaque file signatures now include subsecond timestamps to detect same-size edits within one second; detected changes stop the cut with a conflict and preserve the changed file.

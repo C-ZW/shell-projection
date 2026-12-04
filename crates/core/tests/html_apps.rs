@@ -36,6 +36,15 @@ fn the_data_directory_follows_the_platform_the_way_tauri_does() {
     );
     assert_eq!(platform_directory(false, None, None), None);
     assert_eq!(platform_directory(true, os("/xdg"), os("")), None);
+    // A relative HOME would name a different folder (and lock file) for every
+    // launch directory: no answer, with or without a relative XDG_DATA_HOME.
+    for mac in [true, false] {
+        assert_eq!(platform_directory(mac, None, os("relative/home")), None);
+        assert_eq!(
+            platform_directory(mac, os("also/relative"), os("./h")),
+            None
+        );
+    }
 }
 
 #[test]

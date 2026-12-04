@@ -39,6 +39,25 @@ fn local_driver(macos: bool) -> Result<Driver> {
     }
     Driver::macos()
 }
+/// A session as `session_list` shows it. A serial session whose shell was
+/// lost (logout, reboot), or whose takeover found no shell, waits for a login:
+/// `current()` refuses its reference (or it offers nothing), so neither the
+/// old shell's information nor its capabilities are shown.
+fn describe(id: &str, s: &Session) -> Value {
+    let waiting = s
+        .gui_active
+        .as_ref()
+        .is_some_and(|active| !active() || s.info.is_null());
+    let info = if waiting { &Value::Null } else { &s.info };
+    let state = if !s.driver.transport.connected() {
+        "disconnected"
+    } else if waiting {
+        "serial-login"
+    } else {
+        "connected"
+    };
+    json!({"session":{"id":id,"generation":s.generation},"info":info,"state":state,"capabilities":catalog::capabilities(&s.driver, info, Surface::Mcp)})
+}
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
@@ -176,10 +195,20 @@ impl Server {
         if session.generation != reference.generation || !session.driver.transport.connected() {
             return Err("STALE_SESSION: Reconnect and obtain a fresh session reference".into());
         }
+        // A serial console that fell back (reboot, logout) no longer has the
+        // shell this generation was issued for.
+        if session.gui_active.as_ref().is_some_and(|active| !active()) {
+            return Err("STALE_SESSION: The serial shell of this session was lost (logout or reboot). Call session_connect to take the console over again and obtain a fresh session reference".into());
+        }
         Ok(session)
     }
     fn list(&self) -> Value {
-        json!(self.sessions.iter().map(|(id,s)|json!({"session":{"id":id,"generation":s.generation},"info":s.info,"state":if s.driver.transport.connected(){"connected"}else{"disconnected"},"capabilities":catalog::capabilities(&s.driver, &s.info, Surface::Mcp)})).collect::<Vec<_>>())
+        json!(
+            self.sessions
+                .iter()
+                .map(|(id, s)| describe(id, s))
+                .collect::<Vec<_>>()
+        )
     }
     fn call(&mut self, name: &str, args: Value) -> Result<Value> {
         if matches!(
@@ -277,26 +306,29 @@ impl Server {
                     // again takes the (auto-)logged-in console over anew.
                     // A no-op while GUI mode is still active. A replacement
                     // shell is a new login, so it gets a fresh generation and
-                    // references from the previous login stop working.
+                    // references from the previous login stop working. The
+                    // generation changes before the takeover: if the takeover
+                    // or the probe fails, the previous login's references are
+                    // stale all the same (a retry then finds GUI mode held,
+                    // by the new shell, under the new generation).
                     if args["type"] == "serial" {
                         let held = s.gui_active.as_ref().is_some_and(|active| active());
+                        if !held {
+                            self.generation += 1;
+                            s.generation = self.generation;
+                            s.info = Value::Null;
+                        }
                         s.driver.transport.gui_mode(true)?;
                         s.info = s
                             .driver
                             .read
                             .invoke(ReadOperation::Info, Value::Null)?
                             .json()?;
-                        if !held {
-                            self.generation += 1;
-                            s.generation = self.generation;
-                        }
                     }
                     if s.fingerprint != fingerprint {
                         return Err("INVALID_REQUEST: SSH host fingerprint does not match the connected session".into());
                     }
-                    return Ok(
-                        json!({"session":{"id":id,"generation":s.generation},"info":s.info,"state":if s.driver.transport.connected(){"connected"}else{"disconnected"},"capabilities":catalog::capabilities(&s.driver, &s.info, Surface::Mcp)}),
-                    );
+                    return Ok(describe(&id, s));
                 }
                 self.sessions.remove(&id);
                 if self.sessions.len() >= 16 {
@@ -398,6 +430,8 @@ impl Server {
                     &catalog::capabilities(&session.driver, &session.info, Surface::Mcp),
                     &request.operation,
                 )?;
+                // Restore-only inputs (history calls the driver itself) stop here.
+                catalog::check_public_input(&request.operation, &request.input)?;
                 if name == "device_read" {
                     let operation:ReadOperation=serde_json::from_value(json!(request.operation)).map_err(|_|"UNSUPPORTED_OPERATION: Operation does not belong to the read source")?;
                     if operation == ReadOperation::Search
@@ -668,6 +702,65 @@ mod tests {
         assert!(server.sessions.is_empty());
     }
 
+    /// `device_write` refuses inputs only history restores may give: with
+    /// `expectedSha256`, files.install would take the restore-only path that
+    /// accepts a metadata-only signature, which the published contract
+    /// refuses. Nothing reaches the device.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn device_requests_cannot_carry_restore_only_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "sp-mcp-internal-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(root.join("history")).unwrap();
+        let mut server = Server {
+            history: Some(Arc::new(History::open(&root.join("history")).unwrap())),
+            ..Server::default()
+        };
+        let connected = server
+            .call("session_connect", json!({"type":"local"}))
+            .unwrap();
+        let file = root.join("a.txt").to_string_lossy().into_owned();
+        let staged = root.join("staged").to_string_lossy().into_owned();
+        std::fs::write(&staged, "staged\n").unwrap();
+        let write = |server: &mut Server, operation: &str, input: Value| {
+            server.call(
+                "device_write",
+                json!({"apiVersion":1,"session":connected["session"],"operation":operation,"input":input}),
+            )
+        };
+        let error = write(
+            &mut server,
+            "files.install",
+            json!({"from":staged,"to":file,"expected":null,"expectedSha256":"0".repeat(64)}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "INVALID_REQUEST: files.install 不接受欄位 expectedSha256"
+        );
+        let error = write(
+            &mut server,
+            "files.create",
+            json!({"path":file,"content":"x","parents":[{"path":root,"type":"directory"}]}),
+        )
+        .unwrap_err();
+        assert_eq!(ApiError::from(error).code, "INVALID_REQUEST");
+        assert!(!std::path::Path::new(&file).exists(), "a refused write ran");
+        assert!(std::path::Path::new(&staged).exists());
+        // Published inputs still work.
+        write(
+            &mut server,
+            "files.install",
+            json!({"from":staged,"to":file,"expected":null}),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "staged\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A serial console that fell back (reboot, logout) and is taken over again
     /// is a new login: references from the previous one must stop working.
     #[test]
@@ -703,10 +796,127 @@ mod tests {
         assert!(server.current(&reference(1)).is_ok());
         // The shell logged out; the console is taken over again.
         gui.store(false, Ordering::SeqCst);
+        assert!(server.current(&reference(1)).is_err(), "the shell was lost");
         let fresh = server.call("session_connect", args).unwrap();
+        // The takeover holds the new shell (the local stand-in transport does
+        // not track GUI mode; a serial transport would now report it).
+        gui.store(true, Ordering::SeqCst);
         let generation = fresh["session"]["generation"].as_u64().unwrap();
         assert_ne!(generation, 1, "the new login kept the old generation");
         assert!(server.current(&reference(1)).is_err());
         assert!(server.current(&reference(generation)).is_ok());
+    }
+
+    /// A serial console whose takeover works but whose probe fails.
+    struct Console(Arc<std::sync::atomic::AtomicBool>);
+    impl shell_projection_core::transport::Transport for Console {
+        fn exec(
+            &self,
+            _: &str,
+            _: shell_projection_core::transport::ExecOptions,
+        ) -> Result<shell_projection_core::transport::CommandOutput> {
+            Err("test: the probe failed".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn disconnect(&self) {}
+        fn supports_gui_mode(&self) -> bool {
+            true
+        }
+        fn gui_mode(&self, value: bool) -> Result<()> {
+            self.0.store(value, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A serial session whose shell was lost is listed as waiting for login,
+    /// without the old shell's capabilities, as `current()` refuses it.
+    #[test]
+    fn session_list_shows_a_lost_serial_shell_as_waiting_for_login() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gui = Arc::new(AtomicBool::new(true));
+        let mut server = Server {
+            generation: 1,
+            ..Server::default()
+        };
+        server.sessions.insert(
+            "profile-serial".into(),
+            Session {
+                driver: Driver::new(Arc::new(Console(gui.clone())), Platform::Linux, "serial")
+                    .unwrap(),
+                generation: 1,
+                info: json!({"hostname":"login-1","home":"/root"}),
+                fingerprint: None,
+                gui_active: Some({
+                    let gui = gui.clone();
+                    Arc::new(move || gui.load(Ordering::SeqCst))
+                }),
+            },
+        );
+        let listed = server.call("session_list", json!({})).unwrap();
+        assert_eq!(listed[0]["state"], "connected");
+        assert_eq!(
+            listed[0]["capabilities"]["operations"]["files.read"]["supported"],
+            true
+        );
+        // The shell logs out: the console waits for a login again.
+        gui.store(false, Ordering::SeqCst);
+        let listed = server.call("session_list", json!({})).unwrap();
+        assert_eq!(listed[0]["state"], "serial-login");
+        let operations = listed[0]["capabilities"]["operations"].as_object().unwrap();
+        assert!(
+            operations.values().all(|op| op["supported"] == false),
+            "{operations:?}"
+        );
+        let reference: SessionRef = serde_json::from_value(listed[0]["session"].clone()).unwrap();
+        assert!(server.current(&reference).is_err());
+    }
+
+    /// The previous login's references are stale as soon as its shell is
+    /// lost, also when the takeover of the next shell succeeds but its probe
+    /// fails (GUI mode then stays active, and a retry finds it held).
+    #[test]
+    fn a_lost_serial_login_is_stale_even_if_the_next_probe_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let args = json!({"type":"serial","path":"/dev/test-console","baudRate":115200});
+        let id = profile_id(&args).unwrap();
+        // The shell of login 1 was lost: GUI mode is off.
+        let gui = Arc::new(AtomicBool::new(false));
+        let mut server = Server {
+            generation: 1,
+            ..Server::default()
+        };
+        server.sessions.insert(
+            id.clone(),
+            Session {
+                driver: Driver::new(Arc::new(Console(gui.clone())), Platform::Linux, "serial")
+                    .unwrap(),
+                generation: 1,
+                info: json!({"hostname":"login-1"}),
+                fingerprint: None,
+                gui_active: Some({
+                    let gui = gui.clone();
+                    Arc::new(move || gui.load(Ordering::SeqCst))
+                }),
+            },
+        );
+        let login_1: SessionRef = serde_json::from_value(json!({"id":id,"generation":1})).unwrap();
+        assert!(
+            server
+                .current(&login_1)
+                .err()
+                .is_some_and(|e| e.starts_with("STALE_SESSION:")),
+            "a reference to a lost shell"
+        );
+        for _ in 0..2 {
+            let error = server.call("session_connect", args.clone()).unwrap_err();
+            assert_eq!(error, "test: the probe failed");
+            assert!(gui.load(Ordering::SeqCst), "the takeover stays active");
+            assert!(server.current(&login_1).is_err(), "login 1 is still valid");
+            assert_ne!(server.sessions[&id].generation, 1);
+            // Nothing of login 1's probe is reported for the new shell.
+            assert_eq!(server.sessions[&id].info, Value::Null);
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! One WebSocket connection: authentication, `hello`, `claim`, requests and
-//! prompt replies (see `.scratch/web/protocol.md` sections 2–4 and 7).
+//! prompt replies (the protocol is described in `docs/web.md`).
 //!
 //! The reader runs in the connection's task; the writer is a second task that
 //! drains the socket's [`Outbox`]. Requests run on the blocking pool (bounded

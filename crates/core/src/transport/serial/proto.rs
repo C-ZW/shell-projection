@@ -86,7 +86,8 @@ pub(super) const E_STAGING_FULL: &str = "Target 暫存目錄無法寫入（空�
 /// (formatted the same way): the caller must not take it for "not run".
 pub(super) const E_COPY_FULL: &str =
     "Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出";
-/// The run id could not be recorded in the high-water file: nothing ran.
+/// The run id could not be recorded in the high-water file (`Z`, confirmed
+/// by the run status): nothing ran.
 pub(super) const E_ID_WRITE: &str = "Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用";
 /// The files that tell whether a run started (start mark, status, the
 /// high-water mark) are gone from the staging directory after the run
@@ -262,17 +263,35 @@ fn new_sid() -> String {
         .collect()
 }
 
-/// Shell text (for a guarded script, never a typed line: it holds quotes
-/// and `[!`) that clears `k` unless the file name `$n` is one the staging
-/// directory uses: the session's bookkeeping, a guarded script and its
-/// pieces, and a run's files (`<id>.<s|i|o|e|r|b|t|p|q>`, upload pieces
-/// `<id>.<s|i>.<n>`).
-const STAGING_NAME: &str = r"case $n in
-o|y|h|h.n|q|g|t|p) ;;
-g.*) case ${n#g.} in ''|*[!0-9]*) k=;; esac;;
-*) case ${n%%.*} in ''|*[!0-9]*) k=;; esac
-case ${n#*.} in [sioerbtpq]) ;; [si].*) case ${n#*.?.} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
-esac";
+/// Shell text that sets `_s=1` if the file name `$n` is one this tool
+/// generates in the staging directory and may remove, and clears `_s`
+/// otherwise: a run's files (`<id>.<s|i|o|e|r|b|t|p|q>`, upload pieces
+/// `<id>.<s|i>.<n>`), a guarded script and its pieces (`g`, `g.<n>`), and
+/// the bookkeeping that is rewritten as needed (`t`, `p`, `h.n`); not the
+/// session's bookkeeping that must stay (`o`, `y`, `h`, `q`). Every number
+/// is ASCII digits, at least one. Usable in a typed line (no quotes, no `!`,
+/// see `typed_lines_are_short_and_inert`): `$n` and its parts are expanded
+/// only in assignments and `case` words, never word-split or globbed, so a
+/// name with spaces or glob characters is only ever rejected. The numeric
+/// parts are checked by stripping one leading digit at a time (no `[!`); an
+/// empty part is `x`. Sets `_a`, `_b`, `_d` and `_s`, nothing else.
+macro_rules! disposable_name_rule {
+    () => {
+        "_a=;_b=0;case $n in g|t|p|h.n) _a=0;;g.*) _a=${n#g.};;*) _a=${n%%.*};case ${n#*.} in [sioerbtpq]) ;;[si].*) _b=${n#*.?.};;*) _a=;;esac;;esac;_d=${_a:-x}${_b:-x};while case $_d in [0-9]*) _d=${_d#?};;*) false;;esac;do :;done;_s=;case x$_d in x) _s=1;;esac;"
+    };
+}
+/// Shell text that clears `k` unless the file name `$n` is one the staging
+/// directory uses: [`STAGING_NAME_TYPED`]'s names and the session's
+/// bookkeeping. It never sets `k` (the stale-directory sweep accumulates it
+/// over a directory's files).
+const STAGING_NAME: &str = concat!(
+    disposable_name_rule!(),
+    "case $n in o|y|h|q) _s=1;;esac;case $_s in 1) ;;*) k=;;esac"
+);
+/// The rule for a typed line, used where nothing more can be staged (a full
+/// staging area): sets `_s=1` for the generated names that may be removed
+/// (see `disposable_name_rule`).
+const STAGING_NAME_TYPED: &str = disposable_name_rule!();
 /// Largest piece written before the transport checks that the target took
 /// the previous one; each request starts with a smaller piece.
 const PIECE: usize = 128;
@@ -291,6 +310,47 @@ const PING: &[u8] = b"\r";
 /// After the target was found not reading, nothing more is typed until it
 /// prints something or this much time has passed.
 const MUTE: Duration = Duration::from_secs(10);
+/// Printed (ACK) by a request for each step of work whose number grows with
+/// its input: the join of an upload prints one per piece appended. How long
+/// such work takes depends on the target (slow flash, a slow disk), so the
+/// host paces its wait by these, as file transfer protocols over serial
+/// lines time each packet rather than the whole transfer: it credits at most
+/// one per step the request has (the host knows how many), and each credited
+/// one gives the next step the request's own reply time from its arrival.
+/// The last step gives, from its arrival, that time plus as long as the
+/// request has run so far (what is left after the last step, the checksum
+/// of the joined file, reads what the steps wrote). Bytes beyond the steps
+/// (a loop damaged so that it never ends, line noise) extend nothing, so
+/// the wait is bounded. A lost request prints none and times out after the
+/// latency like any other. The host never types this byte (no echo holds
+/// it), the shell prints it for nothing else, and no single bit flip turns
+/// it into a frame marker.
+const PROGRESS: u8 = 0x06;
+
+/// How a request that prints `PROGRESS` is waited for (see `PROGRESS`).
+struct Paced {
+    /// When the request was typed.
+    sent: Instant,
+    /// The time its reply needs, given to each step from its `PROGRESS`.
+    step: Duration,
+    /// How many steps it has: no more `PROGRESS` than this is credited.
+    steps: u64,
+    /// `PROGRESS` bytes seen before the request was typed.
+    base: u64,
+}
+
+impl Paced {
+    /// The deadline once the `credited`th `PROGRESS` arrived at `at`: the
+    /// next step's allowance, or after the last step that allowance plus
+    /// as long as the request has run.
+    fn step_deadline(&self, at: Instant, credited: u64) -> Instant {
+        if credited >= self.steps {
+            at + self.step + at.saturating_duration_since(self.sent)
+        } else {
+            at + self.step
+        }
+    }
+}
 
 struct Ready {
     caps: Caps,
@@ -345,6 +405,8 @@ enum RunState {
     NoSpace,
     /// The script ran, but copying its output for transfer failed.
     CopyFailed,
+    /// The script ran, but a capture file is missing or unreadable.
+    OutputGone,
     /// No start mark and no status, and the high-water mark is missing or
     /// went back: whether the run started cannot be known.
     Lost,
@@ -355,13 +417,18 @@ enum RunState {
 /// `none:<high-water mark, or - if unreadable>`; it is checksummed when a
 /// tool exists (else the host confirms it by asking twice). Without `wc`, a
 /// length is `0` for an empty stream and `-` otherwise, so an empty stderr
-/// never costs a pull.
+/// never costs a pull. A length is `m` when the capture file is missing or
+/// unreadable: the output is lost, never an empty stream.
 fn status_line(caps: &Caps, tag: &str, xid: u64) -> String {
-    let lens = if caps.wc {
-        "lo=$(wc -c<$x.o);le=$(wc -c<$x.e);"
-    } else {
-        "lo=0;le=0;[ -s $x.o ]&&lo=-;[ -s $x.e ]&&le=-;"
+    let len = |v: &str, f: &str| {
+        let size = if caps.wc {
+            format!("{v}=$(wc -c<{f})")
+        } else {
+            format!("{v}=0&&[ -s {f} ]&&{v}=-")
+        };
+        format!("{v}=m;[ -r {f} ]&&{size};")
     };
+    let lens = len("lo", "$x.o") + &len("le", "$x.e");
     let digs = match caps.tool {
         Some(_) => format!(
             "{}po=$1;{}pe=$1;",
@@ -439,6 +506,11 @@ fn parse_status(
                 "e" => return Some(Ok(RunState::Started)),
                 _ => {}
             }
+            // A capture file is missing or unreadable: the script ran, its
+            // output is lost (never an empty stream).
+            if parts[2] == "m" || parts[4] == "m" {
+                return Some(Ok(RunState::OutputGone));
+            }
             let (Some(out), Some(err)) = (
                 parse_stream(caps, parts[2], parts[3]),
                 parse_stream(caps, parts[4], parts[5]),
@@ -460,6 +532,18 @@ fn doubled(text: &str) -> Option<String> {
     let mid = text.len().checked_sub(1)? / 2;
     let (a, rest) = text.split_at_checked(mid)?;
     (rest.strip_prefix(':')? == a).then(|| a.to_string())
+}
+
+/// Typed line that removes what was staged after a staging write failed for
+/// lack of space: regular files with exact staging names (see
+/// `STAGING_NAME_TYPED`), not the session's bookkeeping; answers `C` with
+/// `0`, or `1` if an `rm` failed. `$f` is expanded unquoted only once the
+/// name passed the rule, which accepts only digits, dots and letters (and
+/// `$_spd` is a generated path of the same kind).
+fn full_staging_cleanup(tag: &str) -> String {
+    format!(
+        r"_e=0;for f in ${{_spd:?}}/*;do n=${{f##*/}};{STAGING_NAME_TYPED}case $_s in 1) [ -f $f ]&&[ ! -L $f ]&&{{ rm -f $f||_e=1;}};;esac;done;printf \\036C%s:%s\\037 {tag} $_e;",
+    )
 }
 
 /// Shell condition that records `xid` as the high-water mark: written to a
@@ -486,7 +570,11 @@ fn run_inner(
 ) -> String {
     let mut s = format!("x=${{_spd:?}}/{xid}\n");
     if let Some(prev) = prev {
-        s += &format!("rm -f ${{_spd:?}}/{prev}.*\n");
+        // The previous run's files: regular files with staging names only
+        // (`12.notes` is not one of them).
+        s += &format!(
+            "for e in ${{_spd:?}}/{prev}.*; do\n[ -f \"$e\" ] && [ ! -L \"$e\" ] || continue\nn=${{e##*/}}; k=1\n{STAGING_NAME}\n[ -n \"$k\" ] && rm -f \"$e\"\ndone\n"
+        );
     }
     // Reset first: a failed read keeps a stale value from an earlier session.
     s += "h=0;read h 2>/dev/null <${_spd}/h\n";
@@ -591,7 +679,10 @@ fn run_inner(
     // Ctrl-C (a timeout), so an interrupted run leaves no status: "started".
     // At most once: the run id must be in `h` (written aside, renamed over
     // it, read back) before anything starts. A failed write (full disk)
-    // leaves the old `h` intact and reports `Z`: nothing ran.
+    // leaves the old `h` intact and reports `Z`: nothing ran. The host takes
+    // `Z` for that only once the status below confirms it (`none` with the
+    // old mark): the kind byte has no checksum, and noise could turn `B`
+    // into `Z`.
     s += &format!(
         "if [ \"${{h:-0}}\" -lt {xid} ]; then\nif {check}; then\nif {}; then\n: >$x.b\nprintf '\\036B%s\\037' {tag}\n(\nif : >$x.p && : >$x.q; then\nsh $x.s <{stdin} >$x.p 2>$x.q\necho $? >$x.t\nif {}&&{};then :;else : >$x.o;: >$x.e;echo c >$x.t;fi\nelse\necho f >$x.t\nfi\nrm -f $x.p $x.q\nmv $x.t $x.r\n) 2>/dev/null\nelse\nrm -f ${{_spd}}/h.n 2>/dev/null\nprintf '\\036Z%s\\037' {tag}\nfi\nelse\nprintf '\\036E%s\\037' {tag}\nfi\nfi\n",
         record_id(xid),
@@ -680,6 +771,9 @@ pub(super) struct Proto {
     trace: bool,
     /// When the target last sent a byte.
     last_rx: Option<Instant>,
+    /// When the target last sent `PROGRESS`, and how many it has sent.
+    progress: Option<Instant>,
+    progress_count: u64,
     /// What the session shell answers to `PING`, learned at takeover.
     prompt: Prompt,
     /// When the target was found not taking input (see `not_reading`).
@@ -757,6 +851,8 @@ impl Proto {
             live,
             trace: std::env::var_os("SHELL_PROJECTION_SERIAL_TRACE").is_some(),
             last_rx: None,
+            progress: None,
+            progress_count: 0,
             prompt: Prompt::Unknown,
             mute: None,
         }
@@ -824,6 +920,11 @@ impl Proto {
         if !bytes.is_empty() {
             self.heard();
         }
+        let progress = bytes.iter().filter(|b| **b == PROGRESS).count() as u64;
+        if progress > 0 {
+            self.progress = self.last_rx;
+            self.progress_count += progress;
+        }
         self.rx.extend_from_slice(bytes);
         self.remember(bytes);
     }
@@ -871,7 +972,8 @@ impl Proto {
     /// about 4 s before the kernel restarts, so the next request easily
     /// lands in that window. Hence:
     ///
-    /// - nothing is typed once a restart is visible on the console;
+    /// - nothing is typed once a restart is visible on the console (checked
+    ///   before every piece of a line);
     /// - after `IDLE` without output, a line is typed only once the target
     ///   answered `PING`;
     /// - what the host side still queues after `STALL` is discarded;
@@ -896,10 +998,7 @@ impl Proto {
         if self.mute.is_some_and(|t| t.elapsed() < MUTE) {
             return Err(Fail::Console(E_NOT_READING.into()));
         }
-        if self.ready.is_some() && self.restarted() {
-            self.abandon();
-            return Err(Fail::Console(E_REBOOTED.into()));
-        }
+        self.stop_if_booting()?;
         let typed = text.bytes().next().is_some_and(|b| b >= 0x20);
         if may_ping && typed && idle && self.prompt.pings() {
             self.ping()?;
@@ -912,15 +1011,33 @@ impl Proto {
         // full output queue, stop reading input, and stall this write.
         // Each piece must be taken by the target before the next one is
         // written (see `drained`); pieces grow from FIRST_PIECE to PIECE.
+        // A restart can show between two pieces (or in the answer to the
+        // ping): what arrived is checked before every piece.
         let mut rest = text.as_bytes();
         let mut size = FIRST_PIECE;
         while !rest.is_empty() {
             let (piece, tail) = rest.split_at(size.min(rest.len()));
             self.take_pending()?;
+            self.stop_if_booting()?;
             self.link.write_all(piece)?;
             self.drained()?;
             rest = tail;
             size = (size * 2).min(PIECE);
+        }
+        Ok(())
+    }
+
+    /// Nothing is typed once the console showed a restart (see `booting`):
+    /// GUI mode is left, and what the target has not taken yet is
+    /// discarded. The takeover checked what came before it and starts with
+    /// an empty `seen`, so whatever shows up here is new.
+    fn stop_if_booting(&mut self) -> Result<(), Fail> {
+        if self.booting() {
+            if self.trace {
+                eprintln!("serial: restart on the console, typing stopped");
+            }
+            self.abandon();
+            return Err(Fail::Console(E_REBOOTED.into()));
         }
         Ok(())
     }
@@ -1120,13 +1237,18 @@ impl Proto {
     /// `early`, a damaged frame arriving meanwhile ends the wait at once: the
     /// reply was most likely hit by line noise, and waiting out the timeout
     /// would only delay the retry. Only idempotent requests use `early`.
+    /// With `paced`, the request prints `PROGRESS` for each of its steps,
+    /// and each one up to the number of steps moves the deadline (see
+    /// `PROGRESS`).
     fn wait_frame<R>(
         &mut self,
-        deadline: Instant,
+        mut deadline: Instant,
         early: bool,
+        paced: Option<Paced>,
         mut accept: impl FnMut(&Frame) -> Option<R>,
     ) -> Result<Wait<R>, Fail> {
         let start = self.broken;
+        let mut credited = 0;
         loop {
             let step = deadline.min(Instant::now() + Duration::from_millis(100));
             match self.next_raw(step)? {
@@ -1138,8 +1260,20 @@ impl Proto {
                     }
                     None => self.broken += 1,
                 },
-                None if Instant::now() >= deadline => return Ok(Wait::Timeout),
-                None => {}
+                None => {
+                    if let Some(p) = &paced {
+                        let seen = (self.progress_count - p.base).min(p.steps);
+                        if seen > credited
+                            && let Some(at) = self.progress
+                        {
+                            credited = seen;
+                            deadline = deadline.max(p.step_deadline(at, seen));
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(Wait::Timeout);
+                    }
+                }
             }
             if early && self.broken != start {
                 return Ok(Wait::Broken);
@@ -1149,17 +1283,28 @@ impl Proto {
 
     /// Sends the idempotent request `text` and waits (`early`, see
     /// `wait_frame`) for the reply `accept` takes, allowing for `expect`
-    /// reply bytes and `extra` time on the target.
+    /// reply bytes. A request with `steps` prints `PROGRESS` for each of
+    /// that many steps of its work.
     fn exchange<R>(
         &mut self,
         text: &str,
         expect: usize,
-        extra: Duration,
+        steps: Option<usize>,
         accept: impl FnMut(&Frame) -> Option<R>,
     ) -> Result<Wait<R>, Fail> {
+        // Counted from before the request is typed: nothing it prints can
+        // come earlier.
+        let base = self.progress_count;
         self.send(text)?;
-        let deadline = Instant::now() + self.reply_timeout(text.len(), expect) + extra;
-        self.wait_frame(deadline, true, accept)
+        let sent = Instant::now();
+        let deadline = sent + self.reply_timeout(text.len(), expect);
+        let paced = steps.map(|steps| Paced {
+            sent,
+            step: self.reply_timeout(0, expect),
+            steps: steps as u64,
+            base,
+        });
+        self.wait_frame(deadline, true, paced, accept)
     }
 
     /// Counts a missed reply against `budget`: a damaged one (retried at
@@ -1205,7 +1350,7 @@ impl Proto {
         self.send_as(&line, false)?;
         let deadline = Instant::now() + self.reply_timeout(line.len() + prelude.len(), 340);
         Ok(
-            match self.wait_frame(deadline, true, |f| {
+            match self.wait_frame(deadline, true, None, |f| {
                 (f.kind == b'P' && f.tag == tag).then(|| doubled(&f.fields.join(":")))
             })? {
                 Wait::Got(Some(marker)) => Some(marker),
@@ -1334,14 +1479,15 @@ impl Proto {
         line: impl FnMut(&str) -> String,
         accept: impl FnMut(&str, &Frame) -> Option<Result<R, ()>>,
     ) -> Result<R, Fail> {
-        self.request_slow(expect, Duration::ZERO, line, accept)
+        self.request_paced(expect, None, line, accept)
     }
 
-    /// `request` for commands that take `extra` time on the target.
-    fn request_slow<R>(
+    /// `request`; a command with `steps` prints `PROGRESS` for each of them
+    /// (see `exchange`).
+    fn request_paced<R>(
         &mut self,
         expect: usize,
-        extra: Duration,
+        steps: Option<usize>,
         mut line: impl FnMut(&str) -> String,
         mut accept: impl FnMut(&str, &Frame) -> Option<Result<R, ()>>,
     ) -> Result<R, Fail> {
@@ -1349,7 +1495,7 @@ impl Proto {
         loop {
             let tag = self.tag();
             let text = format!("{}\r", line(&tag));
-            match self.exchange(&text, expect, extra, |f| accept(&tag, f))? {
+            match self.exchange(&text, expect, steps, |f| accept(&tag, f))? {
                 Wait::Got(Ok(result)) => return Ok(result),
                 Wait::Got(Err(())) | Wait::Broken => self.missed(&mut budget, false)?,
                 Wait::Timeout => self.missed(&mut budget, true)?,
@@ -1737,24 +1883,31 @@ impl Proto {
             .map(|r| r.dir.clone())
             .unwrap_or_default();
         // Remove what was staged, except the session's own bookkeeping:
-        // regular files with staging names only (positive patterns: this is
-        // a typed line, where `[!` could start a history expansion).
-        let _ = self.request(
-            40,
-            |tag| {
-                format!(
-                    r"for f in ${{_spd:?}}/[0-9]*.[sioerbtpq] $_spd/[0-9]*.[si].[0-9]* $_spd/g $_spd/g.[0-9]* $_spd/t $_spd/p $_spd/h.n;do [ -f $f ]&&[ ! -L $f ]&&rm -f $f;done;printf \\036C%s\\037 {tag};",
-                )
-            },
-            |tag, f| (f.kind == b'C' && f.tag == tag).then_some(Ok(())),
-        );
+        // regular files with exact staging names only (a typed line: nothing
+        // more can be staged, see `STAGING_NAME_TYPED`).
+        // Reported as cleared only if the target said every `rm` succeeded.
+        let cleared = self.request(40, full_staging_cleanup, |tag, f| {
+            if f.kind != b'C' || f.tag != tag {
+                return None;
+            }
+            match f.fields.as_slice() {
+                [e] if e == "0" => Some(Ok(true)),
+                [e] if e == "1" => Some(Ok(false)),
+                _ => Some(Err(())),
+            }
+        });
+        let cleanup = match cleared {
+            Ok(true) => "已清除本次暫存檔",
+            Ok(false) | Err(Fail::Soft(_)) => "未能確認已清除本次暫存檔",
+            Err(fail) => return Err(fail),
+        };
         let free = match df_available(&df) {
             Some(kib) => format!("可用 {kib} KiB"),
             None => "可用空間未知".to_string(),
         };
         let lead = if known { E_COPY_FULL } else { E_STAGING_FULL };
         Ok(Some(Fail::Soft(format!(
-            "{lead}：{dir}（{free}）；已清除本次暫存檔，連線仍可使用"
+            "{lead}：{dir}（{free}）；{cleanup}，連線仍可使用"
         ))))
     }
 
@@ -1788,7 +1941,7 @@ impl Proto {
             } else {
                 size * 3 + 80
             };
-            let result = self.exchange(&text, expect, Duration::ZERO, |f| {
+            let result = self.exchange(&text, expect, None, |f| {
                 if f.kind != b'A' || f.tag != tag {
                     return None;
                 }
@@ -1848,13 +2001,17 @@ impl Proto {
             let append = caps.append("$x.$i", "$x");
             let whole = caps.tool.map(|t| t.digest(data));
             let report = caps.digest_of("$x");
-            // Assembly runs one `cat` per part: allow for it.
-            let (written, ok) = self.request_slow(
+            // The join appends every part and reports each (`PROGRESS`): its
+            // time grows with the parts and with the target's storage, and
+            // a retry starts it over, so no fixed allowance would do. No
+            // more than `parts` reports extend the wait (a damaged loop
+            // may never end).
+            let (written, ok) = self.request_paced(
                 64,
-                Duration::from_millis(10) * parts as u32,
+                Some(parts),
                 |tag| {
                     format!(
-                        r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;",
+                        r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};printf \\{PROGRESS:03o};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;",
                     )
                 },
                 |tag, f| {
@@ -1927,7 +2084,7 @@ impl Proto {
         };
         let expect = count * BLOCK * 4 + 100;
         let off = offset.to_string();
-        let got = self.exchange(&line, expect, Duration::ZERO, |f| {
+        let got = self.exchange(&line, expect, None, |f| {
             if f.kind != b'D' || f.tag != tag {
                 return None;
             }
@@ -2143,7 +2300,7 @@ impl Proto {
             let (tag, sent) = self.send_guarded(&inner)?;
             let deadline = Instant::now() + self.reply_timeout(sent, 32);
             // Not `early`: a guarded command is not idempotent.
-            match self.wait_frame(deadline, false, |f| {
+            match self.wait_frame(deadline, false, None, |f| {
                 if f.tag != tag {
                     None
                 } else if f.kind == kind {
@@ -2260,6 +2417,7 @@ impl Proto {
             RunState::None => Err(Fail::Soft(E_NOT_RUN.into())),
             RunState::NoSpace => Err(self.staging_or(E_NOT_RUN)?),
             RunState::CopyFailed => Err(self.copy_failed()?),
+            RunState::OutputGone => Err(Fail::Soft(E_OUTPUT_LOST.into())),
             RunState::Lost => Err(self.evidence_lost()),
         }
     }
@@ -2330,6 +2488,8 @@ impl Proto {
             let mut backoff = (self.latency * 2).max(Duration::from_secs(4));
             let mut queued: u32 = 0;
             let mut started = false;
+            // The target answered `Z` (run id not recorded) for this attempt.
+            let mut refused = false;
             let mut seen: Option<RunState> = None;
             loop {
                 let now = Instant::now();
@@ -2379,8 +2539,17 @@ impl Proto {
                             }
                             continue 'run;
                         }
-                        // The run id could not be recorded: nothing ran.
-                        b'Z' => return Err(self.staging_or(E_ID_WRITE)?),
+                        // The run id could not be recorded: nothing ran. Or
+                        // line noise turned the start acknowledgement into
+                        // this (no checksum covers the kind byte): the run
+                        // status, printed next by the request (asked for if
+                        // it does not come), decides.
+                        b'Z' => {
+                            refused = true;
+                            next_query =
+                                next_query.min(Instant::now() + self.reply_timeout(0, 140));
+                            continue;
+                        }
                         b'B' => {
                             started = true;
                             next_query = Instant::now() + backoff;
@@ -2398,6 +2567,9 @@ impl Proto {
                             continue;
                         }
                         match settled(state, started) {
+                            RunState::None if refused => {
+                                return Err(self.staging_or(E_ID_WRITE)?);
+                            }
                             RunState::None => {
                                 self.retries += 1;
                                 continue 'run;
@@ -2425,6 +2597,7 @@ impl Proto {
             }
             let state = self.ask(xid)?;
             match settled(state, started) {
+                RunState::None if refused => return Err(self.staging_or(E_ID_WRITE)?),
                 RunState::None if attempts < RUN_ATTEMPTS => {
                     self.retries += 1;
                     continue 'run;
@@ -2497,6 +2670,7 @@ impl Proto {
             if round < 2 {
                 match self.query(xid).map_err(ran)? {
                     RunState::Done(fresh) => status = fresh,
+                    RunState::OutputGone => return Err(Fail::Soft(E_OUTPUT_LOST.into())),
                     _ => return Err(ran(self.exhausted())),
                 }
             }
@@ -2664,6 +2838,372 @@ mod tests {
                 assert!(!line.contains(['\'', '"']), "{line}");
                 assert!(!line.contains("[!"), "{line}");
             }
+        }
+        let line = full_staging_cleanup("abcdefgh123");
+        assert!(line.len() < 500, "{}", line.len());
+        assert!(!line.contains(['\'', '"']), "{line}");
+        assert!(!line.contains("[!"), "{line}");
+    }
+
+    /// The staging-name grammar, written independently of the shell rules:
+    /// every name the staging directory uses (bookkeeping `o y h h.n q g t
+    /// p`, `g.<n>`, `<id>.<s|i|o|e|r|b|t|p|q>`, `<id>.<s|i>.<n>`, all
+    /// numbers ASCII digits, at least one).
+    fn generated_staging_name(n: &str) -> bool {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        match n {
+            "o" | "y" | "h" | "h.n" | "q" | "g" | "t" | "p" => true,
+            _ => match n.strip_prefix("g.") {
+                Some(id) => digits(id),
+                None => match n.split_once('.') {
+                    Some((id, rest)) => {
+                        digits(id)
+                            && match rest.as_bytes() {
+                                [c] => b"sioerbtpq".contains(c),
+                                [b's' | b'i', b'.', ..] => digits(&rest[2..]),
+                                _ => false,
+                            }
+                    }
+                    None => false,
+                },
+            },
+        }
+    }
+
+    /// Names the full-staging cleanup may remove: generated names other than
+    /// the session's bookkeeping that must stay.
+    fn disposable_staging_name(n: &str) -> bool {
+        generated_staging_name(n) && !matches!(n, "o" | "y" | "h" | "q")
+    }
+
+    /// Every generated-name form for each id in `ids` (pieces numbered by
+    /// `pieces`).
+    fn generated_forms(ids: &[String], pieces: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = ["o", "y", "h", "h.n", "q", "g", "t", "p"]
+            .map(String::from)
+            .to_vec();
+        for id in ids {
+            out.push(format!("g.{id}"));
+            for c in "sioerbtpq".chars() {
+                out.push(format!("{id}.{c}"));
+            }
+            for c in ["s", "i"] {
+                for p in pieces {
+                    out.push(format!("{id}.{c}.{p}"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Generated names and systematic mutations of them: every deletion,
+    /// insertion and replacement of one character (dots, spaces, glob and
+    /// shell characters, dashes, digits, letters, control characters), extra
+    /// suffixes and prefixes, plus names reviewers found.
+    fn staging_name_candidates(
+        ids: &[String],
+        pieces: &[&str],
+        chars: &[char],
+    ) -> std::collections::BTreeSet<String> {
+        let valid = generated_forms(ids, pieces);
+        let mut names = std::collections::BTreeSet::new();
+        for v in &valid {
+            names.insert(v.clone());
+            for suffix in [
+                ".", ".x", ".3", ".s", ".s.1", "x", " ", "*", "-", "..", ".extra.3",
+            ] {
+                names.insert(format!("{v}{suffix}"));
+            }
+            for prefix in ["-", " ", ".", "x", "0", "*", "-rf "] {
+                names.insert(format!("{prefix}{v}"));
+            }
+            let cs: Vec<char> = v.chars().collect();
+            for i in 0..=cs.len() {
+                if i < cs.len() {
+                    let mut d = cs.clone();
+                    d.remove(i);
+                    names.insert(d.into_iter().collect());
+                }
+                for &c in chars {
+                    let mut d = cs.clone();
+                    d.insert(i, c);
+                    names.insert(d.into_iter().collect());
+                    if i < cs.len() {
+                        let mut d = cs.clone();
+                        d[i] = c;
+                        names.insert(d.into_iter().collect());
+                    }
+                }
+            }
+        }
+        for n in [
+            "12.s.extra.3",
+            "1.s. = x -o x",
+            "1.s.2 3",
+            "1..s.2",
+            "1.s..2",
+            "1.s.2.",
+            "g.1 -o x",
+            "x -o 1.s",
+            "1 2.s",
+            "1.s.* *",
+            "1.s.$(id)",
+            "1.s.`id`",
+            "1.s.;id",
+            "1.s.2\n3",
+            "-1.s",
+            "1-2.s",
+            "12.notes",
+            "12.notes.s",
+            "1x.o",
+            "g.1x",
+            "g.1.2",
+            "3.i.2.4",
+            "h.n.1",
+            "t.s",
+            "notes.txt",
+            "9.o ",
+            "g x",
+            "s",
+            "12",
+            "12.",
+            ".s",
+            "*",
+            "?.s",
+            "[1].s",
+            "1.[s]",
+            "1.s.[0-9]",
+            "=",
+            "-o",
+            "x",
+            "1.s.\\",
+            "1.s.'",
+            "1.s.\"",
+        ] {
+            names.insert(n.to_string());
+        }
+        names
+    }
+
+    /// The POSIX shells installed here among `/bin/sh`, `dash`, `bash
+    /// --posix` and `busybox sh`, as a label and an argv.
+    #[cfg(unix)]
+    fn posix_shells() -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
+        let find = |name: &str| {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|d| d.join(name))
+                    .find(|p| p.is_file())
+            })
+        };
+        let mut shells = vec![("/bin/sh", vec!["/bin/sh".into()])];
+        if let Some(p) = find("dash") {
+            shells.push(("dash", vec![p.into()]));
+        }
+        if let Some(p) = find("bash") {
+            shells.push(("bash --posix", vec![p.into(), "--posix".into()]));
+        }
+        if let Some(p) = find("busybox") {
+            shells.push(("busybox sh", vec![p.into(), "sh".into()]));
+        }
+        shells
+    }
+
+    /// Runs `script` (fed on stdin, it can be large) in `shell`.
+    #[cfg(unix)]
+    fn run_shell(
+        shell: &[std::ffi::OsString],
+        script: &str,
+        cwd: &std::path::Path,
+    ) -> std::process::Output {
+        use std::io::Write;
+        let mut child = std::process::Command::new(&shell[0])
+            .args(&shell[1..])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let script = script.to_string();
+        let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        out
+    }
+
+    fn sh_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+
+    /// Both staging-name rules agree with the name grammar on generated
+    /// names and their mutations, in every POSIX shell installed here, and
+    /// print nothing on stderr. The guarded rule only ever clears `k` (the
+    /// stale-directory sweep accumulates it over a directory's files).
+    #[cfg(unix)]
+    #[test]
+    fn staging_name_rules_match_the_grammar_in_every_shell() {
+        let mut ids: Vec<String> = [
+            "0",
+            "1",
+            "9",
+            "10",
+            "07",
+            "4294967295",
+            "18446744073709551615",
+            "18446744073709551616",
+        ]
+        .map(String::from)
+        .to_vec();
+        let chars = [
+            '.', ' ', '*', '?', '[', ']', '-', 'x', '0', 's', 'S', '\n', '\t', '\\', '$', ';', '=',
+            '!',
+        ];
+        let mut names = staging_name_candidates(&ids, &["0", "1", "10", "99999"], &chars);
+        // Very long numbers: generated forms and a few mutations.
+        ids = vec!["9".repeat(1000)];
+        for v in generated_forms(&ids, &["7", &"3".repeat(1000)]) {
+            names.insert(format!("{v}x"));
+            names.insert(format!("{v} "));
+            names.insert(format!("{v}.3"));
+            names.insert(v);
+        }
+        let names: Vec<String> = names.into_iter().collect();
+        let mut script = format!(
+            "c() {{ n=$1; k=1\n{STAGING_NAME}\nr1=$k; k=\n{STAGING_NAME}\nr2=$k; k=7; _s=x\n{STAGING_NAME_TYPED}\necho \"$2 ${{r1:-0}}${{r2:-0}}${{k}}${{_s:-0}}\"\n}}\n"
+        );
+        for (i, n) in names.iter().enumerate() {
+            script += &format!("c {} {i}\n", sh_quote(n));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shells = posix_shells();
+        println!(
+            "staging-name rules checked under: {:?} ({} names)",
+            shells.iter().map(|s| s.0).collect::<Vec<_>>(),
+            names.len()
+        );
+        for (label, shell) in &shells {
+            let out = run_shell(shell, &script, dir.path());
+            assert!(out.status.success(), "{label}: {:?}", out.status);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(text.lines().count(), names.len(), "{label}");
+            let mut wrong = Vec::new();
+            for (i, (line, name)) in text.lines().zip(&names).enumerate() {
+                // Guarded rule from k=1, guarded rule from k= (must stay
+                // empty), `k` after the typed rule (untouched), typed rule.
+                let g = u8::from(generated_staging_name(name));
+                let d = u8::from(disposable_staging_name(name));
+                let expect = format!("{i} {g}07{d}");
+                if line != expect {
+                    wrong.push(format!("{name:?}: got {line:?}, grammar says {expect:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{label}: {}", wrong.join("\n"));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "",
+                "{label}: stderr is not empty"
+            );
+        }
+    }
+
+    /// The full-staging cleanup line, run for real on a directory holding a
+    /// file of every candidate name: removes exactly the disposable names,
+    /// nothing outside the directory (a word-split name could name files in
+    /// the working directory), prints nothing on stderr and reports success.
+    #[cfg(unix)]
+    #[test]
+    fn full_staging_cleanup_removes_exactly_disposable_names_in_every_shell() {
+        let ids: Vec<String> = ["0", "12"].map(String::from).to_vec();
+        // Lower case only: the host file system may ignore case.
+        let chars = [
+            '.', ' ', '*', '?', '[', '-', 'x', '0', 's', '\n', '\t', '\\', '$', ';', '=',
+        ];
+        let names: Vec<String> = staging_name_candidates(&ids, &["0", "3"], &chars)
+            .into_iter()
+            .filter(|n| {
+                !n.is_empty()
+                    && !n.contains('/')
+                    && n != "."
+                    && n != ".."
+                    && n.len() < 250
+                    && *n == n.to_lowercase()
+            })
+            .collect();
+        let decoys = ["x", "=", "-o", "1.s.", "3", "-rf", "1.s.2", "id"];
+        let shells = posix_shells();
+        println!(
+            "full-staging cleanup checked under: {:?} ({} files)",
+            shells.iter().map(|s| s.0).collect::<Vec<_>>(),
+            names.len()
+        );
+        for (label, shell) in &shells {
+            let root = tempfile::tempdir().unwrap();
+            let spd = root.path().join("spd");
+            let cwd = root.path().join("cwd");
+            std::fs::create_dir(&spd).unwrap();
+            std::fs::create_dir(&cwd).unwrap();
+            for n in &names {
+                std::fs::write(spd.join(n), "x").unwrap();
+            }
+            for n in decoys {
+                std::fs::write(cwd.join(n), "x").unwrap();
+            }
+            assert_eq!(std::fs::read_dir(&spd).unwrap().count(), names.len());
+            let tag = "abcdefgh123";
+            let script = format!("_spd={}\n{}\n", spd.display(), full_staging_cleanup(tag));
+            let out = run_shell(shell, &script, &cwd);
+            assert!(out.status.success(), "{label}: {:?}", out.status);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("\x1eC{tag}:0\x1f"),
+                "{label}"
+            );
+            let mut wrong = Vec::new();
+            for n in &names {
+                let kept = spd.join(n).exists();
+                if kept == disposable_staging_name(n) {
+                    wrong.push(format!("{n:?} kept: {kept}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{label}: {}", wrong.join("\n"));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "",
+                "{label}: stderr is not empty"
+            );
+            for n in decoys {
+                assert!(cwd.join(n).exists(), "{label}: decoy {n:?} removed");
+            }
+        }
+    }
+
+    /// A staged file the cleanup could not remove is reported (`1`), so the
+    /// caller does not claim the staged files were cleared.
+    #[cfg(unix)]
+    #[test]
+    fn full_staging_cleanup_reports_a_file_it_could_not_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        for (label, shell) in &posix_shells() {
+            let root = tempfile::tempdir().unwrap();
+            let spd = root.path().join("spd");
+            std::fs::create_dir(&spd).unwrap();
+            std::fs::write(spd.join("12.o"), "x").unwrap();
+            std::fs::write(spd.join("o"), "x").unwrap();
+            std::fs::set_permissions(&spd, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let tag = "abcdefgh123";
+            let script = format!("_spd={}\n{}\n", spd.display(), full_staging_cleanup(tag));
+            let out = run_shell(shell, &script, root.path());
+            std::fs::set_permissions(&spd, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // As root the `rm` succeeds; either way the answer is the truth.
+            let left = spd.join("12.o").exists();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("\x1eC{tag}:{}\x1f", if left { 1 } else { 0 }),
+                "{label}"
+            );
+            assert!(spd.join("o").exists(), "{label}");
         }
     }
 

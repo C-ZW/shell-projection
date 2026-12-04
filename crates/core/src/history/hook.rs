@@ -22,6 +22,9 @@ thread_local! {
     /// Content a restore is about to install at a path (binary restores), or
     /// already has there while it changes only the mode.
     static KNOWN: RefCell<Option<(String, Arc<Vec<u8>>)>> = const { RefCell::new(None) };
+    /// The regular file a restore observed at a path it is about to delete
+    /// or overwrite: its sha256, or `None` when it could not be hashed.
+    static OBSERVED: RefCell<Option<(String, Option<String>)>> = const { RefCell::new(None) };
 }
 /// Run `f` with a cause label, collecting the versions it records and the
 /// history warnings of its writes. Writes made by `f` must stay undoable: a
@@ -42,6 +45,47 @@ pub(crate) fn with_known<T>(path: &str, bytes: Arc<Vec<u8>>, f: impl FnOnce() ->
     let result = f();
     KNOWN.with(|k| *k.borrow_mut() = None);
     result
+}
+/// Run `f`, a restore's writes over the regular file it observed at `path`
+/// with content `sha`. A recorded write that deletes or overwrites `path`
+/// is refused unless the undo copy history stores is that content.
+pub(crate) fn with_observed<T>(path: &str, sha: Option<String>, f: impl FnOnce() -> T) -> T {
+    OBSERVED.with(|o| *o.borrow_mut() = Some((path.into(), sha)));
+    let result = f();
+    OBSERVED.with(|o| *o.borrow_mut() = None);
+    result
+}
+/// Why a write that deletes or overwrites the path a restore observed (see
+/// [`with_observed`]) must not run: history reads the path again to store
+/// the undo copy, and by then it may hold something else (momentarily
+/// absent because its directory was moved away, or another file), while the
+/// device re-tests only the state the restore observed. `None` when the
+/// planned undo copy is the observed content, or when it is not stored at
+/// all (`plan` then holds a `skipped` state, which strict mode refuses).
+fn unobserved(op: W, input: &Value, plan: &[Plan]) -> Option<String> {
+    let (path, observed) = OBSERVED.with(|o| o.borrow().clone())?;
+    let target = match op {
+        W::Remove | W::Save => path_of(&input["path"]),
+        W::Install => path_of(&input["to"]),
+        _ => None,
+    }?;
+    if target != path {
+        return None;
+    }
+    let stored = match plan.iter().find(|p| p.path == path).map(|p| &p.before) {
+        Some(Capture::Skipped { .. }) => return None,
+        Some(Capture::Present { sha, .. }) => Some(sha),
+        Some(Capture::Absent) | None => None,
+    };
+    match (observed, stored) {
+        (Some(observed), Some(stored)) if observed == *stored => None,
+        (None, Some(_)) => Some(format!(
+            "歷史：無法計算 {path} 目前內容的雜湊值來與存到 PC 的副本比對，這次變更將無法復原；未寫入任何內容"
+        )),
+        _ => Some(format!(
+            "CONFLICT: 歷史：{path} 在目前內容存到 PC 期間已變更，存下的副本不是這次變更要取代的內容；未寫入任何內容"
+        )),
+    }
 }
 fn collect(version: &Version) {
     COLLECT.with(|c| {
@@ -386,6 +430,9 @@ impl Recorder {
                 }
             }
             _ => {}
+        }
+        if strict && let Some(refusal) = unobserved(op, &input, &plan) {
+            return Err(refusal);
         }
         if plan.is_empty() {
             // A restore installs only regular files, and only recorded.

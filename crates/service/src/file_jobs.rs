@@ -34,6 +34,16 @@ pub(crate) fn publish(service: &Service, job: &Job, patch: Value) {
                     .as_array_mut()
                     .unwrap()
                     .push(value.clone());
+            } else if key == "warning" {
+                // Something the job did differently from the request (a
+                // setuid bit not kept, a mode the device did not apply).
+                if !status["warnings"].is_array() {
+                    status["warnings"] = json!([]);
+                }
+                status["warnings"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(value.clone());
             } else if key == "copied" {
                 // Installed copies. A cut root listed here but not completed
                 // still has its source: Retry only finishes the removal.
@@ -130,6 +140,12 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
             serde_json::from_value(input).map_err(|_| "INVALID_REQUEST: 傳輸參數格式無效")?;
         if opts.cut {
             require(&source_caps, "files.remove")?;
+            if source.profile_id != dest.profile_id {
+                // A cut between two sessions renames its source aside to
+                // prove it is not its own copy (`remove_across_sessions`).
+                require(&source_caps, "files.rename")?;
+                require(&source_caps, "files.mkdir")?;
+            }
         }
         Some((opts, finish))
     } else if kind == "search" {
@@ -162,7 +178,7 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
     let job = Arc::new(Job {
         cancel: AtomicBool::new(false),
         status: Mutex::new(
-            json!({"id":id,"kind":kind,"state":"running","source":payload["source"],"destination":payload["destination"],"input":payload["input"],"bytes":0,"total":0,"completedPaths":[],"skippedPaths":[],"copiedPaths":[]}),
+            json!({"id":id,"kind":kind,"state":"running","source":payload["source"],"destination":payload["destination"],"input":payload["input"],"bytes":0,"total":0,"completedPaths":[],"skippedPaths":[],"copiedPaths":[],"warnings":[]}),
         ),
     });
     jobs.insert(id, job.clone());
@@ -265,6 +281,34 @@ mod tests {
     }
 
     #[test]
+    fn warnings_accumulate_in_the_job_status() {
+        let data = std::env::temp_dir().join(format!(
+            "sp-service-job-warnings-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data.clone(),
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let job = Job {
+            cancel: AtomicBool::new(false),
+            status: Mutex::new(json!({"id":1,"completedPaths":[],"skippedPaths":[]})),
+        };
+        publish(&service, &job, json!({"warning":"one"}));
+        publish(&service, &job, json!({"warning":"two"}));
+        let status = job.status.lock().unwrap().clone();
+        assert_eq!(status["warnings"], json!(["one", "two"]));
+        assert!(status.get("warning").is_none(), "{status}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn progress_never_rewrites_the_job_request() {
         let data = std::env::temp_dir().join(format!(
             "sp-service-job-request-{}-{}",
@@ -359,6 +403,76 @@ mod tests {
         json!({"apiVersion":1,"kind":job["kind"],"source":job["source"],"destination":job["destination"],"input":input})
     }
 
+    /// A local shell that refuses every command naming `forbidden`: the
+    /// source endpoint is never sent the destination folder, and the reverse,
+    /// so swapped endpoints fail instead of passing unnoticed on one machine.
+    #[cfg(target_os = "macos")]
+    struct Fenced {
+        local: shell_projection_core::transport::LocalTransport,
+        forbidden: String,
+    }
+    #[cfg(target_os = "macos")]
+    impl shell_projection_core::transport::Transport for Fenced {
+        fn exec(
+            &self,
+            command: &str,
+            options: shell_projection_core::transport::ExecOptions,
+        ) -> Result<shell_projection_core::transport::CommandOutput> {
+            if command.contains(&self.forbidden) {
+                return Err(format!("sent to the wrong endpoint: {command}"));
+            }
+            self.local.exec(command, options)
+        }
+        fn connected(&self) -> bool {
+            self.local.connected()
+        }
+        fn disconnect(&self) {
+            self.local.disconnect();
+        }
+    }
+    /// Register a connected session `id` whose shell refuses `forbidden`;
+    /// returns its session reference.
+    #[cfg(target_os = "macos")]
+    fn fenced_session(
+        service: &Arc<Service>,
+        id: &str,
+        generation: u64,
+        forbidden: &std::path::Path,
+    ) -> Value {
+        use shell_projection_core::{
+            target::{Driver, Platform},
+            transport::{LocalTransport, silent_events},
+        };
+        let driver = Driver::new(
+            Arc::new(Fenced {
+                local: LocalTransport::new(silent_events()),
+                forbidden: forbidden.to_str().unwrap().to_owned(),
+            }),
+            Platform::Mac,
+            "local",
+        )
+        .unwrap();
+        let info = driver
+            .read
+            .invoke(R::Info, Value::Null)
+            .unwrap()
+            .json()
+            .unwrap();
+        service.sessions.lock().unwrap().insert(
+            id.into(),
+            Arc::new(crate::Session {
+                profile: json!({"type":"local","label":id}),
+                info: Mutex::new(info),
+                profile_id: id.into(),
+                driver: Arc::new(driver),
+                generation,
+                writes: Arc::new(Mutex::new(())),
+                serial: None,
+            }),
+        );
+        json!({"id":id,"generation":generation})
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn retry_after_a_committed_root_targets_the_original_destination_session() {
@@ -390,8 +504,10 @@ mod tests {
             },
             Arc::new(QuietHost),
         );
-        let local = crate::connect(&service, json!({"type":"local"})).unwrap();
-        let session = json!({"id":local["profile"]["id"],"generation":local["generation"]});
+        // Two endpoints: the source session never sees the destination
+        // folder, the destination session never sees the source folder.
+        let from = fenced_session(&service, "source-device", 11, &destination);
+        let to = fenced_session(&service, "destination-device", 22, &source);
         let input = json!({
             "paths":[first.to_str().unwrap(),second.to_str().unwrap()],
             "directory":destination.to_str().unwrap(),
@@ -401,15 +517,15 @@ mod tests {
         let started = dispatch(
             &service,
             "device-job-start",
-            json!({"apiVersion":1,"kind":"transfer","source":session,"destination":session,"input":input}),
+            json!({"apiVersion":1,"kind":"transfer","source":from,"destination":to,"input":input}),
         )
         .unwrap();
         let job = wait_for_end(&service, started["id"].as_u64().unwrap());
         assert_eq!(job["state"], "failed", "{job}");
         assert_eq!(job["completedPaths"], json!([first.to_str().unwrap()]));
         // The stored request is what Retry sends back; progress must not change it.
-        assert_eq!(job["source"], session, "{job}");
-        assert_eq!(job["destination"], session, "{job}");
+        assert_eq!(job["source"], from, "{job}");
+        assert_eq!(job["destination"], to, "{job}");
         assert_eq!(job["input"], input, "{job}");
 
         std::fs::remove_file(&second).unwrap();
@@ -433,6 +549,78 @@ mod tests {
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, ["first.txt", "second.txt"]);
+        service.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two profiles can reach one device. A cut from one into the source's
+    /// own folder through the other, overwriting, installs the copy over the
+    /// source itself; neither that job nor its Retry (which finishes the
+    /// removal of copied roots) may then delete the only copy.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cut_between_two_profiles_of_one_device_keeps_the_only_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "sp-service-job-two-profiles-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let data = root.join("data");
+        let folder = root.join("folder");
+        for directory in [&data, &folder] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let file = folder.join("only.txt");
+        std::fs::write(&file, "only copy\n").unwrap();
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data,
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let unused = root.join("unused");
+        let first = fenced_session(&service, "ssh-profile", 1, &unused);
+        let second = fenced_session(&service, "serial-profile", 2, &unused);
+        let input = json!({
+            "paths":[file.to_str().unwrap()],
+            "directory":folder.to_str().unwrap(),
+            "conflict":"overwrite",
+            "cut":true
+        });
+        let started = dispatch(
+            &service,
+            "device-job-start",
+            json!({"apiVersion":1,"kind":"transfer","source":first,"destination":second,"input":input}),
+        )
+        .unwrap();
+        let job = wait_for_end(&service, started["id"].as_u64().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&file).ok().as_deref(),
+            Some("only copy\n"),
+            "{job}"
+        );
+        assert_eq!(job["state"], "failed", "{job}");
+        if !job["copiedPaths"].as_array().unwrap().is_empty() {
+            let retried = dispatch(&service, "device-job-start", retry_request(&job))
+                .unwrap_or_else(|error| panic!("Retry was refused: {error}"));
+            let job = wait_for_end(&service, retried["id"].as_u64().unwrap());
+            assert_eq!(
+                std::fs::read_to_string(&file).ok().as_deref(),
+                Some("only copy\n"),
+                "Retry deleted the only copy: {job}"
+            );
+            assert_eq!(job["state"], "failed", "{job}");
+        }
+        let names = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["only.txt"]);
         service.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

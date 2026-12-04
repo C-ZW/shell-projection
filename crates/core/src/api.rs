@@ -222,6 +222,20 @@ impl crate::target::Driver {
                 Capability::unavailable("僅供 Serial 登入後使用")
             },
         );
+        // Before the probe (a serial session waiting for login) nothing is
+        // known about the device: offer only what logging in needs.
+        if info.is_null() {
+            let reason = if self.transport.supports_gui_mode() {
+                "請先登入並啟用 Serial GUI 模式"
+            } else {
+                "裝置尚未完成探測"
+            };
+            for (op, capability) in operations.iter_mut() {
+                if !(op.starts_with("terminal.") || op == "serial.probe") {
+                    *capability = Capability::unavailable(reason);
+                }
+            }
+        }
         let content_strategy = strategies.get("files.search.content");
         let content = operations.get("files.search").is_some_and(|c| c.supported)
             && content_strategy.is_none_or(|r| r.supported());
@@ -232,5 +246,62 @@ impl crate::target::Driver {
             ));
         }
         json!({"apiVersion":VERSION,"operations":operations,"limits":limits,"strategies":strategies})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        target::{Driver, Platform},
+        transport::{CommandOutput, ExecOptions, Transport},
+    };
+    use std::sync::Arc;
+
+    /// A serial console nobody has logged in to: commands are refused.
+    struct Console;
+    impl Transport for Console {
+        fn exec(&self, _: &str, _: ExecOptions) -> crate::Result<CommandOutput> {
+            Err("請先登入並啟用 Serial GUI 模式".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn disconnect(&self) {}
+        fn supports_terminal(&self) -> bool {
+            true
+        }
+        fn supports_gui_mode(&self) -> bool {
+            true
+        }
+    }
+
+    /// Before the probe (a serial session waiting for login has no device
+    /// information) discovery must not claim support it cannot know of: only
+    /// the terminal and the probe itself are offered.
+    #[test]
+    fn nothing_but_login_is_supported_before_the_probe() {
+        let console = Driver::new(Arc::new(Console), Platform::Linux, "serial").unwrap();
+        let caps = console.capabilities(&Value::Null);
+        for (op, capability) in caps["operations"].as_object().unwrap() {
+            let login = op.starts_with("terminal.") || op == "serial.probe";
+            assert_eq!(capability["supported"], login, "{op}: {capability}");
+        }
+        for op in ["files.read", "files.write", "system.info", "programs.run"] {
+            assert_eq!(caps["operations"][op]["strategy"], "unsupported", "{op}");
+        }
+        assert_eq!(
+            require(&caps, "files.read").unwrap_err(),
+            "UNSUPPORTED_OPERATION: 此裝置不支援 files.read。請先登入並啟用 Serial GUI 模式"
+        );
+        assert_eq!(caps["limits"]["searchContent"], false);
+        // Any other driver before its probe: no support either.
+        let local = Driver::macos().unwrap();
+        let caps = local.capabilities(&Value::Null);
+        assert_eq!(
+            require(&caps, "files.read").unwrap_err(),
+            "UNSUPPORTED_OPERATION: 此裝置不支援 files.read。裝置尚未完成探測"
+        );
+        assert_eq!(caps["operations"]["files.list"]["supported"], false);
     }
 }

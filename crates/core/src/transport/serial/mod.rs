@@ -199,17 +199,21 @@ impl Transport for SerialTransport {
     fn gui_mode(&self, value: bool) -> Result<()> {
         self.ensure_connected()?;
         if value {
-            self.gui.store(true, Ordering::SeqCst);
+            // `gui` changes only under the lock, and only once the takeover
+            // succeeded: console input that waits for the lock meanwhile
+            // (`terminal_write`) is refused only if GUI mode then is active.
+            // The console reader stays out while the lock is held.
             let mut proto = self.lock()?;
             if proto.is_ready() {
+                self.gui.store(true, Ordering::SeqCst);
                 return Ok(());
             }
             let result = proto.takeover();
+            if result.is_ok() {
+                self.gui.store(true, Ordering::SeqCst);
+            }
             drop(proto);
-            result.map_err(|e| {
-                self.gui.store(false, Ordering::SeqCst);
-                self.fail(e)
-            })
+            result.map_err(|e| self.fail(e))
         } else {
             let mut proto = self.lock()?;
             proto.restore();
@@ -232,10 +236,18 @@ impl Transport for SerialTransport {
     }
     fn terminal_write(&self, value: &str) -> Result<()> {
         self.ensure_connected()?;
+        // Checked before waiting for the lock (a GUI operation may hold it
+        // for long), and again with it held: a takeover may have finished
+        // meanwhile.
         if self.gui.load(Ordering::SeqCst) {
             return Err(E_GUI_ACTIVE.into());
         }
-        let result = self.lock()?.write_raw(value.as_bytes());
+        let mut proto = self.lock()?;
+        if self.gui.load(Ordering::SeqCst) {
+            return Err(E_GUI_ACTIVE.into());
+        }
+        let result = proto.write_raw(value.as_bytes());
+        drop(proto);
         result.map_err(|e| {
             self.mark_dead();
             e.to_string()
@@ -243,7 +255,9 @@ impl Transport for SerialTransport {
     }
     /// Restores the tty and removes staging if idle, then closes the device
     /// descriptor, which releases the port locks. An operation in flight
-    /// notices the closed session within ~100 ms and stops.
+    /// notices the closed session within ~100 ms and stops. Of concurrent
+    /// callers, one does this and reports the disconnection; the others wait
+    /// until it has closed the session.
     fn disconnect(&self) {
         if !self.live.load(Ordering::SeqCst) {
             return;
@@ -251,7 +265,12 @@ impl Transport for SerialTransport {
         // The console reader holds the lock for up to 50 ms at a time and
         // releases it only briefly: keep it out, so the port is released
         // before this returns.
-        self.closing.store(true, Ordering::SeqCst);
+        if self.closing.swap(true, Ordering::SeqCst) {
+            while self.live.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
         let deadline = Instant::now() + Duration::from_millis(200);
         let mut guard = loop {
             if let Ok(proto) = self.proto.try_lock() {
@@ -267,7 +286,9 @@ impl Transport for SerialTransport {
         {
             proto.restore();
         }
-        self.live.store(false, Ordering::SeqCst);
+        // A failing operation may have marked the link dead meanwhile (and
+        // reported it): report it once.
+        let was_live = self.live.swap(false, Ordering::SeqCst);
         match guard {
             Some(mut proto) => proto.close(),
             None => {
@@ -281,7 +302,9 @@ impl Transport for SerialTransport {
                 });
             }
         }
-        (self.events)(TransportEvent::Disconnected);
+        if was_live {
+            (self.events)(TransportEvent::Disconnected);
+        }
     }
 }
 

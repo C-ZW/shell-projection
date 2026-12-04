@@ -83,21 +83,50 @@ class DeviceApp {
   constructor(entry) {
     this.entry = entry; this.id = entry.profile.id; this.editorId = `device-${this.id}-editor`;
     this.tools = new Map(); this.file = null; this.editorText = null; this.pending = new Set(); this.listSequence = 0;
+    // Terminal output of a generation this window has not adopted yet (see terminalOutput).
+    this.laterOutput = []; this.newestGeneration = entry.generation ?? 0;
   }
   get online() { return this.entry.state === 'connected'; }
   update(entry) {
     const changed = entry.generation !== this.entry.generation || entry.state !== this.entry.state;
     this.entry = entry;
+    if (entry.generation > this.newestGeneration) this.newestGeneration = entry.generation;
     for (const tool of this.tools.values()) if (tool.connection) tool.connection.textContent = deviceConnectionLabel(entry);
     if (changed) {
       this.listSequence++;
       for (const tool of this.tools.values()) tool.status.textContent = this.online ? t("已連線，請重新整理資料","Connected. Refresh to load current data.") : entry.state === 'serial-login' ? t("等待登入 · 請先在終端機登入裝置","Waiting for login · Log in through the terminal first") : t("裝置離線 · 顯示上次讀取內容","Device offline · Showing the last loaded content");
       if (this.term) { this.term.reset(); this.term.write(t('\r\n[連線狀態已變更]\r\n','\r\n[Connection state changed]\r\n')); }
+      this.replayLaterOutput();
       if (this.online && this.tools.get('files')?.node && windows.windows.get(this.tools.get('files').id)?.open) this.loadFiles(this.path?.value || entry.info.home);
     }
     this.updateTerminalLogin();
     this.updateEditor();
     this.updateHistory(entry);
+  }
+  // A device-terminal event. Generations only grow, and a transition (a takeover, a return to the
+  // console, a shell lost to a reboot) issues the new one before this window has learned it: output
+  // of a newer generation is kept until update() adopts that generation, older output is dropped.
+  terminalOutput(event) {
+    if (event.generation === this.entry.generation) { this.term?.write(event.data); return; }
+    if (!(event.generation > this.newestGeneration)) return;
+    this.laterOutput.push(event); this.laterOutputSize = (this.laterOutputSize || 0) + event.data.length;
+    while (this.laterOutputSize > 262144 && this.laterOutput.length) this.laterOutputSize -= this.laterOutput.shift().data.length;
+  }
+  replayLaterOutput() {
+    const generation = this.entry.generation, kept = [];
+    for (const event of this.laterOutput) {
+      if (event.generation === generation) this.term?.write(event.data);
+      else if (event.generation > generation) kept.push(event);
+    }
+    this.laterOutput = kept; this.laterOutputSize = kept.reduce((size, event) => size + event.data.length, 0);
+  }
+  // The answer of serial-probe: the reference its own transition registered. Adopted at once (not
+  // from a later device list, which may already show another client's next transition).
+  adoptTransition(reply) {
+    const generation = reply?.session?.generation;
+    if (reply?.session?.id !== this.id || !Number.isInteger(generation) || generation < this.newestGeneration) return false;
+    this.update({ ...this.entry, generation, state: reply.state, info: reply.info ?? null });
+    return true;
   }
   rpc(command, payload, generation = this.entry.generation) {
     return api['device-request']({ apiVersion: 1, session: { id: this.id, generation }, operation: deviceOperationNames[command] || command, input: payload ?? null });
@@ -110,8 +139,9 @@ class DeviceApp {
       const previousStatus = status?.textContent, runningStatus = t("執行中…","Running…");
       if (status) status.textContent = runningStatus;
       try {
-        const result = await action((command, payload) => this.rpc(command, payload, generation), generation);
-        if (result === false && status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
+        await action((command, payload) => this.rpc(command, payload, generation), generation);
+        // An action that set no status of its own (finished, cancelled, returned early) leaves the previous one.
+        if (status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
       } catch (error) { this.fail(tool, error); }
     };
     if (tool === 'editor') return this.lockEditor(run);
@@ -189,7 +219,7 @@ class DeviceApp {
     const busy = [...this.pending].filter(tool => tool !== 'terminal');
     if (busy.length && !await ask(t("回到主控台？","Return to the console?"), t("{device} 仍有操作執行中。將等待它們完成，再還原終端機設定並移除裝置上的暫存目錄；之後可再次啟用 Serial GUI。","Operations are still running on {device}. They finish first; then the terminal settings are restored and the staging folder on the device is removed. You can enable Serial GUI again afterwards.",{device:this.entry.profile.label}), { confirm: t("回到主控台","Back to Console") })) return;
     this.open('terminal');
-    await this.task('terminal', async rpc => { await rpc('serial-probe', false); await refreshDevices(); this.fit?.fit(); });
+    await this.task('terminal', async rpc => { this.adoptTransition(await rpc('serial-probe', false)); await refreshDevices(); this.fit?.fit(); });
   }
   // Each step lives in the file that owns that feature; the order here is the order they run.
   buildFiles(body) {
@@ -207,7 +237,9 @@ class DeviceApp {
     const bar = element('div', undefined, 'app-toolbar');
     this.save = button(t("儲存","Save"), () => this.task('editor', async (rpc, generation) => {
       if (!this.file) return; const was = this.file; // device-files.js: the editor holds LF text; was.eol says how the file is written
-      const saved = editorFile(await rpc('save', { path: was.path, version: was.version, content: editorWire(was, this.editorText.value) }), was.eol);
+      // A document read under another generation (a previous login) is written to this one only on request.
+      if (was.generation !== generation && !await ask(t("儲存到目前的連線？","Save to the current connection?"), t("{path} 是在先前的連線讀取的，裝置連線已變更（例如重新登入）。儲存會寫入目前的連線；若該檔案的內容已與讀取時不同，儲存會因衝突而失敗。要改用目前的內容，請按「重新讀取」（會放棄未儲存的變更）。","{path} was read under a previous connection, and the device connection has changed (for example, a new login). Saving writes to the current connection; if the file no longer has the content that was read, the save fails with a conflict. To use the current content instead, select Reload (unsaved changes are discarded).",{path:was.path}), { confirm: t("儲存到目前的連線","Save to Current Connection") })) return;
+      const saved = editorFile(await rpc('save', { path: was.path, version: was.version, content: editorWire(was, this.editorText.value) }), was.eol, generation);
       if (generation !== this.entry.generation) return;
       this.file = saved; this.tools.get('editor').status.textContent = t("已寫入並驗證","Saved and verified") + (was.eol === 'mixed' ? t("；換行已統一為 LF","; line endings were unified to LF") : '');
     }), 'primary');
@@ -222,7 +254,8 @@ class DeviceApp {
     if (!this.editorText) return;
     const changed = this.dirty();
     if (changed !== this.lastDirty) { this.lastDirty = changed; trackDeviceDirty(this.editorId, changed); }
-    this.editorPath.textContent = `${this.file?.path || t("尚未開啟檔案","No file open")}${changed ? t(" · 尚未儲存"," · Unsaved") : ''}`;
+    const earlier = this.file && this.file.generation !== this.entry.generation ? t(" · 讀取自先前的連線"," · Read under a previous connection") : '';
+    this.editorPath.textContent = `${this.file?.path || t("尚未開啟檔案","No file open")}${changed ? t(" · 尚未儲存"," · Unsaved") : ''}${earlier}`;
     this.updateEditorDocuments(); // device-files.js: Save button and tabs
   }
   buildLauncher(body) {
@@ -300,7 +333,7 @@ class DeviceApp {
   }
   buildTerminal(body) {
     const bar = element('div', undefined, 'app-toolbar');
-    bar.append(button(t("開啟 Shell","Open Shell"), () => this.task('terminal', async rpc => { await rpc('terminal-open'); this.fit.fit(); this.term.focus(); })), button(t("已登入，啟用 Serial GUI","Logged In — Enable Serial GUI"), () => this.task('terminal', async rpc => { await rpc('serial-probe'); await refreshDevices(); if (this.online) this.open('files'); })));
+    bar.append(button(t("開啟 Shell","Open Shell"), () => this.task('terminal', async rpc => { await rpc('terminal-open'); this.fit.fit(); this.term.focus(); })), button(t("已登入，啟用 Serial GUI","Logged In — Enable Serial GUI"), () => this.task('terminal', async rpc => { const probed = await rpc('serial-probe'); this.adoptTransition(probed); await refreshDevices(); if (this.online && this.entry.generation === probed?.session?.generation) this.open('files'); })));
     bar.children[0].disabled = this.entry.profile.type === 'local';
     this.serialProbe = bar.children[1];
     this.serialConsole = button(t("回到主控台","Back to Console"), () => this.backToConsole()); bar.append(this.serialConsole);
@@ -319,5 +352,5 @@ class DeviceApp {
   }
 }
 api.subscribe('devices-changed', () => refreshDevices().catch(error => toast(error.message, true)));
-api.subscribe('device-terminal', event => { const runtime = deviceApps.runtimes.get(event.id); if (runtime?.entry.generation === event.generation) runtime.term?.write(event.data); });
+api.subscribe('device-terminal', event => deviceApps.runtimes.get(event.id)?.terminalOutput(event));
 refreshDevices().catch(error => toast(error.message, true));

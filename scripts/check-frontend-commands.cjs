@@ -11,7 +11,8 @@
 //   2. the event topics bridge.js allows equal the topics of Event::topic;
 //   3. every command transport-web.js sends is handled by the web router or the service.
 // "Handled by the service" means: the command starts with a prefix Service::dispatch routes to a module and the
-// command's quoted name occurs in that module, or it is one of the exact arms of Service::dispatch. The parsers
+// command's quoted name is a match-arm pattern ("name" followed by `=>` or `|`, or `command == "name"`) in that module's code outside
+// comments and `#[cfg(test)]` items, or it is one of the exact arms of Service::dispatch. The parsers
 // rely on the formatting `cargo fmt` enforces and fail loudly if a source is reshaped.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -62,10 +63,51 @@ function serviceRoutes() {
   const exact = new Set([...tail.matchAll(/^ {12}"([a-z][a-z-]*)"\s*=>/gm)].map(match => match[1]));
   return { prefixes, exact };
 }
+// Rust source with comments blanked and every `#[cfg(test)]` / `#[cfg(all(test, ..))]` item cut out (to the end of
+// its braces, or of its line for an item without a body). String and char literals are skipped over, not altered.
+function productionCode(source) {
+  let out = '', i = 0;
+  while (i < source.length) {
+    const c = source[i], next = source[i + 1];
+    if (c === '/' && next === '/') { while (i < source.length && source[i] !== '\n') i++; continue; }
+    if (c === '/' && next === '*') {
+      let depth = 1; i += 2;
+      while (i < source.length && depth > 0) {
+        if (source[i] === '/' && source[i + 1] === '*') { depth++; i += 2; }
+        else if (source[i] === '*' && source[i + 1] === '/') { depth--; i += 2; }
+        else i++;
+      }
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < source.length && source[j] !== '"') j += source[j] === '\\' ? 2 : 1;
+      out += source.slice(i, j + 1); i = j + 1; continue;
+    }
+    if (c === "'") { // a char literal such as '"'; a lifetime has no closing quote and falls through
+      const literal = /^'(?:\\.[^']*|[^\\'])'/.exec(source.slice(i, i + 12));
+      if (literal) { out += literal[0]; i += literal[0].length; continue; }
+    }
+    out += c; i++;
+  }
+  for (;;) {
+    const attribute = /#\[cfg\((?:all\()?test\b[^\]]*\]/.exec(out);
+    if (!attribute) return out;
+    let j = attribute.index + attribute[0].length, depth = 0, seen = false;
+    for (; j < out.length; j++) {
+      if (out[j] === '"') { j++; while (j < out.length && out[j] !== '"') j += out[j] === '\\' ? 2 : 1; continue; }
+      if (out[j] === '{') { depth++; seen = true; }
+      else if (out[j] === '}') { depth--; if (seen && depth === 0) { j++; break; } }
+      else if (out[j] === ';' && !seen) { j++; break; }
+    }
+    out = out.slice(0, attribute.index) + out.slice(j);
+  }
+}
 function handledByService(command, routes) {
   if (routes.exact.has(command)) return true;
   const route = routes.prefixes.find(entry => command.startsWith(entry.prefix)); // first match, as in the source
-  return Boolean(route) && read(route.file).includes(`"${command}"`);
+  if (!route) return false;
+  return new RegExp(`"${command}"\\s*(?:=>|\\|)|command\\s*==\\s*"${command}"`).test(productionCode(read(route.file)));
 }
 
 // A router's `match command {` arms: exact names (the quoted names before `=>`, joined by `|`, possibly over
