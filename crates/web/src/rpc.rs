@@ -1,4 +1,4 @@
-//! The web router (`.scratch/web/protocol.md` section 5): web-only commands
+//! The web router (see `docs/web.md`): web-only commands
 //! here, every shared command in [`Service::dispatch`]. Runs on the blocking pool.
 use crate::{
     page::ConnId,

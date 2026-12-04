@@ -29,7 +29,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -129,7 +129,9 @@ pub struct Service {
     pub(crate) app_state: Mutex<shell_projection_core::app_state::AppStateStore>,
     pub(crate) flushing_exit: AtomicBool,
     pub(crate) custom_apps: Mutex<shell_projection_core::custom_apps::CustomAppStore>,
-    pub(crate) custom_execution: Mutex<()>,
+    /// Commands hold it shared, `custom-save`/`custom-remove` exclusively: a
+    /// definition is not replaced or removed while a command of it runs.
+    pub(crate) custom_execution: RwLock<()>,
     pub(crate) custom_dirty: AtomicBool,
     pub(crate) custom_local: Arc<LocalTransport>,
     pub(crate) custom_local_writes: Mutex<()>,
@@ -229,7 +231,7 @@ impl Service {
             custom_apps: Mutex::new(shell_projection_core::custom_apps::CustomAppStore::new(
                 &directory,
             )),
-            custom_execution: Mutex::new(()),
+            custom_execution: RwLock::new(()),
             custom_dirty: AtomicBool::new(false),
             custom_local: Arc::new(LocalTransport::new(silent_events())),
             custom_local_writes: Mutex::new(()),
@@ -412,6 +414,9 @@ impl Service {
         file_jobs::cancel_all(self);
         self.custom_local.disconnect();
         let _ = devices::disconnect_all(self);
+        // The sessions (the console log's producers) are closed: write what is
+        // queued before the process ends.
+        self.console_log.shutdown(std::time::Duration::from_secs(3));
     }
     /// Forget the editing state reported by a renderer that went away (web only).
     pub fn clear_page_state(&self) {
@@ -744,6 +749,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fixture.events(), vec![("custom-changed", Value::Null)]);
+    }
+
+    #[test]
+    fn shutdown_leaves_the_queued_console_log_on_disk() {
+        let fixture = Fixture::new("shutdown-log");
+        let id = "profile-00aa";
+        let chunk = "x".repeat(4000);
+        for _ in 0..900 {
+            fixture
+                .service
+                .console_log
+                .append(id, &format!("{chunk}\n"));
+        }
+        fixture.service.console_log.append(id, "the last line\n");
+        fixture.service.shutdown();
+        // Read at once, without `sync`: shutdown itself must have drained.
+        let text = std::fs::read_to_string(
+            fixture
+                .directory
+                .join("serial-logs")
+                .join(format!("{id}.log")),
+        )
+        .unwrap_or_default();
+        assert!(
+            text.contains("the last line"),
+            "{} bytes written",
+            text.len()
+        );
     }
 
     #[test]

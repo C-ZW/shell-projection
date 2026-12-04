@@ -34,13 +34,16 @@ pub fn web_url(input: &str) -> Result<Url> {
     }
     Ok(url)
 }
+/// The hosts of the app's own origins (Tauri's asset and IPC origins on
+/// Windows/Linux, the `htmlapp:` scheme's): a web app never opens them.
+const OWN_HOSTS: [&str; 3] = ["tauri.localhost", "ipc.localhost", "htmlapp.localhost"];
 pub fn allowed_navigation(url: &Url) -> bool {
+    // A trailing dot names the same host.
+    let host = url.host_str().map(|host| host.trim_end_matches('.'));
     matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
+        && host.is_some_and(|host| !host.is_empty() && !OWN_HOSTS.contains(&host))
         && url.username().is_empty()
         && url.password().is_none()
-        && url.host_str() != Some("tauri.localhost")
-        && url.host_str() != Some("ipc.localhost")
 }
 pub struct WebAppStore {
     path: PathBuf,

@@ -1,6 +1,6 @@
 //! The server: front-end lock, loopback listener, shared state, and the exit
-//! sequence (`.scratch/web/decisions.md`: flush handshake with a 2 s limit,
-//! `shutdown` message, sessions closed as the desktop's exit does, exit 0).
+//! sequence (flush handshake with a 2 s limit, `shutdown` message, sessions
+//! closed as the desktop's exit does, exit 0). See `docs/web.md`.
 use crate::{
     auth::{CapabilityStore, FailureLog, Loopback, Token},
     http,
@@ -18,7 +18,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
     },
     task::Poll,
     time::Duration,
@@ -46,6 +46,10 @@ pub struct Limits {
     pub close_grace: Duration,
     /// Request headers must arrive within this.
     pub header_timeout: Duration,
+    /// HTTP connections served at once, checked at accept time before any
+    /// authentication; one more is closed at once. An upgraded WebSocket
+    /// leaves this budget and is bounded by `page::MAX_WAITING_SOCKETS`.
+    pub max_connections: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -58,6 +62,7 @@ impl Default for Limits {
             queue_cap: 64 * 1024 * 1024,
             close_grace: Duration::from_secs(1),
             header_timeout: Duration::from_secs(5),
+            max_connections: 128,
         }
     }
 }
@@ -309,6 +314,7 @@ impl Server {
 }
 
 async fn accept_loop(shared: Arc<Shared>, listener: TcpListener, stop: Arc<Notify>) {
+    let open = Arc::new(AtomicUsize::new(0));
     loop {
         let accepted = match select2(listener.accept(), stop.notified()).await {
             Either::Left(accepted) => accepted,
@@ -319,8 +325,35 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener, stop: Arc<Notif
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
+        // Before any request is read: a local process that opens sockets
+        // without finishing a request cannot take every descriptor.
+        let Some(slot) = ConnectionSlot::take(&open, shared.limits.max_connections) else {
+            drop(stream);
+            continue;
+        };
         let _ = stream.set_nodelay(true);
-        tokio::spawn(http::serve_connection(shared.clone(), stream));
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            http::serve_connection(shared, stream).await;
+            drop(slot);
+        });
+    }
+}
+
+/// One unit of the connection budget, released when dropped.
+struct ConnectionSlot(Arc<AtomicUsize>);
+impl ConnectionSlot {
+    fn take(open: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        open.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Self(open.clone()))
+    }
+}
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -332,9 +365,9 @@ async fn exit_sequence(shared: &Arc<Shared>) {
         let wait = select2(shared.exit.wait_finished(), shared.exit.wait_requests(2));
         let _ = tokio::time::timeout(shared.limits.flush_timeout, wait).await;
     }
-    if !shared.exit.finished.load(Ordering::SeqCst) {
-        service.mark_closing();
-    }
+    // Every path closes the service to new connections: a page that reported
+    // a failed flush also ends here, without `finish_exit` having done it.
+    service.mark_closing();
     let shutdown = crate::page::frame(&serde_json::json!({"type":"shutdown"}));
     for (conn, authenticated) in shared.page.begin_shutdown() {
         if authenticated {

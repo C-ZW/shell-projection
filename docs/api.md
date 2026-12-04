@@ -19,7 +19,7 @@ The desktop maps common core error messages to English at the UI boundary (`src/
 }
 ```
 
-Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection. Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. The desktop's older unversioned request shape remains available for compatibility, but new clients must use v1.
+Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection. Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. A request without `apiVersion` is rejected; there is no unversioned shape.
 
 A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the strategy resolved for each operation when the target was probed, and connection restrictions:
 

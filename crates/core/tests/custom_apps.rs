@@ -242,3 +242,42 @@ fn native_write_then_read_uses_real_file_and_preserves_payload() {
         parameters["text"]
     );
 }
+
+#[test]
+fn shell_scripts_may_not_embed_placeholders_however_the_shell_is_reached() {
+    let with = |program: &str, args: &[&str]| {
+        let mut def = definition();
+        let binding = def.implementation.read.get_mut("read").unwrap();
+        binding.program = program.into();
+        binding.args = args.iter().map(|a| a.to_string()).collect();
+        def.validate()
+    };
+    // Refused: the script embeds a placeholder.
+    for (program, args) in [
+        ("sh", &["-c", "echo {{text}}"][..]),
+        ("bash", &["-ec", "echo {{text}}"]),
+        ("/bin/dash", &["-x", "-c", "echo {{text}}"]),
+        ("ash", &["-c", "echo {{text}}"]),
+        ("busybox", &["sh", "-c", "echo {{text}}"]),
+        ("busybox", &["ash", "-c", "echo {{text}}"]),
+        ("sh", &["-c", "--", "echo {{text}}"]),
+        ("sh", &["-c", "-e", "echo {{text}}"]),
+        ("sh", &["-c", "-o", "pipefail", "echo {{text}}"]),
+        ("env", &["sh", "-c", "echo {{text}}"]),
+        ("env", &["-i", "A=1", "bash", "-c", "echo {{text}}"]),
+        ("nice", &["-n", "5", "env", "sh", "-c", "echo {{text}}"]),
+        ("sh", &["-c", "{{text}}"]),
+    ] {
+        assert!(with(program, args).is_err(), "{program} {args:?}");
+    }
+    // Allowed: the script is fixed, values arrive as positional parameters.
+    for (program, args) in [
+        ("sh", &["-c", "echo \"$1\"", "app", "{{text}}"][..]),
+        ("busybox", &["sh", "-c", "echo \"$1\"", "app", "{{text}}"]),
+        ("env", &["sh", "-c", "echo \"$1\"", "app", "{{text}}"]),
+        ("sh", &["./script.sh", "{{text}}"]),
+        ("printf", &["%s", "{{text}}"]),
+    ] {
+        assert!(with(program, args).is_ok(), "{program} {args:?}");
+    }
+}

@@ -266,13 +266,8 @@ impl AppDefinition {
             {
                 return Err("program 需為命令名稱或路徑；Shell 腳本請使用 sh 與 -c 參數".into());
             }
-            let executable = binding.program.rsplit('/').next().unwrap_or("");
-            if ["sh", "bash", "dash", "zsh", "ksh"].contains(&executable) {
-                for pair in binding.args.windows(2) {
-                    if pair[0].starts_with('-') && pair[0].contains('c') && pair[1].contains("{{") {
-                        return Err("Shell 程式碼不可插入表單值；請透過位置參數 $1、$2 傳入".into());
-                    }
-                }
+            if shell_script_embeds_placeholder(&binding.program, &binding.args) {
+                return Err("Shell 程式碼不可插入表單值；請透過位置參數 $1、$2 傳入".into());
             }
             if binding.args.len() > 64 || !(1..=60).contains(&binding.timeout_seconds) {
                 return Err("命令參數或逾時設定無效".into());
@@ -333,6 +328,51 @@ impl AppDefinition {
         }
         Ok(output)
     }
+}
+const SHELLS: [&str; 10] = [
+    "sh", "bash", "dash", "zsh", "ksh", "ash", "mksh", "fish", "csh", "tcsh",
+];
+fn basename(text: &str) -> &str {
+    text.rsplit('/').next().unwrap_or("")
+}
+/// A guard for a trusted author, not a sandbox. True when a shell is named by
+/// the program or by any argument (so `busybox sh`, `busybox ash`, `env sh`,
+/// `nice env bash` are all reached) and, after that name, a `-c`-style flag
+/// (`-c`, `-ec`, `-lc`; option words and `--` may sit before it) is followed by
+/// the script (the first word after it that is not an option, `-o NAME`
+/// included) and the script contains a `{{placeholder}}`. Words after the
+/// script are positional parameters and may use placeholders.
+fn shell_script_embeds_placeholder(program: &str, args: &[String]) -> bool {
+    let words: Vec<&str> = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    for (at, word) in words.iter().enumerate() {
+        if !SHELLS.contains(&basename(word)) {
+            continue;
+        }
+        let mut rest = words[at + 1..].iter();
+        let mut flagged = false;
+        while let Some(word) = rest.next() {
+            let option = word.starts_with('-') || word.starts_with('+');
+            if !flagged {
+                if word.starts_with('-') && !word.starts_with("--") && word.contains('c') {
+                    flagged = true;
+                } else if !option {
+                    break; // a script file: the later words are its arguments
+                } else if matches!(*word, "-o" | "+o") {
+                    rest.next();
+                }
+            } else if matches!(*word, "-o" | "+o") {
+                rest.next();
+            } else if !option {
+                if word.contains("{{") {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
 }
 fn validate_number(input: &Input, text: &str) -> Result<()> {
     let value: i64 = text
