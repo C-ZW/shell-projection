@@ -234,6 +234,7 @@ const errorI18nExact = new Map([
   ['編輯狀態無效', 'Invalid editor state.'],
   ['label 輸入無效', 'Invalid device label.'],
   ['label 不可包含控制字元', 'Device labels cannot contain control characters.'],
+  ['此分頁不是目前的控制分頁', 'This tab is not the tab that controls Shell Projection.'],
 ]);
 const errorI18nFallback = {
   CONFLICT: 'The underlying data has changed. Read it again and resolve the conflict before retrying.',
@@ -268,6 +269,7 @@ const errorI18nPatterns = [
   [/^最多可加入 (\d+) 個網頁應用$/, (_, count) => `At most ${count} web apps can be added.`],
   [/^最多 (\d+) 個自訂 App$/, (_, count) => `At most ${count} custom apps can be installed.`],
   [/^無法啟動預設文字編輯器：([\s\S]*)$/, (_, detail) => `Could not launch the default text editor: ${detail}`],
+  [/^無法讀取資料夾：([\s\S]*)$/, (_, detail) => `Could not read the folder: ${detail}`],
   [/^([A-Za-z][A-Za-z0-9_]*) 輸入無效$/, (_, field) => `Invalid input for ${field}.`],
   [/^([A-Za-z][A-Za-z0-9_]*) 數值無效$/, (_, field) => `Invalid numeric value for ${field}.`],
   [/^([A-Za-z][A-Za-z0-9_]*) 無效$/, (_, field) => `Invalid ${field}.`],
@@ -277,7 +279,7 @@ const errorI18nPatterns = [
 const errorI18nEnglishPrefixes = [
   ...errorI18nExact.values(), ...Object.values(errorI18nFallback),
   'Symbolic links and special files cannot be transferred:',
-  'Could not launch the default text editor:', 'This device does not support ',
+  'Could not launch the default text editor:', 'Could not read the folder:', 'This device does not support ',
   'Transfer cleanup failed.', 'Invalid input for ', 'Invalid numeric value for ',
   'The device lacks the required tool ', 'The device has no grep; content search runs on the PC',
   'Cannot write to the device staging folder', 'The serial lock folder is not private:',

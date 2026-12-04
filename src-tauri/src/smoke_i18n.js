@@ -11,7 +11,7 @@
   const filename = '中文.txt';
   const content = '檔案 儲存 連接\n中文內容：mode=原始\n';
   const path = `${window.__smokeRoot}/${filename}`;
-  const report = result => window.__TAURI__.core.invoke('smoke_report', {result});
+  const report = result => window.__smokeReport(result);
   const savedSession = () => JSON.parse(localStorage.getItem(sessionKey));
   const rememberSession = entry => localStorage.setItem(sessionKey, JSON.stringify({id:entry.profile.id,generation:entry.generation}));
   const settings = () => { click('#system-menu-button'); click('#system-menu [data-view="settings"]'); };

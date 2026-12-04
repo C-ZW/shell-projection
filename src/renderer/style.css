@@ -102,3 +102,28 @@ dialog form > select { display: block; width: 100%; margin: 18px 0; }
 .history-diff .diff-del { background: #f6dcd8; }
 .history-diff .diff-hunk { color: #3f6d85; background: #e4eef4; }
 .history-diff .diff-head { font-weight: 600; }
+/* Web front end (transport-web.js sets data-frontend="web" and the capability flags from the server's hello). */
+[data-frontend="web"] #menu-desktop kbd { display: none; }
+[data-frontend="web"][data-local-tools="false"] #advanced-settings { display: none; }
+[data-frontend="web"][data-external-editor="false"] [data-needs="external-editor"] { display: none; }
+[data-frontend="web"][data-reveal-in-finder="false"] [data-needs="reveal-in-finder"] { display: none; }
+.web-banner { position: fixed; z-index: 45000; top: 42px; left: 50%; transform: translateX(-50%); max-width: min(620px, calc(100vw - 40px)); padding: 10px 18px; border-radius: 9px; border: 1px solid #e8c7bb; background: #fff5eff5; color: #8c544a; box-shadow: 0 8px 25px #16354233; font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
+.web-banner.stopped { border-color: #d9b0a6; background: #fbe9e3f8; color: #7a3d31; font-weight: 600; }
+.web-overlay { width: 460px; }
+.web-overlay::backdrop { background: #17364ccc; }
+.web-prompt-message { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.web-path-chooser { width: min(640px, calc(100vw - 40px)); }
+.web-path-chooser form { display: flex; flex-direction: column; gap: 10px; }
+.web-path-chooser h2 { margin-bottom: 2px; }
+.web-path-bar { display: flex; gap: 6px; align-items: center; }
+.web-path-bar input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.web-path-list { height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: #fff; padding: 4px; }
+.web-path-entry { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; border-radius: 4px; background: transparent; padding: 5px 8px; text-align: left; overflow-wrap: anywhere; }
+.web-path-entry:hover { background: #edf4f8; }
+.web-path-entry.selected { background: #dcebf4; }
+.web-path-entry.disabled { color: var(--muted); cursor: default; }
+.web-path-entry .web-path-kind { flex-shrink: 0; width: 1.4em; text-align: center; color: var(--muted); }
+.web-path-options { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+.web-path-chooser label.web-path-hidden { flex-direction: row; align-items: center; margin: 0; gap: 6px; }
+.web-path-chooser label.web-path-name { margin: 0; }
+[data-frontend="web"] .web-path-chooser label.web-path-hidden input { width: auto; }

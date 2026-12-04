@@ -50,11 +50,13 @@ async function createHtmlApp(id) {
   if (runtime && !runtime.disposed) { windows.open(`html-${id}`); return runtime; }
   if (runtime) { windows.unregister(`html-${id}`); htmlApps.running.delete(id); }
   const entry = await htmlCatalog('app_get', {id});
+  // Obtained before any DOM or listener exists: from here to htmlApps.running.set, only the existing awaits remain.
+  const channel = crypto.randomUUID(), documentUrl = await api.htmlAppUrl(entry.id, channel);
   const node = element('section', undefined, 'app-window'); node.id = `view-html-${id}`; node.hidden = true;
   const content = element('div', undefined, 'window-content html-content'); node.append(content); $('#window-layer').append(node);
   const toolbar = element('div', undefined, 'html-toolbar'); content.append(toolbar);
   const status = element('span', t("選擇並連接資料來源", "Select and connect data sources")); toolbar.append(status);
-  runtime = {entry, node, status, channel:crypto.randomUUID(), disposed:false, pending:0, dispose() {
+  runtime = {entry, node, status, channel, disposed:false, pending:0, dispose() {
     if (this.disposed) return; this.disposed = true; this.port?.close(); this.frame?.remove(); removeEventListener('message', this.listener);
   }};
   try {
@@ -92,7 +94,7 @@ async function createHtmlApp(id) {
       runtime.port = event.ports[0]; runtime.port.onmessage = request;
     };
     addEventListener('message', runtime.listener);
-    frame.src = `${window.__TAURI__.core.convertFileSrc(entry.id, 'htmlapp')}?${runtime.channel}`;
+    frame.src = documentUrl;
     content.append(frame); htmlApps.running.set(id, runtime);
     windows.register(`html-${id}`, entry.definition.name, 'launcher', node);
     const registered = windows.windows.get(`html-${id}`);
