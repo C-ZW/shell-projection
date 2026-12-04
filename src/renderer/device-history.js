@@ -116,21 +116,11 @@ DeviceApp.prototype.historyStatus = function(tool, text) { const status = this.t
 // Fatal errors use the shared error display; status text keeps the last message visible.
 DeviceApp.prototype.historyFail = function(tool, error) { this.historyStatus(tool, error.message); toast(`${this.entry.profile.label}: ${error.message}`, true); };
 
-const historyBaseCreate = DeviceApp.prototype.create;
-DeviceApp.prototype.create = function(view) {
-  const tool = historyBaseCreate.call(this, view);
-  if (view === 'history' || view === 'snapshots') tool.body.insertBefore(view === 'history' ? this.buildHistory() : this.buildSnapshots(), tool.status);
-  return tool;
+// Called from DeviceApp.open and DeviceApp.update (device-apps.js).
+DeviceApp.prototype.historyOpened = function() {
+  if (!this.historyUi.loaded) { this.historyUi.loaded = true; this.historyLoadFiles(); }
 };
-const historyBaseOpen = DeviceApp.prototype.open;
-DeviceApp.prototype.open = function(view) {
-  historyBaseOpen.call(this, view);
-  if (view === 'history' && !this.historyUi.loaded) { this.historyUi.loaded = true; this.historyLoadFiles(); }
-  if (view === 'snapshots') this.snapshotsOpened();
-};
-const historyBaseUpdate = DeviceApp.prototype.update;
-DeviceApp.prototype.update = function(entry) {
-  historyBaseUpdate.call(this, entry);
+DeviceApp.prototype.updateHistory = function(entry) {
   // A comparison belongs to the connection it was made on (a serial profile can reach another
   // board after a reconnect or a return to the console); restoring needs a fresh one.
   const snapshots = this.snapshotsUi;
@@ -339,25 +329,21 @@ DeviceApp.prototype.historyReloadDocument = async function(path, outcome, genera
   this.historyStatus('editor', t("已從歷史版本還原並重新讀取","Restored from history and reloaded"));
 };
 
-// Editor: a History control for the open file.
-const historyBaseBuildEditor = DeviceApp.prototype.buildEditor;
-DeviceApp.prototype.buildEditor = function(body) {
-  historyBaseBuildEditor.call(this, body);
+// Editor: a History control for the open file, added to the editor's tools toolbar.
+DeviceApp.prototype.buildEditorHistory = function() {
   this.historyButton = button(t("歷史版本","History"), () => {
     if (!this.file) return toast(t("先開啟檔案","Open a file first."));
     this.openHistory(this.file.path);
   });
-  (body.querySelector('.file-tools') || body).append(this.historyButton);
+  this.editorActions.append(this.historyButton);
 };
-// File manager: a History control for the selected file, or for every file with history.
-const historyBaseBuildFiles = DeviceApp.prototype.buildFiles;
-DeviceApp.prototype.buildFiles = function(body) {
-  historyBaseBuildFiles.call(this, body);
+// File manager: a History control for the selected file, or for every file with history, added to the file tools toolbar.
+DeviceApp.prototype.buildFilesHistory = function() {
   const open = () => {
     const selected = [...this.selection], entry = selected.length === 1 ? this.listing?.entries.find(item => item.path === selected[0]) : null;
     this.openHistory(entry?.type === 'file' ? entry.path : undefined);
   };
-  (body.querySelector('.file-tools') || body).append(button(t("歷史版本","History"), open));
+  this.fileActions.append(button(t("歷史版本","History"), open));
 };
 
 // ---------- snapshots window ----------

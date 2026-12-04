@@ -1,6 +1,10 @@
 'use strict';
 // Device windows retain their own profile and generation; focus never routes IPC.
 const deviceApps = { entries: [], runtimes: new Map(), selected: null, revision: 0, dirtyWrites: new Set() };
+// DeviceApp is completed by device-files.js and device-history.js. Until every renderer script has run
+// (DOMContentLoaded follows the last parser-blocking script), the device list is not loaded, so no
+// shortcut exists and no device runtime can be created from a half-defined DeviceApp.
+if (document.readyState === 'loading') deviceApps.starting = new Promise(resolve => document.addEventListener('DOMContentLoaded', () => { deviceApps.starting = null; resolve(); }, { once: true }));
 function deviceLocation(profile) {
   if (profile.type === 'local') return { kind: t("本機","Local"), address: t("這台 Mac","This Mac"), local: true };
   if (profile.type === 'ssh') return { kind: t("遠端 · SSH","Remote · SSH"), address: `${profile.username}@${profile.host}:${profile.port || 22}`, local: false };
@@ -42,6 +46,7 @@ function renderDevices() {
   }
 }
 async function refreshDevices() {
+  if (deviceApps.starting) await deviceApps.starting;
   const revision = ++deviceApps.revision, entries = await api['device-list']();
   if (revision !== deviceApps.revision) return;
   deviceApps.entries = entries;
@@ -79,7 +84,6 @@ class DeviceApp {
     this.tools = new Map(); this.file = null; this.editorText = null; this.pending = new Set(); this.listSequence = 0;
   }
   get online() { return this.entry.state === 'connected'; }
-  dirty() { return Boolean(this.file && this.editorText && this.editorText.value !== this.file.content); }
   update(entry) {
     const changed = entry.generation !== this.entry.generation || entry.state !== this.entry.state;
     this.entry = entry;
@@ -92,6 +96,7 @@ class DeviceApp {
     }
     this.updateTerminalLogin();
     this.updateEditor();
+    this.updateHistory(entry);
   }
   rpc(command, payload, generation = this.entry.generation) {
     return api['device-request']({ apiVersion: 1, session: { id: this.id, generation }, operation: deviceOperationNames[command] || command, input: payload ?? null });
@@ -149,6 +154,8 @@ class DeviceApp {
     if (view === 'launcher') this.buildLauncher(body);
     if (view === 'processes') this.buildProcesses(body);
     if (view === 'terminal') this.buildTerminal(body);
+    if (view === 'history') body.append(this.buildHistory());
+    if (view === 'snapshots') body.append(this.buildSnapshots());
     body.append(status); return result;
   }
   open(view) {
@@ -156,6 +163,8 @@ class DeviceApp {
     const tool = this.tools.get(view) || this.create(view); windows.open(tool.id);
     if (view === 'files' && !this.listing && this.online) this.loadFiles(this.entry.info.home);
     if (view === 'terminal') requestAnimationFrame(() => this.fit?.fit());
+    if (view === 'history') this.historyOpened();
+    if (view === 'snapshots') this.snapshotsOpened();
   }
   async disconnect() {
     const generation = this.entry.generation;
@@ -169,53 +178,19 @@ class DeviceApp {
     this.open('terminal');
     await this.task('terminal', async rpc => { await rpc('serial-probe', false); await refreshDevices(); this.fit?.fit(); });
   }
+  // Each step lives in the file that owns that feature; the order here is the order they run.
   buildFiles(body) {
-    const bar = element('form', undefined, 'pathbar'); this.path = element('input'); this.path.setAttribute('aria-label', t("裝置目錄","Device folder")); this.path.value = this.entry.info?.home || '/';
-    bar.append(button('↑', () => this.loadFiles(parent(this.path.value))), this.path, button(t("前往","Go"), () => this.loadFiles(this.path.value)), button('↻', () => this.loadFiles(this.path.value)), button(t("新增資料夾","New Folder"), () => this.task('files', async rpc => {
-      const path = this.path.value, name = await ask(t("新增資料夾","New Folder"), this.entry.profile.label, { input: '', confirm: t("建立","Create") });
-      if (!name) return; if (name.includes('/') || ['.', '..'].includes(name)) throw new Error(t("資料夾名稱無效","Invalid folder name"));
-      await rpc('mkdir', join(path, name)); await this.loadFiles(path);
-    })));
-    bar.onsubmit = event => { event.preventDefault(); this.loadFiles(this.path.value); };
-    this.files = element('div', t("連線後即可瀏覽檔案。","Connect to browse files."), 'file-list device-files'); body.append(bar, this.files);
-  }
-  async loadFiles(path) {
-    if (!this.online || !this.files) return;
-    const generation = this.entry.generation, sequence = ++this.listSequence;
-    try {
-      const listing = await this.rpc('list', path, generation);
-      if (generation !== this.entry.generation || sequence !== this.listSequence) return;
-      this.listing = listing; this.path.value = listing.path; this.files.replaceChildren();
-      for (const entry of listing.entries) {
-        const row = element('div', undefined, 'device-file-row'); row.dataset.path = entry.path;
-        const label = button(`${icon(entry.type)}  ${entry.name}`, () => { for (const item of this.files.children) item.classList.toggle('selected', item === row); }, 'device-file-name');
-        label.ondblclick = () => this.openEntry(entry); label.onkeydown = event => { if (event.key === 'Enter') this.openEntry(entry); };
-        row.append(label, button(t("開啟","Open"), () => this.openEntry(entry)));
-        if (entry.type === 'file') row.append(button(t("下載","Download"), () => this.task('files', rpc => rpc('download', entry.path))));
-        row.append(button(t("改名","Rename"), () => this.task('files', async rpc => {
-          const name = await ask(t("重新命名","Rename"), `${this.entry.profile.label} · ${entry.path}`, { input: entry.name }); if (!name || name === entry.name) return;
-          if (name.includes('/') || ['.', '..'].includes(name)) throw new Error(t("名稱無效","Invalid name"));
-          await rpc('rename', { from: entry.path, to: join(listing.path, name) }); await this.loadFiles(listing.path);
-        })), button(t("刪除","Delete"), () => this.task('files', async rpc => {
-          if (!await ask(t("刪除項目？","Delete this item?"), `${this.entry.profile.label} · ${entry.path}`, { danger: true, confirm: t("刪除","Delete") })) return;
-          await rpc('remove', { path: entry.path, directory: entry.type === 'directory' }); await this.loadFiles(listing.path);
-        }))); this.files.append(row);
-      }
-      if (!listing.entries.length) this.files.append(element('p', t("空目錄","Empty folder")));
-      this.tools.get('files').status.textContent = t("{count} 個項目 · {time}","{count} items · {time}",{count:listing.entries.length,time:date(listing.fetchedAt)});
-    } catch (error) { if (sequence === this.listSequence) this.tools.get('files').status.textContent = error.message; }
-  }
-  openEntry(entry) {
-    if (entry.type === 'directory') return this.loadFiles(entry.path);
-    this.open('editor');
-    return this.task('editor', async (rpc, generation) => {
-      if (this.dirty() && !await ask(t("放棄未儲存的變更？","Discard unsaved changes?"), this.entry.profile.label, { danger: true, confirm: t("放棄變更","Discard Changes") })) return;
-      const file = await rpc('read', entry.path); if (generation !== this.entry.generation) return;
-      this.file = file; this.editorText.value = file.content; this.editorText.disabled = false; this.updateEditor();
-      this.tools.get('editor').status.textContent = t("已讀取裝置內容","Device content loaded");
-    });
+    this.buildFilesBrowser(body); // device-files.js
+    this.buildFilesContextMenu(); // device-files.js
+    this.buildFilesHistory(); // device-history.js
   }
   buildEditor(body) {
+    this.initEditorDocuments(); // device-files.js: before the base, whose last step calls updateEditor
+    this.buildEditorBase(body);
+    this.buildEditorTabs(body); // device-files.js
+    this.buildEditorHistory(); // device-history.js
+  }
+  buildEditorBase(body) {
     const bar = element('div', undefined, 'app-toolbar');
     this.save = button(t("儲存","Save"), () => this.task('editor', async (rpc, generation) => {
       if (!this.file) return; const content = this.editorText.value;
@@ -223,7 +198,7 @@ class DeviceApp {
       if (generation !== this.entry.generation) return;
       this.file = saved; this.tools.get('editor').status.textContent = t("已寫入並驗證","Saved and verified");
     }), 'primary');
-    bar.append(this.save, button(t("重新讀取","Reload"), () => { if (this.file) this.openEntry({ path: this.file.path, type: 'file' }); }));
+    bar.append(this.save, button(t("重新讀取","Reload"), () => this.reloadEditorFile())); // device-files.js
     this.editorPath = element('div', t("從這台裝置的檔案管理器開啟文字檔。","Open a text file from this device’s file manager."), 'editor-head');
     this.editorText = element('textarea', undefined, 'editor'); this.editorText.disabled = true; this.editorText.spellcheck = false; this.editorText.setAttribute('aria-label', t("裝置文字檔內容","Device text file contents"));
     this.editorText.addEventListener('input', () => this.updateEditor());
@@ -234,8 +209,8 @@ class DeviceApp {
     if (!this.editorText) return;
     const changed = this.dirty();
     if (changed !== this.lastDirty) { this.lastDirty = changed; trackDeviceDirty(this.editorId, changed); }
-    this.save.disabled = !this.online || !this.entry.info?.writable || !changed || this.pending.has('editor');
     this.editorPath.textContent = `${this.file?.path || t("尚未開啟檔案","No file open")}${changed ? t(" · 尚未儲存"," · Unsaved") : ''}`;
+    this.updateEditorDocuments(); // device-files.js: Save button and tabs
   }
   buildLauncher(body) {
     const form = element('form', undefined, 'command-form');
