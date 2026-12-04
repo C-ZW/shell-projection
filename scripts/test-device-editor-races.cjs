@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { rendererMap } = require('./operation-names.cjs');
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function until(test, label, rounds = 400) {
@@ -103,7 +104,7 @@ function load({ loading = false } = {}) {
     Option: class extends FakeElement { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
     Event: class { constructor(type) { this.type = type; } },
     names: { files: 'Files', editor: 'Editor', launcher: 'Run', processes: 'Processes', terminal: 'Terminal' },
-    windows: windowsStub, state: { connected: false }, deviceOperationNames: {},
+    windows: windowsStub, state: { connected: false }, deviceOperationNames: rendererMap(),
     bytes: value => `${value} B`, date: value => String(value), join: (dir, name) => `${dir === '/' ? '' : dir}/${name}`,
     parent: value => value.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/', icon: () => '', drawIcon() {}, drawFileIcon() {},
     displayFileType: type => type, closeMenus() {}, showMenu() {}, openConnect() {}, desktopAction() {}, showView() {},
@@ -139,7 +140,7 @@ function setup() {
   };
   h.open = async (file, content) => {
     const opening = runtime.openEntry({ path: file, name: file.split('/').pop(), type: 'file' }, 'editor');
-    (await h.request('read', `open ${file}`)).resolve({ path: file, content, version: `v-${content}` });
+    (await h.request('files.read', `open ${file}`)).resolve({ path: file, content, version: `v-${content}` });
     await opening;
     assert.equal(runtime.currentDocument, file);
   };
@@ -174,7 +175,7 @@ const tests = {
     assert.equal(r.historyButton, r.editorActions.children.at(-1));
     await h.open('/a.txt', 'one\n');
     editor.children[1].children[1].click();
-    (await h.request('read', 'reload rereads the file')).resolve({ path: '/a.txt', content: 'two\n', version: 'v-two' });
+    (await h.request('files.read', 'reload rereads the file')).resolve({ path: '/a.txt', content: 'two\n', version: 'v-two' });
     for (let i = 0; i < 20; i++) await tick();
     assert.equal(r.editorText.value, 'two\n');
     assert.equal(r.tools.get('editor').status.textContent, '已重新讀取裝置內容');
@@ -183,6 +184,25 @@ const tests = {
     assert.equal(files.children[2], r.fileActions);
     assert.deepEqual(labels(r.fileActions).slice(-2), ['搜尋與篩選', '歷史版本']);
     assert.equal(typeof r.files.oncontextmenu, 'function');
+  },
+  // The aliases in bridge.js reach the backend as canonical names; a lost alias would send "save".
+  // (check-operation-names.cjs compares the same map with the Rust sources.)
+  async 'device requests carry the canonical operation names from bridge.js'() {
+    const h = setup(), r = h.runtime, map = rendererMap();
+    await h.open('/a.txt', 'one\n');
+    h.type('two\n');
+    r.save.click();
+    const write = await h.request('files.write', 'Save sends files.write');
+    assert.deepEqual(JSON.parse(JSON.stringify(write.input)), { path: '/a.txt', version: 'v-one\n', content: 'two\n' });
+    write.resolve({ path: '/a.txt', content: 'two\n', version: 'v-two' });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.equal(r.tools.get('editor').status.textContent, '已寫入並驗證');
+    for (const [alias, canonical] of Object.entries(map)) {
+      const sent = r.rpc(alias, null); sent.catch(() => {});
+      const request = h.backend.requests.at(-1);
+      assert.equal(request.operation, canonical, `rpc('${alias}') is sent as ${canonical}`);
+      request.done = true; request.resolve(null); await sent;
+    }
   },
   // A1: text typed while the restore confirmation is open is not overwritten.
   async 'history restore keeps text typed during the confirmation'() {
@@ -208,7 +228,7 @@ const tests = {
     const done = r.historyRestore();
     (await h.nextAsk('restore confirmation')).resolve(true);
     (await h.historyCall('history.restore')).resolve({ results: [{ path: '/a.txt', outcome: 'restored' }] });
-    const read = await h.request('read', 'reread after restore');
+    const read = await h.request('files.read', 'reread after restore');
     const typed = h.type('typed during reread\n');
     read.resolve({ path: '/a.txt', content: 'restored\n', version: 'v2' });
     await done;
@@ -228,7 +248,7 @@ const tests = {
     const done = r.historyRestore();
     (await h.nextAsk('restore confirmation')).resolve(true);
     (await h.historyCall('history.restore')).resolve({ results: [{ path: '/a.txt', outcome: 'restored' }] });
-    const read = await h.request('read', 'reread after restore');
+    const read = await h.request('files.read', 'reread after restore');
     r.switchDocument('/b.txt');
     read.resolve({ path: '/a.txt', content: 'A restored\n', version: 'v2' });
     await done;
@@ -246,7 +266,7 @@ const tests = {
     const done = r.historyRestore();
     (await h.nextAsk('restore confirmation')).resolve(true);
     (await h.historyCall('history.restore')).resolve({ results: [{ path: '/a.txt', outcome: 'restored' }] });
-    (await h.request('read', 'reread after restore')).reject(new Error('not text'));
+    (await h.request('files.read', 'reread after restore')).reject(new Error('not text'));
     await h.historyCall('history.files', 'history list refreshed after a failed reread');
     await done;
   },
@@ -268,7 +288,7 @@ const tests = {
     if (restore) {
       restore.resolve({ results: [{ path: '/s/a.txt', outcome: 'restored' }] });
       for (let i = 0; i < 20; i++) await tick();
-      const read = h.backend.requests.find(item => item.operation === 'read' && !item.done);
+      const read = h.backend.requests.find(item => item.operation === 'files.read' && !item.done);
       if (read) read.resolve({ path: '/s/a.txt', content: 'restored\n', version: 'v2' });
       for (let i = 0; i < 20; i++) await tick();
       const again = h.backend.history.find(item => item.operation === 'history.diff' && !item.done);
@@ -291,7 +311,7 @@ const tests = {
     const restore = await h.historyCall('history.restore');
     const typed = h.type('typed during restore\n');
     restore.resolve({ results: [{ path: '/s/a.txt', outcome: 'restored' }] });
-    const read = await h.request('read', 'snapshot reread');
+    const read = await h.request('files.read', 'snapshot reread');
     const typedLater = h.type('typed during reread\n');
     read.resolve({ path: '/s/a.txt', content: 'restored\n', version: 'v2' });
     (await h.historyCall('history.diff', 'comparison after restore')).resolve({ files: [], skipped: [], changed: [], removed: [], added: [] });
@@ -353,9 +373,9 @@ const tests = {
         if (ask) { ask.done = true; if (ask.title.includes('放棄')) discardAsked = true; ask.resolve(ask.title === '覆寫既有檔案？'); }
         for (const request of h.backend.requests.filter(item => !item.done)) {
           request.done = true;
-          if (request.operation === 'stat') request.resolve({ exists: true, type: 'file' });
-          else if (request.operation === 'read') request.resolve({ path: '/b.txt', content: 'B\n', version: 'v-B' });
-          else if (request.operation === 'save') { saved = true; request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' }); }
+          if (request.operation === 'files.stat') request.resolve({ exists: true, type: 'file' });
+          else if (request.operation === 'files.read') request.resolve({ path: '/b.txt', content: 'B\n', version: 'v-B' });
+          else if (request.operation === 'files.write') { saved = true; request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' }); }
         }
       }
       await done;
@@ -381,8 +401,8 @@ const tests = {
       if (ask) { ask.done = true; if (ask.title.includes('放棄')) discardAsked = true; ask.resolve(false); }
       for (const request of h.backend.requests.filter(item => !item.done)) {
         request.done = true;
-        if (request.operation === 'stat') request.resolve({ exists: false });
-        else if (request.operation === 'create') request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' });
+        if (request.operation === 'files.stat') request.resolve({ exists: false });
+        else if (request.operation === 'files.create') request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' });
       }
       if (discardAsked) break;
     }
@@ -412,14 +432,14 @@ const tests = {
     for (const name of ['a\x7fb', 'a\x15b', 'a\nb', 'a\x1b[2Jb']) {
       const before = h.backend.requests.length;
       const done = r.openEntry({ path: `/tmp/${name}`, name, type: 'file' }, 'terminal');
-      for (let i = 0; i < 20; i++) { await tick(); for (const request of h.backend.requests.filter(item => !item.done && item.operation === 'terminal-open')) { request.done = true; request.resolve(null); } }
-      assert.ok(!h.backend.requests.slice(before).some(item => item.operation === 'terminal-write'), `typed ${JSON.stringify(name)} into the terminal`);
+      for (let i = 0; i < 20; i++) { await tick(); for (const request of h.backend.requests.filter(item => !item.done && item.operation === 'terminal.open')) { request.done = true; request.resolve(null); } }
+      assert.ok(!h.backend.requests.slice(before).some(item => item.operation === 'terminal.write'), `typed ${JSON.stringify(name)} into the terminal`);
       for (const request of h.backend.requests.filter(item => !item.done)) { request.done = true; request.resolve(null); }
       await done;
     }
     const done = r.openEntry({ path: "/tmp/it's ok", name: "it's ok", type: 'file' }, 'terminal');
-    (await h.request('terminal-open')).resolve(null);
-    const write = await h.request('terminal-write');
+    (await h.request('terminal.open')).resolve(null);
+    const write = await h.request('terminal.write');
     assert.equal(write.input, "'/tmp/it'\\''s ok'");
     write.resolve(null); await done;
   },
