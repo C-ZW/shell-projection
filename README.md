@@ -11,7 +11,7 @@ This is a personal side project. It is built with Rust and Tauri. It is develope
 ## Validation status
 
 - **Serial has never been tested on physical hardware: no real UART, no USB-serial adapter, no real board.**
-- Serial is validated against stock OpenWrt 25.12.6 (armsr/armv8, BusyBox) running in QEMU, with the console on a host pseudo-terminal. A local scorecard, `npm run test:serial-qemu`, has 28 cases, all passing on the current branch, including a reconnect after a reboot. It is a local pre-merge gate and does not run in CI.
+- Serial is validated against stock OpenWrt 25.12.6 (armsr/armv8, BusyBox) running in QEMU, with the console on a host pseudo-terminal. A local scorecard, `npm run test:serial-qemu`, has 29 cases, all passing on the current branch, including a reconnect after a reboot. It is a local pre-merge gate and does not run in CI.
 - The serial protocol also has a pseudo-terminal test suite against a local shell, with injected corruption, drops and noise (`crates/core/tests/serial_link.rs`, macOS only).
 - SSH is tested against a disposable Alpine/OpenSSH Docker container, in CI.
 - The desktop UI is tested by scripted smoke runs of the native app on macOS.
