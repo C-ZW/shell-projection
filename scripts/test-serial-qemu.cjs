@@ -242,6 +242,8 @@ async function main() {
     if (connected.isError) throw new Error(`session_connect failed: ${JSON.stringify(connected.structuredContent)}`);
     const session = connected.structuredContent.data.session;
     log(`connected in ${report.connect.ms}ms`);
+    // Each serial re-login gets a fresh session generation; only the latest reference can be disconnected.
+    let latestSession = session;
 
     const catalog = (await tool('operations_list', { session, includeUnsupported: true })).structuredContent.data;
     const schemas = {};
@@ -579,6 +581,7 @@ async function main() {
         const error = connected.structuredContent?.error;
         if (!error) {
           const id = connected.structuredContent.data.session;
+          latestSession = id;
           const out = await tool('device_write', { apiVersion: 1, session: id, operation: 'programs.run', input: { command: 'cat /proc/sys/kernel/random/boot_id', cwd: '/tmp' } });
           const after = String(out.structuredContent?.data?.stdout ?? '').trim();
           if (/^[0-9a-f-]{36}$/.test(after) && after !== before) {
@@ -593,7 +596,8 @@ async function main() {
       throw new Error(`GUI mode did not come back on a new boot: ${[...new Set(errors)].join(' | ').slice(0, 400)}`);
     });
 
-    await tool('session_disconnect', { session }).catch(() => {});
+    const disconnected = await tool('session_disconnect', { session: latestSession });
+    if (disconnected.isError || disconnected.structuredContent?.error) log(`session_disconnect failed: ${JSON.stringify(disconnected.structuredContent)}`);
     await writeReport();
     return report;
   } catch (error) {

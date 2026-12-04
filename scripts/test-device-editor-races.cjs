@@ -609,6 +609,33 @@ const tests = {
     assert.equal(await closing, true);
     assert.equal(r.documents.get('/a.txt').value, 'one\n');
   },
+  // File Information with a fallback stat that has no size or no modified time shows a placeholder.
+  async 'file information shows a placeholder for a missing size or modified time'() {
+    const h = setup(), r = h.runtime;
+    const info = r.fileInfo({ path: '/dev/null', name: 'null' });
+    const stat = await h.request('files.stat', 'stat of /dev/null');
+    stat.resolve({ type: 'special', mode: '666', uid: '0', gid: '0', signature: 'x' });
+    const ask = await h.nextAsk('file information dialog');
+    assert.ok(!/NaN|Invalid Date|undefined/.test(ask.detail), `no broken values in: ${ask.detail}`);
+    assert.ok(ask.detail.includes('未知'), 'a neutral placeholder stands in');
+    ask.resolve(null); await info;
+  },
+  // The upload and download entry points refuse with a hint when the web server has no PC-side tools.
+  async 'upload and download refuse on a web server without local tools'() {
+    const h = setup(), r = h.runtime;
+    const root = { dataset: { localTools: 'false' } };
+    vm.runInContext('document', h.context).documentElement = root;
+    for (const name of ['uploadFiles', 'uploadFolder', 'downloadFiles']) {
+      r.selection = new Set(['/a']);
+      await r[name]();
+    }
+    assert.deepEqual(h.picks, [], 'no picker was opened');
+    assert.equal(h.toasts.length, 3);
+    assert.ok(h.toasts.every(toast => toast.message.includes('macOS')), 'the hint names macOS');
+    root.dataset.localTools = 'true'; h.toasts.length = 0; r.listing = { path: '/', entries: [] };
+    await r.uploadFiles();
+    assert.deepEqual(h.picks, ['device-pick-files'], 'with local tools the picker opens');
+  },
 };
 
 (async () => {
