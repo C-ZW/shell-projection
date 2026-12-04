@@ -4,7 +4,7 @@
 //! id rather than a live session. Operations that must touch the device
 //! (snapshot creation, diff against current content, restore) additionally take
 //! a live session reference whose id is the device id.
-use super::{History, Skipped, Snapshot, SnapshotFile, State, Version, hook, sha256};
+use super::{Ancestor, History, Skipped, Snapshot, SnapshotFile, State, Version, hook, sha256};
 use crate::{
     Result,
     api::{SessionRef, require},
@@ -502,6 +502,7 @@ pub fn dispatch(
                         require_expected: false,
                         refuse,
                         root: None,
+                        ancestors: Default::default(),
                     }]
                 }
                 (None, Some(id)) => snapshot_targets(&history.snapshot(device, &id)?, input.paths)?,
@@ -693,7 +694,18 @@ fn walk(
                         continue;
                     }
                 };
+                // The stat size is only a forecast (a file can grow, /proc
+                // files report 0): the cap holds for the bytes actually read.
                 let size = bytes.len() as u64;
+                if total + size > max_bytes {
+                    walked.truncated = true;
+                    skip(
+                        &mut walked,
+                        &path,
+                        &format!("maxBytes reached ({max_bytes} bytes)"),
+                    );
+                    continue;
+                }
                 total += size;
                 walked
                     .files
@@ -704,6 +716,49 @@ fn walk(
     }
     walked.files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(walked)
+}
+
+/// The directories above `path`, outermost first, without `/`.
+fn directories_above(path: &str) -> Vec<String> {
+    let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
+    (1..names.len())
+        .map(|n| format!("/{}", names[..n].join("/")))
+        .collect()
+}
+/// What each directory above `roots` is now, where it is not a plain
+/// directory. One that cannot be examined is not recorded, so a restore
+/// requires it to be a directory.
+fn capture_ancestors(driver: &Driver, roots: &[String]) -> Vec<Ancestor> {
+    let mut ancestors: Vec<Ancestor> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in roots.iter().flat_map(|root| directories_above(root)) {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(stat) = driver
+            .read
+            .invoke(R::Stat, json!(dir))
+            .and_then(ReadOutput::json)
+        else {
+            continue;
+        };
+        if stat["exists"] == true && stat["type"] != "directory" {
+            ancestors.push(Ancestor {
+                kind: stat["type"].as_str().unwrap_or("special").to_owned(),
+                link: link_target(&stat),
+                path: dir,
+            });
+        }
+    }
+    ancestors
+}
+/// The target of a link from its `files.stat`, when the device read it.
+fn link_target(stat: &Value) -> Option<String> {
+    if stat["type"] != "link" {
+        return None;
+    }
+    let link = stat["link"].as_str().filter(|l| !l.is_empty());
+    link.map(str::to_owned)
 }
 
 fn create_snapshot(
@@ -719,6 +774,7 @@ fn create_snapshot(
         .iter()
         .map(|r| absolute_path(r))
         .collect::<Result<_>>()?;
+    let ancestors = capture_ancestors(driver, &roots);
     let walked = walk(
         driver,
         &roots,
@@ -750,6 +806,7 @@ fn create_snapshot(
         truncated: walked.truncated,
         files,
         skipped: walked.skipped,
+        ancestors,
     };
     history.save_snapshot(&snapshot, &blobs)?;
     Ok(
@@ -1017,6 +1074,8 @@ struct Target {
     /// Snapshot root the path was captured under: every directory from it
     /// down to the path must still be a directory (not a symbolic link).
     root: Option<String>,
+    /// The snapshot's record of the directories above its roots.
+    ancestors: Arc<Vec<Ancestor>>,
 }
 /// `path` equals `base` or lies below it.
 fn under(path: &str, base: &str) -> bool {
@@ -1047,32 +1106,51 @@ fn root_of(snapshot: &Snapshot, path: &str) -> Option<String> {
         .min_by_key(|r| r.len())
         .cloned()
 }
-/// Refuse a snapshot path reached through anything but directories from its
-/// root down: the snapshot walk never followed a symbolic link there, so a
-/// link now would lead the restore outside what was captured.
-fn check_parents(driver: &Driver, root: &str, path: &str) -> Result<()> {
-    let base = root.trim_end_matches('/');
-    let Some(rest) = path.strip_prefix(base).and_then(|r| r.strip_prefix('/')) else {
-        return Ok(());
-    };
-    let mut dir = if base.is_empty() { "/" } else { base }.to_owned();
-    let mut names = rest.split('/').peekable();
-    loop {
+/// Refuse a snapshot path reached through anything but what the snapshot
+/// walked: from its root down, the snapshot walk never followed a symbolic
+/// link, so every directory there must still be a directory. Above the root,
+/// each directory must still be what it was when the snapshot was taken: a
+/// directory, or what `ancestors` recorded (a link to the same target, when
+/// the target was read). Otherwise a link now would lead the restore outside
+/// what was captured.
+fn check_parents(driver: &Driver, root: &str, ancestors: &[Ancestor], path: &str) -> Result<()> {
+    for dir in directories_above(path) {
+        let recorded = (dir != root && under(root, &dir))
+            .then(|| ancestors.iter().find(|a| a.path == dir))
+            .flatten();
         let stat = driver.read.invoke(R::Stat, json!(dir))?.json()?;
-        if stat["exists"] == true && stat["type"] != "directory" {
-            return Err(format!(
-                "CONFLICT: {dir} is a {} now, not the directory the snapshot captured; {path} is not restored through it",
-                stat["type"].as_str().unwrap_or("special")
-            ));
+        if stat["exists"] != true {
+            continue;
         }
-        match (names.next(), names.peek()) {
-            (Some(name), Some(_)) => dir = format!("{}/{name}", dir.trim_end_matches('/')),
-            _ => return Ok(()),
+        let kind = stat["type"].as_str().unwrap_or("special");
+        match recorded {
+            None if kind == "directory" => {}
+            None => {
+                return Err(format!(
+                    "CONFLICT: {dir} is a {kind} now, not the directory the snapshot captured; {path} is not restored through it"
+                ));
+            }
+            Some(then) if then.kind != kind => {
+                return Err(format!(
+                    "CONFLICT: {dir} is a {kind} now, not the {} it was when the snapshot was taken; {path} is not restored through it",
+                    then.kind
+                ));
+            }
+            Some(then) if then.link.is_some() && link_target(&stat) != then.link => {
+                return Err(format!(
+                    "CONFLICT: {dir} points to {} now, not to {} as when the snapshot was taken; {path} is not restored through it",
+                    link_target(&stat).as_deref().unwrap_or("an unknown target"),
+                    then.link.as_deref().unwrap_or_default()
+                ));
+            }
+            Some(_) => {}
         }
     }
+    Ok(())
 }
 fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<Vec<Target>> {
     let cause = format!("history.restore:{}", snapshot.id);
+    let ancestors = Arc::new(snapshot.ancestors.clone());
     let target = |f: &SnapshotFile| Target {
         path: f.path.clone(),
         state: State::Present,
@@ -1082,6 +1160,7 @@ fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<V
         require_expected: false,
         refuse: None,
         root: root_of(snapshot, &f.path),
+        ancestors: ancestors.clone(),
     };
     let Some(paths) = paths else {
         return Ok(snapshot.files.iter().map(target).collect());
@@ -1107,6 +1186,7 @@ fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<V
             cause: cause.clone(),
             require_expected: true,
             refuse,
+            ancestors: ancestors.clone(),
         });
     }
     Ok(targets)
@@ -1291,7 +1371,7 @@ fn restore_one(
         ));
     }
     if let Some(root) = &target.root {
-        check_parents(driver, root, path)?;
+        check_parents(driver, root, &target.ancestors, path)?;
     }
     let mut now = now_state(driver, path)?;
     if now.exists && now.kind != "file" {
