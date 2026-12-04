@@ -576,6 +576,60 @@ mod tests {
         assert!(fixture.service.sessions.lock().unwrap().is_empty());
     }
 
+    /// A disconnect that validated generation 1 must not remove a session that a
+    /// reconnect registered meanwhile. The race window is a few instructions
+    /// wide, so the replacement is registered at a different offset each round
+    /// (a sweep, not load); with one conditional removal under the registry
+    /// lock the replacement survives every round.
+    #[test]
+    fn a_late_disconnect_of_an_old_generation_never_closes_the_replacement() {
+        let fixture = Fixture::new("late-disconnect");
+        let service = fixture.service.clone();
+        for round in 0..6000u32 {
+            fixture.session("profile-a", "A");
+            let replacement = Arc::new(crate::Session {
+                profile: json!({"type":"ssh","label":"A again"}),
+                info: Mutex::new(Value::Null),
+                profile_id: "profile-a".into(),
+                driver: Driver::macos().unwrap(),
+                generation: 2,
+                writes: Mutex::new(()),
+                serial: None,
+            });
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let old = {
+                let (service, start) = (service.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let _ = service.dispatch(
+                        "device-disconnect",
+                        json!({"id":"profile-a","generation":1}),
+                    );
+                })
+            };
+            start.wait();
+            for _ in 0..(round % 600) {
+                std::hint::spin_loop();
+            }
+            service
+                .sessions
+                .lock()
+                .unwrap()
+                .insert("profile-a".into(), replacement.clone());
+            old.join().unwrap();
+            let registered = service.sessions.lock().unwrap().get("profile-a").cloned();
+            assert!(
+                registered.is_some_and(|s| s.generation == 2),
+                "round {round}: the old disconnect removed the replacement session"
+            );
+            assert!(
+                replacement.driver.transport.connected(),
+                "round {round}: the old disconnect closed the replacement session"
+            );
+            service.sessions.lock().unwrap().clear();
+        }
+    }
+
     #[test]
     fn job_publish_carries_a_revision_and_accumulates_paths() {
         let fixture = Fixture::new("job");
