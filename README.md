@@ -177,7 +177,8 @@ The core crate does not depend on Tauri or the desktop UI. See the [driver refer
 ```text
 crates/core/           Rust API, sources, targets, transports, transfers, history, stores
 crates/mcp/            Standalone stdio MCP server
-src-tauri/             Native application, device sessions, IPC, dialogs
+crates/service/        Desktop backend shared by front ends: device sessions, jobs, history, stores
+src-tauri/             Native application, IPC, dialogs, menus, windows
 src/renderer/          Desktop UI
 scripts/               Frontend build, test runners, demo scripts
 tests/ssh/             Docker OpenSSH fixture

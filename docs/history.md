@@ -132,7 +132,7 @@ Descriptors (`history::descriptors()`) use the shared `OperationDescriptor` type
 
 ## Desktop
 
-The desktop attaches history to every session when it connects (`src-tauri/src/history.rs`), so editor saves, file creation, deletion, rename and restores are recorded exactly like MCP writes. The store is `<app data>/history/`, the same directory MCP uses (`SHELL_PROJECTION_APP_DIR` if set, otherwise the platform default); both processes lock each device directory, so they can run at the same time. In UI smoke tests the data directory is `<root>/profile` and the environment override is ignored, so history never reaches the real user directory.
+The desktop attaches history to every session when it connects (`crates/service/src/history.rs`), so editor saves, file creation, deletion, rename and restores are recorded exactly like MCP writes. The store is `<app data>/history/`, the same directory MCP uses (`SHELL_PROJECTION_APP_DIR` if set, otherwise the platform default); both processes lock each device directory, so they can run at the same time. In UI smoke tests the data directory is `<root>/profile` and the environment override is ignored, so history never reaches the real user directory.
 
 **Preference.** *Record file history* (default on) is stored as `historyRecording` in `desktop-settings.json` and appears as a checkbox in the History and Snapshots windows. Changing it attaches or detaches recording on connected sessions immediately. While it is off nothing is recorded, and restores are refused (a restore must be recorded to be undoable). Existing history stays readable.
 

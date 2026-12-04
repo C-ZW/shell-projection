@@ -1,39 +1,41 @@
-use crate::{DesktopState, Result, devices};
+use crate::{Result, Service, devices};
 use serde_json::{Value, json};
 use shell_projection_core::{
     api::SessionRef,
     operation_catalog::{self, SourceKind},
 };
-use tauri::Manager;
+use std::sync::Arc;
 
-pub fn document(app: &tauri::AppHandle, path: &str, token: &str) -> Result<String> {
+pub fn document(service: &Service, path: &str, token: &str) -> Result<String> {
     if token.len() != 36 || !token.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
         return Err("Invalid frame token".into());
     }
     let id = path.trim_start_matches('/');
-    let entry = app.state::<DesktopState>().html_apps.get(id, None)?;
+    let entry = service.html_apps.get(id, None)?;
     let css = entry.definition.css.replace("</", "<\\/");
     let js = entry.definition.javascript.replace("</", "<\\/");
     #[cfg(debug_assertions)]
-    let js = if app
-        .state::<DesktopState>()
-        .smoke
+    let js = if service
+        .test_root
         .as_ref()
         .is_some_and(|root| root.join("html-agent.json").exists())
     {
-        format!("{js}\n{}", include_str!("smoke_html_observer.js"))
+        format!(
+            "{js}\n{}",
+            include_str!("../../../src-tauri/src/smoke_html_observer.js")
+        )
     } else {
         js
     };
     Ok(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>{css}</style><script>window.__shellProjectionToken='{token}';{}</script></head><body>{}<script>{js}</script></body></html>",
-        include_str!("../../src/renderer/html-app-sdk.js"),
+        include_str!("../../../src/renderer/html-app-sdk.js"),
         entry.definition.html
     ))
 }
 
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
-    let state = app.state::<DesktopState>();
+pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result<Value> {
+    let state = service;
     if command == "html-catalog" {
         return state.html_apps.dispatch(
             payload["operation"].as_str().unwrap_or(""),
@@ -53,7 +55,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             .bindings
             .get(payload["alias"].as_str().unwrap_or(""))
             .ok_or("INVALID_REQUEST: Target is not bound")?;
-        let session = devices::session(app, binding["id"].as_str().unwrap_or(""))?;
+        let session = devices::session(service, binding["id"].as_str().unwrap_or(""))?;
         return Ok(json!({"id":session.profile_id,"generation":session.generation}));
     }
     let reference: SessionRef = serde_json::from_value(payload["session"].clone())
@@ -63,7 +65,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
     }
     if command == "html-operations" {
         let mut result = devices::dispatch(
-            app,
+            service,
             "device-operations",
             json!({"session":reference,"includeUnsupported":true}),
         )?;
@@ -94,7 +96,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         return Err("UNSUPPORTED_OPERATION: Wrong read/write source".into());
     }
     devices::dispatch(
-        app,
+        service,
         "device-request",
         json!({"apiVersion":1,"session":reference,"operation":operation,"input":payload["input"]}),
     )

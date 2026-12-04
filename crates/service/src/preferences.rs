@@ -1,8 +1,7 @@
 //! PC-owned desktop preferences; no credentials or file buffers are persisted.
-use crate::{DesktopState, Result};
+use crate::{Result, Service};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use tauri::Manager;
 pub struct Preferences {
     path: PathBuf,
 }
@@ -102,8 +101,8 @@ impl Preferences {
         Ok(())
     }
 }
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
-    let state = app.state::<DesktopState>();
+pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Value> {
+    let state = service;
     let store = state.preferences.lock().map_err(|_| "桌面設定鎖錯誤")?;
     match command {
         "preferences-load" => store.read(),
@@ -122,7 +121,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
                 .swap(history, std::sync::atomic::Ordering::Relaxed)
                 != history
             {
-                crate::history::apply_preference(app);
+                crate::history::apply_preference(service);
             }
             Ok(Value::Null)
         }

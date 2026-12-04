@@ -3027,9 +3027,9 @@ dependencies = [
 name = "shell-projection"
 version = "0.2.0"
 dependencies = [
- "serde",
  "serde_json",
  "shell-projection-core",
+ "shell-projection-service",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -3068,8 +3068,10 @@ dependencies = [
 name = "shell-projection-service"
 version = "0.2.0"
 dependencies = [
+ "serde",
  "serde_json",
  "shell-projection-core",
+ "url",
 ]
 
 [[package]]
