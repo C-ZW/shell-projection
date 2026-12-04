@@ -21,9 +21,14 @@ pub struct Jobs {
     pub entries: Mutex<BTreeMap<u64, Arc<Job>>>,
     next: AtomicU64,
 }
+/// The job request as submitted. Retry sends these back, so progress never changes them.
+const REQUEST: [&str; 5] = ["id", "kind", "source", "destination", "input"];
 pub(crate) fn publish(service: &Service, job: &Job, patch: Value) {
     if let Ok(mut status) = job.status.lock() {
         for (key, value) in patch.as_object().into_iter().flatten() {
+            if REQUEST.contains(&key.as_str()) {
+                continue;
+            }
             if key == "completed" || key == "skipped" {
                 status[format!("{key}Paths")]
                     .as_array_mut()
@@ -223,5 +228,174 @@ pub fn cancel_all(service: &Service) {
         for job in jobs.values() {
             job.cancel.store(true, Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Host, Prompt, ServiceConfig};
+
+    struct QuietHost;
+    impl Host for QuietHost {
+        fn emit(&self, _: Event) -> bool {
+            true
+        }
+        fn confirm(&self, _: Prompt) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn progress_never_rewrites_the_job_request() {
+        let data = std::env::temp_dir().join(format!(
+            "sp-service-job-request-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data.clone(),
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let request = json!({"id":1,"kind":"transfer","source":{"id":"a","generation":1},"destination":{"id":"b","generation":2},"input":{"paths":["/x"],"directory":"/d","conflict":"error"}});
+        let mut status = request.clone();
+        status["completedPaths"] = json!([]);
+        status["skippedPaths"] = json!([]);
+        let job = Job {
+            cancel: AtomicBool::new(false),
+            status: Mutex::new(status),
+        };
+        publish(
+            &service,
+            &job,
+            json!({"id":9,"kind":"search","source":"/x","destination":"/d/x","input":null,"completed":"/x","phase":"committed"}),
+        );
+        let status = job.status.lock().unwrap().clone();
+        for key in REQUEST {
+            assert_eq!(status[key], request[key], "{key}");
+        }
+        assert_eq!(status["completedPaths"], json!(["/x"]));
+        assert_eq!(status["phase"], "committed");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_for_end(service: &Arc<Service>, id: u64) -> Value {
+        for _ in 0..600 {
+            let jobs = dispatch(service, "device-job-list", Value::Null).unwrap();
+            let job = jobs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|job| job["id"] == id)
+                .cloned()
+                .unwrap();
+            if job["state"] != "running" {
+                return job;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("job {id} did not finish");
+    }
+
+    /// The renderer's Retry (device-files.js) re-submits the stored job:
+    /// `{kind, source: job.source, destination: job.destination, input}` with the
+    /// completed roots removed from `input.paths`.
+    #[cfg(target_os = "macos")]
+    fn retry_request(job: &Value) -> Value {
+        let mut input = job["input"].clone();
+        let completed = job["completedPaths"].as_array().unwrap().clone();
+        input["paths"] = json!(
+            input["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|path| !completed.contains(path))
+                .collect::<Vec<_>>()
+        );
+        json!({"apiVersion":1,"kind":job["kind"],"source":job["source"],"destination":job["destination"],"input":input})
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retry_after_a_committed_root_targets_the_original_destination_session() {
+        let root = std::env::temp_dir().join(format!(
+            "sp-service-job-retry-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let data = root.join("data");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        for directory in [&data, &source, &destination] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let first = source.join("first.txt");
+        let second = source.join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        // A symbolic link cannot be transferred: the job fails on the second
+        // root after the first root has been committed.
+        std::os::unix::fs::symlink(&first, &second).unwrap();
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data,
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let local = crate::connect(&service, json!({"type":"local"})).unwrap();
+        let session = json!({"id":local["profile"]["id"],"generation":local["generation"]});
+        let input = json!({
+            "paths":[first.to_str().unwrap(),second.to_str().unwrap()],
+            "directory":destination.to_str().unwrap(),
+            "conflict":"error",
+            "cut":false
+        });
+        let started = dispatch(
+            &service,
+            "device-job-start",
+            json!({"apiVersion":1,"kind":"transfer","source":session,"destination":session,"input":input}),
+        )
+        .unwrap();
+        let job = wait_for_end(&service, started["id"].as_u64().unwrap());
+        assert_eq!(job["state"], "failed", "{job}");
+        assert_eq!(job["completedPaths"], json!([first.to_str().unwrap()]));
+        // The stored request is what Retry sends back; progress must not change it.
+        assert_eq!(job["source"], session, "{job}");
+        assert_eq!(job["destination"], session, "{job}");
+        assert_eq!(job["input"], input, "{job}");
+
+        std::fs::remove_file(&second).unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+        let retried = dispatch(&service, "device-job-start", retry_request(&job))
+            .unwrap_or_else(|error| panic!("Retry was refused: {error}"));
+        let job = wait_for_end(&service, retried["id"].as_u64().unwrap());
+        assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(job["completedPaths"], json!([second.to_str().unwrap()]));
+        assert_eq!(
+            std::fs::read_to_string(destination.join("first.txt")).unwrap(),
+            "first\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("second.txt")).unwrap(),
+            "second\n"
+        );
+        let mut names = std::fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["first.txt", "second.txt"]);
+        service.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

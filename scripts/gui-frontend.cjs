@@ -9,7 +9,9 @@
 //   can ask the driver to stop the server with SIGINT and start it again on the same port by logging
 //   "driver: restart-server", and to press a real Escape key in the tab titled T with "driver: press-escape T" (the
 //   DevTools protocol over --remote-debugging-pipe; a key event dispatched by script is not trusted and does not
-//   reach a <dialog>'s cancel handling). Chrome is closed when the server exits; if Chrome dies first the run fails.
+//   reach a <dialog>'s cancel handling). "driver: click X Y T" is a real left click at viewport point (X, Y) in tab T;
+//   "driver: silent-listener open" holds a loopback port that never answers (number in <root>/silent-port.txt) until
+//   "driver: silent-listener close". Chrome is closed when the server exits; if Chrome dies first the run fails.
 //
 // Nothing is downloaded: Chrome comes from SP_CHROME, the macOS application, or google-chrome/chromium on PATH.
 const { spawn, execFileSync } = require('node:child_process');
@@ -181,6 +183,30 @@ async function pressEscape(chrome, title) {
   for (const type of ['keyDown', 'keyUp']) await chrome.devtools('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 }, sessionId);
   await chrome.devtools('Target.detachFromTarget', { sessionId });
 }
+// A real (trusted) left click at viewport point (x, y) in the tab titled `title`; it counts as user activation.
+async function clickAt(chrome, argument) {
+  const [, x, y, title] = /^(\d+) (\d+) (.+)$/.exec(argument || '') || [];
+  if (!title) throw new Error(`driver: click needs "x y title", got ${argument}`);
+  const { targetInfos } = await chrome.devtools('Target.getTargets');
+  const target = targetInfos.find(info => info.type === 'page' && info.title === title);
+  if (!target) throw new Error(`No tab titled ${title}`);
+  const { sessionId } = await chrome.devtools('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  for (const type of ['mousePressed', 'mouseReleased']) await chrome.devtools('Input.dispatchMouseEvent', { type, x: Number(x), y: Number(y), button: 'left', clickCount: 1 }, sessionId);
+  await chrome.devtools('Target.detachFromTarget', { sessionId });
+}
+// A loopback TCP port that accepts connections and never answers, its number written to <root>/silent-port.txt: an
+// SSH connection attempt to it stays in progress (waiting for the server's banner) until the port is closed.
+function silentListener(root) {
+  const sockets = new Set();
+  const server = net.createServer(socket => { sockets.add(socket); socket.on('error', () => {}); socket.on('close', () => sockets.delete(socket)); });
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      fs.writeFileSync(path.join(root, 'silent-port.txt'), `${server.address().port}\n`);
+      resolve({ close: () => { for (const socket of sockets) socket.destroy(); server.close(); } });
+    });
+  });
+}
 // A full browser shutdown. SIGTERM ends headless Chrome without committing pending localStorage writes when a page
 // has a beforeunload or pagehide listener (transport-web.js has both), and the i18n scenario needs those writes after
 // a restart; Browser.close commits them. SIGTERM, then SIGKILL, only if it does not exit.
@@ -201,7 +227,7 @@ async function launchWeb(root, { timeoutMs = DEFAULT_TIMEOUT_MS, timeoutMessage 
   let progressOffset = 0;
   try { progressOffset = fs.statSync(progress).size; } catch { /* no log yet */ }
   const firstOffset = progressOffset;
-  let server = null, chrome = null;
+  let server = null, chrome = null, silent = null;
   try {
     server = await startServer(root, port);
     chrome = startChrome(root, server.url);
@@ -224,6 +250,9 @@ async function launchWeb(root, { timeoutMs = DEFAULT_TIMEOUT_MS, timeoutMessage 
           const [, action, argument] = / driver: (\S+)(?: (.+))?$/.exec(line) || [];
           if (!action) continue;
           if (action === 'press-escape') { await pressEscape(chrome, argument); continue; }
+          if (action === 'click') { await clickAt(chrome, argument); continue; }
+          if (action === 'silent-listener' && argument === 'open' && !silent) { silent = await silentListener(root); continue; }
+          if (action === 'silent-listener' && argument === 'close' && silent) { silent.close(); silent = null; continue; }
           if (action !== 'restart-server') throw new Error(`Unknown driver request from the page: ${action}`);
           // SIGINT exercises the server's own exit handshake (flush, shutdown message), then the same port again.
           server.child.kill('SIGINT');
@@ -247,6 +276,7 @@ async function launchWeb(root, { timeoutMs = DEFAULT_TIMEOUT_MS, timeoutMessage 
     keepArtifact(root, path.join(root, 'chrome.log'), 'chrome.log');
     throw error;
   } finally {
+    silent?.close();
     await stop(server?.child, 'SIGKILL', 5000);
     await closeChrome(chrome);
   }

@@ -318,7 +318,7 @@ pub fn transfer(
                 // If chmod fails, retain both the installed copy and the source.
                 chmod(destination, &target, &format!("{mode:0>3}"))?;
             }
-            progress(json!({"copied":root,"destination":target,"phase":"committed"}));
+            progress(json!({"copied":root,"target":target,"phase":"committed"}));
             if options.cut {
                 // Validate every original before deleting anything. Remove only the enumerated files;
                 // rmdir refuses directories changed by another process. No recursive rm is used.
@@ -341,9 +341,7 @@ pub fn transfer(
                     )?;
                 }
             }
-            progress(
-                json!({"completed":root,"destination":target,"bytes":bytes_done,"total":total}),
-            );
+            progress(json!({"completed":root,"target":target,"bytes":bytes_done,"total":total}));
             Ok(())
         })();
         // A failed install or cancellation can leave read-only directories behind.

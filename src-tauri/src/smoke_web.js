@@ -112,6 +112,51 @@
       check(!connection.open, 'connection dialog closes');
       passed('PC path chooser over the connection dialog');
 
+      // While a connection attempt is in progress its dialog refuses Escape: closed, the attempt would go on with its
+      // error shown nowhere. The SSH attempt goes to a loopback port the driver holds without answering, so it stays in
+      // progress until the driver closes the port. Connect is a real click (user activation): Chrome lets the page
+      // prevent the cancel of the first Escape, and closes the dialog on the second although its cancel is prevented.
+      await window.__smokeProgress('driver: silent-listener open');
+      let silentPort = null;
+      await wait(async () => { try { silentPort = (await rpc(entry, 'read', `${root}/silent-port.txt`)).content.trim(); return /^\d+$/.test(silentPort); } catch { return false; } }, 'the driver holds a silent port');
+      const pageTitle = document.title;
+      document.title = 'smoke-connect-target';
+      const form = document.querySelector('#connect-form');
+      document.querySelector('#connect-button').click();
+      check(connection.open, 'connection dialog open for the silent port');
+      form.querySelector('[name="type"][value="ssh"]').click();
+      form.elements.host.value = '127.0.0.1'; form.elements.port.value = silentPort; form.elements.username.value = 'smoke';
+      form.elements.auth.value = 'agent'; form.elements.auth.dispatchEvent(new Event('change', { bubbles: true }));
+      const submit = document.querySelector('#submit-connect'), box = submit.getBoundingClientRect();
+      const point = [Math.round(box.left + box.width / 2), Math.round(box.top + box.height / 2)];
+      check(!submit.disabled && submit.contains(document.elementFromPoint(...point)), 'the Connect button can be clicked');
+      let trustedClicks = 0;
+      submit.addEventListener('click', event => { if (event.isTrusted) trustedClicks++; });
+      await window.__smokeProgress(`driver: click ${point[0]} ${point[1]} smoke-connect-target`);
+      await wait(() => trustedClicks === 1 && form.dataset.connecting === 'true', 'a real click on Connect starts the attempt');
+      // Chrome closes the dialog, if at all, while handling the key press; it must not close even for a moment.
+      let connectEscapes = 0;
+      const connectEvents = [];
+      const countEscape = event => { if (event.key === 'Escape' && event.isTrusted) connectEscapes++; };
+      const recordCancel = event => connectEvents.push(`cancel cancelable=${event.cancelable}`), recordClose = () => connectEvents.push('close');
+      window.addEventListener('keydown', countEscape, true);
+      connection.addEventListener('cancel', recordCancel); connection.addEventListener('close', recordClose);
+      for (const count of [1, 2, 3]) {
+        await window.__smokeProgress('driver: press-escape smoke-connect-target');
+        await wait(() => connectEscapes === count, `trusted Escape ${count} reaches the page`);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        check(connection.open && !connectEvents.includes('close') && form.dataset.connecting === 'true', `Escape ${count} does not close the connection dialog while connecting: open=${connection.open} ${JSON.stringify(connectEvents)}`);
+      }
+      window.removeEventListener('keydown', countEscape, true);
+      connection.removeEventListener('cancel', recordCancel); connection.removeEventListener('close', recordClose);
+      await window.__smokeProgress('driver: silent-listener close');
+      await wait(() => form.dataset.connecting !== 'true', 'the attempt fails once the port closes');
+      check(connection.open && document.querySelector('#connect-error').textContent, `the failure shows in the open dialog: ${document.querySelector('#connect-error').textContent}`);
+      document.querySelector('#close-connect').click();
+      check(!connection.open, 'connection dialog closes after the attempt');
+      document.title = pageTitle;
+      passed('Escape does not close the connection dialog while connecting; the failure shows in it');
+
       // Upload from a PC folder and download to one, through the chooser.
       type(runtime.editorText, 'mode=headless\n');
       await rpc(entry, 'mkdir', `${root}/device/incoming`);

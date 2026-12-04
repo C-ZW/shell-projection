@@ -115,5 +115,12 @@ $('#connect-form').addEventListener('submit', async event => {
   finally { delete event.target.dataset.connecting; $('#close-connect').disabled = false; updateConnectFields(); }
 });
 $('#connection-dialog').addEventListener('cancel', event => { if ($('#connect-form').dataset.connecting === 'true') event.preventDefault(); });
+// While connecting, the dialog stays: it is where the attempt's failure is shown. Preventing its cancel is not enough in
+// Chrome, which closes a modal dialog on Escape anyway when there has been no user activation since the last prevented
+// cancel (a second Escape). A prevented Escape keydown sends no close request at all. A dialog on top (the host-key
+// prompt, the PC path chooser) keeps its own Escape.
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && $('#connect-form').dataset.connecting === 'true' && $('#connection-dialog').open && !document.querySelector('dialog[open]:not(#connection-dialog)')) event.preventDefault();
+}, true);
 api.subscribe('notice', message => toast(message, true));
 work(t("讀取連線設定…","Loading connection settings…"), profiles);
