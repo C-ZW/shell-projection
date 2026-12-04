@@ -86,7 +86,8 @@ pub(super) const E_STAGING_FULL: &str = "Target 暫存目錄無法寫入（空�
 /// (formatted the same way): the caller must not take it for "not run".
 pub(super) const E_COPY_FULL: &str =
     "Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出";
-/// The run id could not be recorded in the high-water file: nothing ran.
+/// The run id could not be recorded in the high-water file (`Z`, confirmed
+/// by the run status): nothing ran.
 pub(super) const E_ID_WRITE: &str = "Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用";
 /// The files that tell whether a run started (start mark, status, the
 /// high-water mark) are gone from the staging directory after the run
@@ -273,6 +274,13 @@ g.*) case ${n#g.} in ''|*[!0-9]*) k=;; esac;;
 *) case ${n%%.*} in ''|*[!0-9]*) k=;; esac
 case ${n#*.} in [sioerbtpq]) ;; [si].*) case ${n#*.?.} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
 esac";
+/// The same rule for a typed line (no quotes, no `[!`, see
+/// `typed_lines_are_short_and_inert`), used where nothing more can be staged
+/// (a full staging area): sets `k=1` if `$n` is a name [`STAGING_NAME`]
+/// accepts, other than the session's bookkeeping that must stay (`o`, `y`,
+/// `h`, `q`), and clears `k` otherwise. The numeric parts are checked by
+/// stripping one leading digit at a time; an empty part is `x`.
+const STAGING_NAME_TYPED: &str = "a=;b=;case $n in g|t|p|h.n) a=0;b=0;;g.*) a=0;b=${n#g.};;*.[sioerbtpq]) a=${n%.?};b=0;;*.[si].*) a=${n%.?.*};b=${n##*.};;esac;d=${a:-x}${b:-x};while case $d in [0-9]*) d=${d#?};;*) false;;esac;do :;done;k=;[ x$d = x ]&&k=1;";
 /// Largest piece written before the transport checks that the target took
 /// the previous one; each request starts with a smaller piece.
 const PIECE: usize = 128;
@@ -356,6 +364,8 @@ enum RunState {
     NoSpace,
     /// The script ran, but copying its output for transfer failed.
     CopyFailed,
+    /// The script ran, but a capture file is missing or unreadable.
+    OutputGone,
     /// No start mark and no status, and the high-water mark is missing or
     /// went back: whether the run started cannot be known.
     Lost,
@@ -366,13 +376,18 @@ enum RunState {
 /// `none:<high-water mark, or - if unreadable>`; it is checksummed when a
 /// tool exists (else the host confirms it by asking twice). Without `wc`, a
 /// length is `0` for an empty stream and `-` otherwise, so an empty stderr
-/// never costs a pull.
+/// never costs a pull. A length is `m` when the capture file is missing or
+/// unreadable: the output is lost, never an empty stream.
 fn status_line(caps: &Caps, tag: &str, xid: u64) -> String {
-    let lens = if caps.wc {
-        "lo=$(wc -c<$x.o);le=$(wc -c<$x.e);"
-    } else {
-        "lo=0;le=0;[ -s $x.o ]&&lo=-;[ -s $x.e ]&&le=-;"
+    let len = |v: &str, f: &str| {
+        let size = if caps.wc {
+            format!("{v}=$(wc -c<{f})")
+        } else {
+            format!("{v}=0&&[ -s {f} ]&&{v}=-")
+        };
+        format!("{v}=m;[ -r {f} ]&&{size};")
     };
+    let lens = len("lo", "$x.o") + &len("le", "$x.e");
     let digs = match caps.tool {
         Some(_) => format!(
             "{}po=$1;{}pe=$1;",
@@ -450,6 +465,11 @@ fn parse_status(
                 "e" => return Some(Ok(RunState::Started)),
                 _ => {}
             }
+            // A capture file is missing or unreadable: the script ran, its
+            // output is lost (never an empty stream).
+            if parts[2] == "m" || parts[4] == "m" {
+                return Some(Ok(RunState::OutputGone));
+            }
             let (Some(out), Some(err)) = (
                 parse_stream(caps, parts[2], parts[3]),
                 parse_stream(caps, parts[4], parts[5]),
@@ -471,6 +491,15 @@ fn doubled(text: &str) -> Option<String> {
     let mid = text.len().checked_sub(1)? / 2;
     let (a, rest) = text.split_at_checked(mid)?;
     (rest.strip_prefix(':')? == a).then(|| a.to_string())
+}
+
+/// Typed line that removes what was staged after a staging write failed for
+/// lack of space: regular files with exact staging names (see
+/// `STAGING_NAME_TYPED`), not the session's bookkeeping; answers `C`.
+fn full_staging_cleanup(tag: &str) -> String {
+    format!(
+        r"for f in ${{_spd:?}}/*;do n=${{f##*/}};{STAGING_NAME_TYPED}[ x$k = x1 ]&&[ -f $f ]&&[ ! -L $f ]&&rm -f $f;done;printf \\036C%s\\037 {tag};",
+    )
 }
 
 /// Shell condition that records `xid` as the high-water mark: written to a
@@ -497,7 +526,11 @@ fn run_inner(
 ) -> String {
     let mut s = format!("x=${{_spd:?}}/{xid}\n");
     if let Some(prev) = prev {
-        s += &format!("rm -f ${{_spd:?}}/{prev}.*\n");
+        // The previous run's files: regular files with staging names only
+        // (`12.notes` is not one of them).
+        s += &format!(
+            "for e in ${{_spd:?}}/{prev}.*; do\n[ -f \"$e\" ] && [ ! -L \"$e\" ] || continue\nn=${{e##*/}}; k=1\n{STAGING_NAME}\n[ -n \"$k\" ] && rm -f \"$e\"\ndone\n"
+        );
     }
     // Reset first: a failed read keeps a stale value from an earlier session.
     s += "h=0;read h 2>/dev/null <${_spd}/h\n";
@@ -602,7 +635,10 @@ fn run_inner(
     // Ctrl-C (a timeout), so an interrupted run leaves no status: "started".
     // At most once: the run id must be in `h` (written aside, renamed over
     // it, read back) before anything starts. A failed write (full disk)
-    // leaves the old `h` intact and reports `Z`: nothing ran.
+    // leaves the old `h` intact and reports `Z`: nothing ran. The host takes
+    // `Z` for that only once the status below confirms it (`none` with the
+    // old mark): the kind byte has no checksum, and noise could turn `B`
+    // into `Z`.
     s += &format!(
         "if [ \"${{h:-0}}\" -lt {xid} ]; then\nif {check}; then\nif {}; then\n: >$x.b\nprintf '\\036B%s\\037' {tag}\n(\nif : >$x.p && : >$x.q; then\nsh $x.s <{stdin} >$x.p 2>$x.q\necho $? >$x.t\nif {}&&{};then :;else : >$x.o;: >$x.e;echo c >$x.t;fi\nelse\necho f >$x.t\nfi\nrm -f $x.p $x.q\nmv $x.t $x.r\n) 2>/dev/null\nelse\nrm -f ${{_spd}}/h.n 2>/dev/null\nprintf '\\036Z%s\\037' {tag}\nfi\nelse\nprintf '\\036E%s\\037' {tag}\nfi\nfi\n",
         record_id(xid),
@@ -888,7 +924,8 @@ impl Proto {
     /// about 4 s before the kernel restarts, so the next request easily
     /// lands in that window. Hence:
     ///
-    /// - nothing is typed once a restart is visible on the console;
+    /// - nothing is typed once a restart is visible on the console (checked
+    ///   before every piece of a line);
     /// - after `IDLE` without output, a line is typed only once the target
     ///   answered `PING`;
     /// - what the host side still queues after `STALL` is discarded;
@@ -913,10 +950,7 @@ impl Proto {
         if self.mute.is_some_and(|t| t.elapsed() < MUTE) {
             return Err(Fail::Console(E_NOT_READING.into()));
         }
-        if self.ready.is_some() && self.restarted() {
-            self.abandon();
-            return Err(Fail::Console(E_REBOOTED.into()));
-        }
+        self.stop_if_booting()?;
         let typed = text.bytes().next().is_some_and(|b| b >= 0x20);
         if may_ping && typed && idle && self.prompt.pings() {
             self.ping()?;
@@ -929,15 +963,33 @@ impl Proto {
         // full output queue, stop reading input, and stall this write.
         // Each piece must be taken by the target before the next one is
         // written (see `drained`); pieces grow from FIRST_PIECE to PIECE.
+        // A restart can show between two pieces (or in the answer to the
+        // ping): what arrived is checked before every piece.
         let mut rest = text.as_bytes();
         let mut size = FIRST_PIECE;
         while !rest.is_empty() {
             let (piece, tail) = rest.split_at(size.min(rest.len()));
             self.take_pending()?;
+            self.stop_if_booting()?;
             self.link.write_all(piece)?;
             self.drained()?;
             rest = tail;
             size = (size * 2).min(PIECE);
+        }
+        Ok(())
+    }
+
+    /// Nothing is typed once the console showed a restart (see `booting`):
+    /// GUI mode is left, and what the target has not taken yet is
+    /// discarded. The takeover checked what came before it and starts with
+    /// an empty `seen`, so whatever shows up here is new.
+    fn stop_if_booting(&mut self) -> Result<(), Fail> {
+        if self.booting() {
+            if self.trace {
+                eprintln!("serial: restart on the console, typing stopped");
+            }
+            self.abandon();
+            return Err(Fail::Console(E_REBOOTED.into()));
         }
         Ok(())
     }
@@ -1770,17 +1822,11 @@ impl Proto {
             .map(|r| r.dir.clone())
             .unwrap_or_default();
         // Remove what was staged, except the session's own bookkeeping:
-        // regular files with staging names only (positive patterns: this is
-        // a typed line, where `[!` could start a history expansion).
-        let _ = self.request(
-            40,
-            |tag| {
-                format!(
-                    r"for f in ${{_spd:?}}/[0-9]*.[sioerbtpq] $_spd/[0-9]*.[si].[0-9]* $_spd/g $_spd/g.[0-9]* $_spd/t $_spd/p $_spd/h.n;do [ -f $f ]&&[ ! -L $f ]&&rm -f $f;done;printf \\036C%s\\037 {tag};",
-                )
-            },
-            |tag, f| (f.kind == b'C' && f.tag == tag).then_some(Ok(())),
-        );
+        // regular files with exact staging names only (a typed line: nothing
+        // more can be staged, see `STAGING_NAME_TYPED`).
+        let _ = self.request(40, full_staging_cleanup, |tag, f| {
+            (f.kind == b'C' && f.tag == tag).then_some(Ok(()))
+        });
         let free = match df_available(&df) {
             Some(kib) => format!("可用 {kib} KiB"),
             None => "可用空間未知".to_string(),
@@ -2295,6 +2341,7 @@ impl Proto {
             RunState::None => Err(Fail::Soft(E_NOT_RUN.into())),
             RunState::NoSpace => Err(self.staging_or(E_NOT_RUN)?),
             RunState::CopyFailed => Err(self.copy_failed()?),
+            RunState::OutputGone => Err(Fail::Soft(E_OUTPUT_LOST.into())),
             RunState::Lost => Err(self.evidence_lost()),
         }
     }
@@ -2365,6 +2412,8 @@ impl Proto {
             let mut backoff = (self.latency * 2).max(Duration::from_secs(4));
             let mut queued: u32 = 0;
             let mut started = false;
+            // The target answered `Z` (run id not recorded) for this attempt.
+            let mut refused = false;
             let mut seen: Option<RunState> = None;
             loop {
                 let now = Instant::now();
@@ -2414,8 +2463,17 @@ impl Proto {
                             }
                             continue 'run;
                         }
-                        // The run id could not be recorded: nothing ran.
-                        b'Z' => return Err(self.staging_or(E_ID_WRITE)?),
+                        // The run id could not be recorded: nothing ran. Or
+                        // line noise turned the start acknowledgement into
+                        // this (no checksum covers the kind byte): the run
+                        // status, printed next by the request (asked for if
+                        // it does not come), decides.
+                        b'Z' => {
+                            refused = true;
+                            next_query =
+                                next_query.min(Instant::now() + self.reply_timeout(0, 140));
+                            continue;
+                        }
                         b'B' => {
                             started = true;
                             next_query = Instant::now() + backoff;
@@ -2433,6 +2491,9 @@ impl Proto {
                             continue;
                         }
                         match settled(state, started) {
+                            RunState::None if refused => {
+                                return Err(self.staging_or(E_ID_WRITE)?);
+                            }
                             RunState::None => {
                                 self.retries += 1;
                                 continue 'run;
@@ -2460,6 +2521,7 @@ impl Proto {
             }
             let state = self.ask(xid)?;
             match settled(state, started) {
+                RunState::None if refused => return Err(self.staging_or(E_ID_WRITE)?),
                 RunState::None if attempts < RUN_ATTEMPTS => {
                     self.retries += 1;
                     continue 'run;
@@ -2532,6 +2594,7 @@ impl Proto {
             if round < 2 {
                 match self.query(xid).map_err(ran)? {
                     RunState::Done(fresh) => status = fresh,
+                    RunState::OutputGone => return Err(Fail::Soft(E_OUTPUT_LOST.into())),
                     _ => return Err(ran(self.exhausted())),
                 }
             }
@@ -2700,6 +2763,52 @@ mod tests {
                 assert!(!line.contains("[!"), "{line}");
             }
         }
+        let line = full_staging_cleanup("abcdefgh123");
+        assert!(line.len() < 500, "{}", line.len());
+        assert!(!line.contains(['\'', '"']), "{line}");
+        assert!(!line.contains("[!"), "{line}");
+    }
+
+    /// The typed staging-name rule accepts exactly what the guarded one
+    /// accepts, except the bookkeeping a full-staging cleanup keeps.
+    #[cfg(unix)]
+    #[test]
+    fn typed_staging_name_rule_matches_the_guarded_one() {
+        let names: Vec<&str> = concat!(
+            "o|y|h|h.n|q|g|t|p|g.0|g.12|g.|g.1x|g.1.2|1.s|12.i|3.o|3.e|3.r|3.b|3.t|3.p|3.q|",
+            "3.x|3.ss|3.s.0|3.i.17|3.o.1|3.s.|3.s.1x|3.i.2.4|3.s.s|12.notes|12.notes.s|1x.o|",
+            "x.s|.s|s|12|12.|-1.s|1-2.s|h.n.1|t.s|notes.txt|9.o |g x|1.s.2 3"
+        )
+        .split('|')
+        .collect();
+        let script: String = names
+            .iter()
+            .map(|n| {
+                format!(
+                    "n='{n}'; k=1\n{STAGING_NAME}\ng=$k\n{STAGING_NAME_TYPED}\necho \"{n}|$g|$k\"\n"
+                )
+            })
+            .collect();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().count(), names.len(), "{text}");
+        for line in text.lines() {
+            let mut parts = line.rsplitn(3, '|');
+            let (typed, guarded, name) = (
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+            );
+            let kept = ["o", "y", "h", "q"].contains(&name);
+            let expect = if kept { "" } else { guarded };
+            assert_eq!(typed, expect, "{name:?}: guarded rule says {guarded:?}");
+        }
+        // Spot checks of the guarded rule itself.
+        assert!(text.contains("3.s.0|1|1") && text.contains("12.notes||"));
     }
 
     #[test]
