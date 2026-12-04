@@ -37,7 +37,7 @@ async function bridgeAdmission() {
     window:{__TAURI__:{core:{invoke:async(_request,{command})=>{
       calls.push(command);
       if(command==='language-set' && initializationFailures-->0)throw new Error('transient menu failure');
-      if(command==='save')await new Promise(resolve=>{releaseWrite=resolve;});
+      if(command==='device-request')await new Promise(resolve=>{releaseWrite=resolve;});
       return command;
     }},event:{listen:async()=>()=>{}}},dispatchEvent(){}},CustomEvent:class{}});
   vm.runInContext(fs.readFileSync('src/renderer/bridge.js','utf8'),ctx);
@@ -45,11 +45,12 @@ async function bridgeAdmission() {
   const api=ctx.window.projection;
   assert.equal(await api['device-list'](),'device-list');
   assert.equal(calls.filter(command=>command==='language-set').length,2,'Failed startup locale can be retried');
-  const writing=api.save({});
+  // A device write admitted before the switch, as DeviceApp.rpc sends it.
+  const writing=api['device-request']({apiVersion:1,session:{id:'profile-a',generation:1},operation:'files.write',input:{path:'/tmp/a',version:'v',content:'x'}});
   assert.equal(api.beginLanguageChange(),false,'Queued requests block language changes before native invocation');
   await new Promise(resolve=>setImmediate(resolve));releaseWrite();await writing;
   assert.equal(api.beginLanguageChange(),true);
-  for(const command of ['save','html-write','custom-read','device-request']) {
+  for(const command of ['device-request','device-connect','device-disconnect','history-write','html-write','custom-read']) {
     const before=calls.length;await assert.rejects(api[command]({}),/Changing language/);assert.equal(calls.length,before,'Paused requests never reach native');
   }
   assert.equal(await api['preferences-save']({}),'preferences-save','Required settings flush remains allowed');
@@ -79,7 +80,9 @@ async function switching(overrides={}) {
   return setup;
 }
 (async()=>{
-  for(const overrides of [{dirty:()=>true},{state:{busy:1}},{htmlApps:{opening:new Map(),running:new Map([['app',{pending:1}]])}}]){
+  // Unsaved text or a running operation in a device window, a busy desktop or a pending HTML App call blocks the switch.
+  const deviceRuntime=overrides=>new Map([['profile-a',{dirty:()=>false,pending:new Set(),...overrides}]]);
+  for(const overrides of [{deviceApps:{runtimes:deviceRuntime({dirty:()=>true})}},{deviceApps:{runtimes:deviceRuntime({pending:new Set(['editor'])})}},{state:{busy:1}},{htmlApps:{opening:new Map(),running:new Map([['app',{pending:1}]])}}]){
     const result=await switching(overrides);assert.equal(result.result,false);assert.equal(result.storage.get('projection.language'),'zh-TW');assert(!result.reloaded);
   }
   for(const overrides of [{ask:async()=>false},{flushDevicePreferences:async()=>{throw new Error('disk full');}},{api:{'language-set':async()=>{throw new Error('native failure');}}}]){

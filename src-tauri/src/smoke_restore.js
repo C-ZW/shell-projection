@@ -27,11 +27,17 @@
     check(document.querySelector(`${ns} [data-target="reader"]`).value === profile, 'offline binding retained');
     check(document.querySelector(`${ns} .custom-status`).textContent.includes('原裝置'), 'offline status visible');
     check(!document.querySelector(`${ns} .custom-output`), 'offline app did not run');
-    const connected = await api.connect({ type: 'local' }); check(connected.profile.id === profile, 'reconnection kept identity');
+    // Reconnect this Mac the way a user does: Settings > Advanced > Open local Mac tools.
+    document.querySelector('#system-menu-button').click(); document.querySelector('#system-menu [data-view="settings"]').click();
+    document.querySelector('#advanced-settings').open = true; document.querySelector('#advanced-local-open').click();
+    await wait(() => deviceApps.entries.some(entry => entry.profile.type === 'local' && entry.state === 'connected'), 'local device reconnected from Settings');
+    const connected = deviceApps.entries.find(entry => entry.profile.type === 'local' && entry.state === 'connected');
+    check(connected.profile.id === profile && deviceApps.runtimes.get(profile)?.tools.has('files'), 'reconnection kept identity');
     await wait(() => document.querySelector(`${ns} [data-source="notes"] .custom-output`)?.textContent === notes.definition.inputs[1].default, 'same target reconnect resumes reads');
     const context = await api['custom-context']();
+    check(context.sessions[profile] === connected.generation, 'custom apps see the reconnected session');
     let denied = false;
-    try { await api['custom-read']({ id: notes.id, revision: notes.revision, operation: 'notes', parameters: {}, generation: context.generation, bindings: { reader: `profile-${'0'.repeat(64)}`, writer: 'local' } }); } catch { denied = true; }
+    try { await api['custom-read']({ id: notes.id, revision: notes.revision, operation: 'notes', parameters: {}, generations: { ...context.sessions, [`profile-${'0'.repeat(64)}`]: connected.generation }, bindings: { reader: `profile-${'0'.repeat(64)}`, writer: 'local' } }); } catch { denied = true; }
     check(denied, 'different profile cannot use active session');
     const reset = [...document.querySelectorAll(`${selector} button`)].find(button => button.textContent === '恢復使用設定'); reset.click();
     await wait(() => document.querySelector(`${selector} [data-target="device"]`).value === '', 'reset clears remembered binding');

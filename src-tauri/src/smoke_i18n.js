@@ -52,7 +52,7 @@
     return runtime;
   };
   try {
-    await wait(() => typeof changeInterfaceLanguage === 'function' && window.projection && document.querySelector('#view-editor .window-titlebar'), 'i18n desktop ready');
+    await wait(() => typeof changeInterfaceLanguage === 'function' && window.projection && typeof openDevice === 'function' && document.querySelector('#view-settings .window-titlebar'), 'i18n desktop ready');
     if (window.__smokeI18nIsolationProbe) {
       check(uiLocale()==='zh-TW'&&document.documentElement.lang==='zh-TW','a distinct root starts in Traditional Chinese while the original root stores English');
       check(localStorage.getItem('projection.language')===null&&localStorage.getItem(phaseKey)===null&&localStorage.getItem(sessionKey)===null,'a distinct root has no language preference, test phase, or saved session marker');

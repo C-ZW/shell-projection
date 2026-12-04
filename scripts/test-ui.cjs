@@ -11,6 +11,9 @@ const { printSmokeProgress } = require('./smoke-progress.cjs');
   execFileSync('cargo', ['build', '--locked', '-p', 'shell-projection'], { stdio: 'inherit' });
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'projection-tauri-'));
   await fs.writeFile(path.join(root, 'device.conf'), 'mode=headless\n');
+  // A directory with known entries: the device file manager must show exactly these.
+  await fs.mkdir(path.join(root, 'listing', 'nested'), { recursive: true });
+  for (const name of ['alpha.txt', 'beta.conf', '.hidden-note']) await fs.writeFile(path.join(root, 'listing', name), `${name}\n`);
   let fixtureResult;
   const server = http.createServer(async (request, response) => {
     if (request.url === '/result' && request.method === 'POST') {
@@ -25,7 +28,7 @@ const { printSmokeProgress } = require('./smoke-progress.cjs');
         const results = { loaded: true, nativeDenied: false, eventsDenied: false };
         const native = window.__TAURI__;
         try { if (!native) throw new Error('No native bridge'); await native.core.invoke('request', { command: 'profiles' }); } catch { results.nativeDenied = true; }
-        try { if (!native) throw new Error('No native bridge'); await native.event.listen('terminal-data', () => {}); } catch { results.eventsDenied = true; }
+        try { if (!native) throw new Error('No native bridge'); await native.event.listen('device-terminal', () => {}); } catch { results.eventsDenied = true; }
         await fetch('/result', { method: 'POST', body: JSON.stringify(results) });
       })();
     </script>`);
