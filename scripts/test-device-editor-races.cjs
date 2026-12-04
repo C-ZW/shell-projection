@@ -72,7 +72,7 @@ class FakeElement {
 }
 
 function load({ loading = false } = {}) {
-  const backend = { requests: [], history: [], handlers: {}, deviceLists: 0 };
+  const backend = { requests: [], history: [], handlers: {}, deviceLists: 0, list: [], subscribers: {} };
   const asks = [], toasts = [], picks = [];
   const windowsStub = {
     windows: new Map(),
@@ -83,9 +83,9 @@ function load({ loading = false } = {}) {
   const automatic = { 'history.files': { files: [] }, 'history.versions': { versions: [] }, 'history.snapshots': { snapshots: [] } };
   const pending = (list, request) => new Promise((resolve, reject) => { list.push({ ...request, resolve, reject }); if (request.operation in automatic) resolve(automatic[request.operation]); });
   const api = new Proxy({}, { get(_target, name) {
-    if (name === 'subscribe') return () => {};
+    if (name === 'subscribe') return (topic, listener) => { (backend.subscribers[topic] ||= []).push(listener); };
     if (name === 'preferences-load') return async () => ({ version: 1, windows: {}, associations: {} });
-    if (name === 'device-list') return async () => { backend.deviceLists++; return []; };
+    if (name === 'device-list') return async () => { backend.deviceLists++; return structuredClone(backend.list); };
     if (name === 'device-request') return envelope => pending(backend.requests, { operation: envelope.operation, input: envelope.input, generation: envelope.session.generation });
     if (typeof name === 'string' && name.startsWith('device-pick')) return async () => { picks.push(name); return null; };
     if (name === 'history-read' || name === 'history-write') return envelope => pending(backend.history, { kind: name, operation: envelope.operation, input: envelope.input, generation: envelope.session?.generation ?? null });
@@ -112,11 +112,13 @@ function load({ loading = false } = {}) {
     parent: value => value.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/', drawIcon() {}, drawFileIcon() {},
     displayFileType: type => type, closeMenus() {}, showMenu() {}, openConnect() {}, desktopAction() {}, showView() {},
     openExternalEditor() {}, openExternalCopies() {}, requestAnimationFrame: callback => setImmediate(callback),
-    Terminal: class { loadAddon() {} open() {} onData() {} onResize() {} focus() {} reset() {} write() {} },
+    // Keeps what is on screen: reset clears it.
+    Terminal: class { constructor() { this.output = ''; } loadAddon() {} open() {} onData() {} onResize() {} focus() {} reset() { this.output = ''; } write(data) { this.output += data; } },
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} },
   });
   for (const file of ['device-apps.js', 'device-files.js', 'device-history.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer', file), 'utf8'), context, { filename: file });
-  return { context, backend, asks, toasts, picks, automatic, finishLoading: () => loaded.splice(0).forEach(listener => listener()) };
+  const emit = (topic, payload) => { for (const listener of backend.subscribers[topic] || []) listener(payload); };
+  return { context, backend, asks, toasts, picks, automatic, emit, finishLoading: () => loaded.splice(0).forEach(listener => listener()) };
 }
 
 function setup() {
@@ -668,6 +670,94 @@ const tests = {
     const dir = await h.request('files.remove', 'remove d');
     assert.deepEqual(JSON.parse(JSON.stringify(dir.input)), { path: '/root/d', directory: true });
     dir.resolve(null); await deleting;
+  },
+  // An open document belongs to the login that supplied it. After the connection changed (a new
+  // serial login may hold the same bytes at that path), Save keeps the draft and writes only after
+  // an explicit choice; Reload is the other way out.
+  async 'save after a generation change asks before writing to the new login'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/a.txt', 'one\n');
+    h.type('draft\n');
+    r.update({ ...h.entry, generation: 2 });
+    r.save.click();
+    for (let i = 0; i < 20; i++) await tick();
+    assert.ok(!h.backend.requests.some(item => item.operation === 'files.write'), 'the draft was written to the new login without asking');
+    const question = await h.nextAsk('save to the new login');
+    assert.ok(r.editorPath.textContent.includes('先前的連線'), `the editor does not say where the file came from: ${r.editorPath.textContent}`);
+    question.resolve(false);
+    for (let i = 0; i < 20; i++) await tick();
+    assert.ok(!h.backend.requests.some(item => item.operation === 'files.write'), 'a declined question still wrote');
+    assert.equal(r.editorText.value, 'draft\n', 'the draft was not kept');
+    assert.ok(r.dirty());
+    r.save.click();
+    (await h.nextAsk('save to the new login again')).resolve(true);
+    const write = await h.request('files.write', 'the chosen save');
+    assert.equal(write.generation, 2);
+    assert.deepEqual(JSON.parse(JSON.stringify(write.input)), { path: '/a.txt', version: 'v-one\n', content: 'draft\n' });
+    write.resolve({ path: '/a.txt', content: 'draft\n', version: 'v-draft' });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.equal(r.file.generation, 2, 'the saved document belongs to the login it was written to');
+    h.type('more\n'); r.save.click();
+    for (let i = 0; i < 20; i++) await tick();
+    assert.ok(!h.asks.some(item => !item.done), 'a document of the current login asked again');
+    (await h.request('files.write', 'a plain save')).resolve({ path: '/a.txt', content: 'more\n', version: 'v-more' });
+    for (let i = 0; i < 20; i++) await tick();
+    // Reload after another change re-pins the document without a question at Save.
+    r.update({ ...h.entry, generation: 3 });
+    const reloading = r.reloadEditorFile();
+    (await h.request('files.read', 'reload under the new login')).resolve({ path: '/a.txt', content: 'three\n', version: 'v-three' });
+    await reloading;
+    assert.equal(r.file.generation, 3);
+    h.type('after reload\n'); r.save.click();
+    for (let i = 0; i < 20; i++) await tick();
+    assert.ok(!h.asks.some(item => !item.done), 'Save asked after a reload under the current login');
+    assert.equal((await h.request('files.write', 'save after reload')).generation, 3);
+  },
+  // serial.probe answers with the reference of its own transition: the window adopts it at once, so
+  // terminal output of the new generation (which can arrive before that answer or the device list)
+  // is shown, not dropped, and a later reset does not wipe it.
+  async 'a serial transition adopts its own generation and keeps the console text of it'() {
+    const h = load();
+    const entry = { profile: { id: 'profile-ser', label: 'Serial', type: 'serial', path: '/dev/x' }, generation: 3, state: 'serial-login', info: null };
+    const r = vm.runInContext('(entry => { const runtime = new DeviceApp(entry); deviceApps.runtimes.set(entry.profile.id, runtime); return runtime; })', h.context)(entry);
+    r.create('terminal');
+    const pending = name => until(() => h.backend.requests.find(item => item.operation === name && !item.done), name).then(() => { const found = h.backend.requests.find(item => item.operation === name && !item.done); found.done = true; return found; });
+    r.serialProbe.click();
+    const probe = await pending('serial.probe');
+    assert.equal(probe.generation, 3);
+    h.emit('device-terminal', { id: 'profile-ser', generation: 4, data: 'gui-start ' });
+    probe.resolve({ session: { id: 'profile-ser', generation: 4 }, state: 'connected', info: { home: '/root', writable: true } });
+    for (let i = 0; i < 40; i++) await tick();
+    assert.equal(r.entry.generation, 4, 'the window did not adopt the generation of its own probe');
+    assert.equal(r.entry.state, 'connected');
+    assert.ok(r.term.output.includes('gui-start'), `output of the new login was lost: ${JSON.stringify(r.term.output)}`);
+    // Back to the console: the console prints before the answer arrives.
+    const back = r.backToConsole();
+    const release = await pending('serial.probe');
+    assert.equal(release.input, false);
+    h.emit('device-terminal', { id: 'profile-ser', generation: 5, data: 'login: ' });
+    release.resolve({ session: { id: 'profile-ser', generation: 5 }, state: 'serial-login', info: null });
+    await back;
+    assert.equal(r.entry.generation, 5);
+    assert.ok(r.term.output.includes('login: '), `the console prompt was lost: ${JSON.stringify(r.term.output)}`);
+    // Output of an older generation is never shown.
+    h.emit('device-terminal', { id: 'profile-ser', generation: 4, data: 'stale' });
+    assert.ok(!r.term.output.includes('stale'));
+  },
+  // A shell lost on its own (reboot, logout) gets a new generation before devices-changed has been
+  // handled: what the console prints meanwhile shows up once the window follows the device list.
+  async 'console text of a fallback survives the terminal reset'() {
+    const h = load();
+    const entry = { profile: { id: 'profile-ser', label: 'Serial', type: 'serial', path: '/dev/x' }, generation: 4, state: 'connected', info: { home: '/root', writable: true } };
+    const r = vm.runInContext('(entry => { const runtime = new DeviceApp(entry); deviceApps.runtimes.set(entry.profile.id, runtime); return runtime; })', h.context)(entry);
+    r.create('terminal');
+    h.emit('device-terminal', { id: 'profile-ser', generation: 4, data: 'old shell ' });
+    h.emit('device-terminal', { id: 'profile-ser', generation: 6, data: 'U-Boot 2024 ' });
+    h.backend.list = [{ ...entry, generation: 6, state: 'serial-login', info: null }];
+    await vm.runInContext('refreshDevices()', h.context);
+    assert.equal(r.entry.generation, 6);
+    assert.ok(r.term.output.includes('U-Boot 2024'), `the reboot text was lost: ${JSON.stringify(r.term.output)}`);
+    assert.ok(!r.term.output.includes('old shell'), 'the reset kept the previous shell output');
   },
   // Without PC-side tools (web server on Linux) Open With does not offer the external editor.
   async 'open with hides the external editor without local tools'() {
