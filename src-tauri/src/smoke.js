@@ -96,13 +96,13 @@
     // Run Command and Task Manager from the system menu open this device's tools.
     launch('launcher');
     const launcher = runtime.tools.get('launcher');
-    check(launcher && windows.windows.get(launcher.id).open && document.querySelector('#view-launcher')?.hidden !== false, 'system menu opens the device Run Command window');
+    check(launcher && windows.windows.get(launcher.id).open && windows.active === launcher.id, 'system menu opens the device Run Command window');
     runtime.commandCwd.value = root; runtime.commandInput.value = "printf 'Rust driver'; exit 3"; runtime.commandInput.form.requestSubmit();
     await wait(() => !runtime.pending.has('launcher') && /^Exit 3 · /.test(launcher.status.textContent), 'command');
     check(launcher.body.querySelector('pre.output').textContent === 'Rust driver', 'stdout');
     launch('processes');
     const processes = runtime.tools.get('processes');
-    check(processes && windows.windows.get(processes.id).open && document.querySelector('#view-processes')?.hidden !== false, 'system menu opens the device Task Manager window');
+    check(processes && windows.windows.get(processes.id).open && windows.active === processes.id, 'system menu opens the device Task Manager window');
     await wait(() => !runtime.pending.has('processes') && processes.body.querySelector('.device-file-row'), 'macOS processes');
     check(/^\d+ 個程序 · /.test(processes.status.textContent) && Number(processes.status.textContent.split(' ')[0]) === processes.body.querySelectorAll('.device-file-row').length, `process count: ${processes.status.textContent}`);
     await wait(async () => { try { return JSON.parse((await rpc('files.read', `${root}/web-fixture-result.json`)).content).nativeDenied; } catch { return false; } }, 'external webview loads and cannot access native API');

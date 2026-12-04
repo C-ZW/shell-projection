@@ -9,8 +9,6 @@ const desktopIcons = {
   launcher: '<rect x="8" y="8" width="48" height="48" rx="12" fill="#c4b7f2"/><path d="m28 18 17 14-17 14Z" fill="#574b85"/>',
   processes: '<rect x="7" y="9" width="50" height="46" rx="8" fill="#243b41" stroke="#8bc4b1" stroke-width="2"/><path d="M13 23h38M13 33h38M13 43h38M23 16v32M33 16v32M43 16v32" stroke="#4c6c6b" stroke-width=".8"/><path d="m12 38 10-1 7-16 8 26 7-14h9" stroke="#a7e0a4" stroke-width="3" fill="none" stroke-linejoin="round"/>',
   settings: '<rect x="8" y="8" width="48" height="48" rx="12" fill="#b9c6d3"/><path d="M17 21h30M17 32h30M17 43h30" stroke="#536b80" stroke-width="3" stroke-linecap="round"/><circle cx="26" cy="21" r="5" fill="#edf5fa" stroke="#536b80" stroke-width="2"/><circle cx="40" cy="32" r="5" fill="#edf5fa" stroke="#536b80" stroke-width="2"/><circle cx="27" cy="43" r="5" fill="#edf5fa" stroke="#536b80" stroke-width="2"/>',
-  desktop: '<rect x="7" y="10" width="50" height="39" rx="4" fill="#98bdd3"/><path d="M11 15h42v29H11Z" fill="#3f6d85"/><path d="m11 38 13-10 13 9 16-15v22H11Z" fill="#75abb8"/><path d="M24 56h16M32 49v7" stroke="#c4d7df" stroke-width="3" stroke-linecap="round"/>',
-  drive: '<rect x="10" y="9" width="44" height="47" rx="6" fill="#b2c5cf"/><rect x="15" y="42" width="34" height="8" rx="3" fill="#6b818d"/><circle cx="44" cy="46" r="2" fill="#b0f5c2"/>',
   connection: '<rect x="8" y="8" width="48" height="48" rx="12" fill="#a7d5c4"/><path d="M22 30v-9a10 10 0 0 1 20 0v4M42 34v9a10 10 0 0 1-20 0v-4m-5-4 5-5 5 5m10-6 5 5 5-5" stroke="#376a5e" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
   projection: '<path d="m10 18 19-9 25 11-22 11Zm0 11 22 11 22-11M10 40l22 11 22-11" stroke="currentColor" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
   file: '<path d="M15 6h24l12 12v39H15Z" fill="#e3ebed"/><path d="M39 6v13h12" fill="#9db1c0"/><path d="M23 29h20M23 37h20M23 45h14" stroke="#91a6b7" stroke-width="2"/>',
@@ -60,11 +58,11 @@ function drawFileIcon(node, entry) {
 document.querySelectorAll('[data-icon]').forEach(node => drawIcon(node, node.dataset.icon));
 
 class DesktopWindowManager {
-  constructor({ onFocus, beforeClose }) {
-    this.windows = new Map(); this.active = null; this.order = 10; this.onFocus = onFocus; this.beforeClose = beforeClose;
+  constructor({ onFocus }) {
+    this.windows = new Map(); this.active = null; this.order = 10; this.onFocus = onFocus;
     this.desktop = document.querySelector('#desktop');
-    const labels = { files: t("檔案管理器","File Manager"), editor: t("文字編輯器","Text Editor"), launcher: t("執行命令","Run Command"), processes: t("工作管理員","Task Manager"), terminal: t("終端機","Terminal"), settings: t("系統設定","Settings"), webapps: t("網頁應用","Web Apps"), customapps: t("自訂 App","Custom Apps"), appbuilder: t("App 編輯器","App Builder") };
-    const icons = { files: 'folder', editor: 'editor', launcher: 'launcher', processes: 'processes', terminal: 'terminal', settings: 'settings', webapps: 'web', customapps: 'launcher', appbuilder: 'editor' };
+    const labels = { settings: t("系統設定","Settings"), webapps: t("網頁應用","Web Apps"), customapps: t("自訂 App","Custom Apps"), appbuilder: t("App 編輯器","App Builder") };
+    const icons = { settings: 'settings', webapps: 'web', customapps: 'launcher', appbuilder: 'editor' };
     for (const [id, label] of Object.entries(labels)) this.register(id, label, icons[id], document.querySelector(`#view-${id}`));
     window.addEventListener('resize', () => { for (const id of this.windows.keys()) this.applyRect(id); });
   }
@@ -82,7 +80,7 @@ class DesktopWindowManager {
       const icon = document.createElement('i'); drawIcon(icon, iconType);
       const text = document.createElement('span'); text.textContent = label; title.append(icon, text);
       header.append(controls, title); node.prepend(header);
-      const initial = { x: 135 + index * 30, y: 48 + index * 24, width: id === 'settings' ? 600 : id === 'launcher' ? 720 : 920, height: id === 'settings' ? 565 : 580 };
+      const initial = { x: 135 + index * 30, y: 48 + index * 24, width: id === 'settings' ? 600 : 920, height: id === 'settings' ? 565 : 580 };
       this.windows.set(id, { node, label, title: text, icon: iconType, open: false, minimized: false, maximized: false, rect: initial });
       this.applyRect(id);
       node.addEventListener('pointerdown', () => this.focus(id));
@@ -120,7 +118,7 @@ class DesktopWindowManager {
   async close(id) {
     const w = this.windows.get(id); if (w.closing) return;
     w.closing = true;
-    try { if (w.beforeClose && !await w.beforeClose()) return; if (this.beforeClose && !await this.beforeClose(id)) return; w.open = false; w.minimized = false; w.node.hidden = true; w.onClose?.(); this.nextFocus(id); this.syncDock(); }
+    try { if (w.beforeClose && !await w.beforeClose()) return; w.open = false; w.minimized = false; w.node.hidden = true; w.onClose?.(); this.nextFocus(id); this.syncDock(); }
     finally { w.closing = false; }
   }
   minimize(id) { const w = this.windows.get(id); w.minimized = true; w.node.hidden = true; this.nextFocus(id); this.syncDock(); }

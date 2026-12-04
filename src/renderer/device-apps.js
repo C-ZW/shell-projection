@@ -38,12 +38,10 @@ function renderDevices() {
     shortcut.append(deviceIcon(), element('span', title), element('small', deviceConnectionLabel(entry)));
     desktopAction(shortcut, () => openDevice(entry)); shortcuts.append(shortcut);
   }
-  if (!state.connected) {
-    const count = deviceApps.entries.filter(entry => entry.profile.type !== 'local' && entry.state !== 'disconnected').length;
-    $('#connection-state').replaceChildren(element('i'), document.createTextNode(t("{count} 台裝置已連線",count===1?"{count} device connected":"{count} devices connected",{count})));
-    $('#connection-state').classList.toggle('connected', count > 0);
-    $('#footer-target').textContent = count ? t("裝置視窗各自連線","Each device window has its own connection") : 'Shell Projection';
-  }
+  const count = deviceApps.entries.filter(entry => entry.profile.type !== 'local' && entry.state !== 'disconnected').length;
+  $('#connection-state').replaceChildren(element('i'), document.createTextNode(t("{count} 台裝置已連線",count===1?"{count} device connected":"{count} devices connected",{count})));
+  $('#connection-state').classList.toggle('connected', count > 0);
+  $('#footer-target').textContent = count ? t("裝置視窗各自連線","Each device window has its own connection") : 'Shell Projection';
 }
 async function refreshDevices() {
   if (deviceApps.starting) await deviceApps.starting;
@@ -73,7 +71,6 @@ function deviceTool(view) {
   if (!['files', 'editor', 'launcher', 'processes', 'terminal'].includes(view)) return false;
   const runtime = deviceApps.runtimes.get(deviceApps.selected);
   if (!runtime) {
-    if (state.connected) return false; // Existing IPC clients retain their explicit legacy session.
     showView('settings'); toast(t("先開啟要操作的裝置","Open the device you want to use first.")); return true;
   }
   runtime.open(view); return true;
