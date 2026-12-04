@@ -19,9 +19,9 @@ The desktop maps common core error messages to English at the UI boundary (`src/
 }
 ```
 
-Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection. Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. The desktop's older unversioned request shape remains available for compatibility, but new clients must use v1.
+Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection, and on a serial connection one shell of it: taking a shell over (`serial.probe`), losing it (reboot, logout) and returning to the console (`serial.probe` with `false`) each issue a new generation, so a reference issued under one login never acts under another (`STALE_SESSION`). Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. The desktop's older unversioned request shape remains available for compatibility, but new clients must use v1.
 
-A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the strategy resolved for each operation when the target was probed, and connection restrictions:
+A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the strategy resolved for each operation when the target was probed, and connection restrictions. Before the probe (`info` is `null`, as on a serial session waiting for login) only `terminal.*` and `serial.probe` are supported; every other operation is reported unsupported and refused with `UNSUPPORTED_OPERATION`:
 
 ```json
 {
@@ -99,7 +99,7 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Session | `terminal.open` | `null` | `true` |
 | Session | `terminal.write` | Text | `null` |
 | Session | `terminal.resize` | `{cols, rows}` | `null` |
-| Session | `serial.probe` | `null` | Device information after switching to GUI mode |
+| Session | `serial.probe` | `null`, or `false` to return to the console | Device information after switching to GUI mode (`null` after `false`). Taking a shell over or releasing one registers a new generation, announced with `devices-changed`; a probe while GUI mode still holds the session's shell keeps the generation |
 
 PC-side file history and snapshots use a separate envelope addressed by device id (`history.devices`, `history.files`, `history.versions`, `history.get`, `history.snapshots`, `history.snapshot.get`, `history.diff`, `history.snapshot.create`, `history.restore`, `history.snapshot.delete`). When history is attached to a session, `files.write`/`files.create` results may include `historyWarning`, and `files.rename`/`files.remove`/`files.install` return `{historyWarning}` instead of `null` when a previous state could not be stored. See [file history](history.md).
 

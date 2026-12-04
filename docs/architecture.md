@@ -68,7 +68,7 @@ renderer ── bridge.js ── transport ──┬─ Tauri IPC ────�
 
 ## 桌面
 
-桌面維護以連線設定 ID 為鍵的 session 登錄（`crates/service/src/devices.rs`）。每個 session 有獨立的 driver、寫入佇列與遞增的 generation，同時可以有多個本機、SSH 與 Serial session。`device-request` 需要 profile ID 與 generation；請求在分派前、完成後都會檢查，寫入在取得 session 寫入鎖之後再檢查一次。
+桌面維護以連線設定 ID 為鍵的 session 登錄（`crates/service/src/devices.rs`）。每個 session 有獨立的 driver、寫入佇列與遞增的 generation，同時可以有多個本機、SSH 與 Serial session。Serial 連線的每個 shell 各有自己的 generation：接管（啟用 GUI 模式）、shell 消失（重新開機、登出）與回到主控台時，同一個 driver 與寫入佇列以新的 generation 重新登錄，前一個登入發出的參照（例如外部編輯副本）就此失效。同一個連線設定同時只允許一個連線動作（其餘回報「正在連線，請稍候」）；不同裝置的連線互不等待，慢的 SSH 連線或尚未回答的主機指紋確認不會擋住其他裝置。程式結束開始後不再建立新的連線。`device-request` 需要 profile ID 與 generation；請求在分派前、完成後都會檢查，寫入在取得 session 寫入鎖之後再檢查一次。
 
 `src/renderer/device-apps.js` 為每個裝置建立各自的工具視窗，每個視窗保留自己的檔案列表、編輯器緩衝、命令輸出與終端機。焦點只影響共用啟動器要開哪個裝置，不會改變既有視窗的目標。關閉視窗不中斷連線；明確中斷只影響所選裝置；結束程式時中斷全部連線。PTY 事件帶有 profile ID 與 generation，只送給受信任的主視窗。桌面沒有「目前裝置」的 IPC：每個裝置請求都指明 profile ID 與 generation。
 
