@@ -91,6 +91,7 @@ const errorI18nExact = new Map([
   ['不以資料夾覆寫檔案', 'A folder cannot overwrite a file.'],
   ['目的項目已變更或不是一般檔案', 'The destination has changed or is not a regular file.'],
   ['檔案已變更或是符號連結，請重新讀取資訊', 'The file has changed or is a symbolic link. Read its details again.'],
+  ['上層目錄已變更（例如已換成符號連結），未進行變更', 'A parent directory has changed (for example, it was replaced by a symbolic link). Nothing was changed.'],
   ['目的位置必須是一般資料夾（不跟隨符號連結）', 'The destination must be a regular folder. Symbolic links are not followed.'],
   ['来源不能重複或包含彼此', 'Source paths must not overlap or contain duplicates.'],
   ['來源不能重複或包含彼此', 'Source paths must not overlap or contain duplicates.'],
@@ -273,6 +274,9 @@ const errorI18nPatterns = [
   [/^最多可保存 (\d+) 個連線$/, (_, count) => `At most ${count} connections can be saved.`],
   [/^最多可加入 (\d+) 個網頁應用$/, (_, count) => `At most ${count} web apps can be added.`],
   [/^最多 (\d+) 個自訂 App$/, (_, count) => `At most ${count} custom apps can be installed.`],
+  [/^歷史：([\s\S]+) 在目前內容存到 PC 期間已變更，存下的副本不是這次變更要取代的內容；未寫入任何內容$/, (_, path) => `History: ${path} changed while its current content was being stored on the PC, so the stored copy is not what this change would replace. Nothing was written.`],
+  [/^歷史：無法計算 ([\s\S]+) 目前內容的雜湊值來與存到 PC 的副本比對，這次變更將無法復原；未寫入任何內容$/, (_, path) => `History: the current content of ${path} could not be hashed to compare it with the copy stored on the PC, so this change could not be undone. Nothing was written.`],
+  [/^歷史：([\s\S]+) 在還原寫入內容後已變更，未套用記錄的權限$/, (_, path) => `History: ${path} changed after the restore wrote its content, so the recorded mode was not applied.`],
   [/^無法啟動預設文字編輯器：([\s\S]*)$/, (_, detail) => `Could not launch the default text editor: ${detail}`],
   [/^無法讀取資料夾：([\s\S]*)$/, (_, detail) => `Could not read the folder: ${detail}`],
   [/^([A-Za-z][A-Za-z0-9_]*) 輸入無效$/, (_, field) => `Invalid input for ${field}.`],
@@ -287,7 +291,7 @@ const errorI18nEnglishPrefixes = [
   'Could not launch the default text editor:', 'Could not read the folder:', 'This device does not support ',
   'Transfer cleanup failed.', 'Invalid input for ', 'Invalid numeric value for ',
   'The device lacks the required tool ', 'The device has no grep; content search runs on the PC',
-  'Cannot write to the device staging folder', 'The serial lock folder is not private:',
+  'Cannot write to the device staging folder', 'The serial lock folder is not private:', 'History: ',
 ];
 function localizeError(message, code) {
   const original = String(message ?? '');

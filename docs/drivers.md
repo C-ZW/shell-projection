@@ -136,6 +136,7 @@ fn example() -> shell_projection_core::Result<()> {
 - **chunk 替代**：`tail -c +N` 在部分 BusyBox 版本上會從頭讀取，大型檔案較慢。
 - **儲存替代**：沒有 `cp` 時以 `chmod` 套用原檔權限位元；擁有者與時間不保留（`owner-not-preserved`、`times-not-preserved`）。
 - **傳輸**：複本取得來源的完整權限（含 setuid／setgid／sticky，三位或四位八進位），檔案與資料夾皆同；擁有者、時間與 ACL 不保留，裝置的 `chmod` 仍可能略去非 root 使用者不得設定的位元。開始前先決定每個來源的目的名稱：兩個來源同名（或與待完成剪下的複本同名）時，除「重新命名」外整批拒絕；覆寫前也確認目的項目不是本批（或先前工作）安裝的複本，即使名稱拼法不同（不分大小寫的檔案系統）或經由符號連結。同一裝置上，以 `test -ef`（裝置與 inode）並從目的資料夾以 `cd -P ..` 逐層往上比對，確認目的資料夾不是來源本身或其中的資料夾，目的項目也不是來源本身；經符號連結（`/view` → `/disk`）的路徑同樣會被拒絕。此檢查在複製前、剪下刪除來源前、以及重試完成剪下前各做一次；shell 不支援 `-ef` 或 `cd -P` 時，同裝置傳輸以錯誤結束，不會略過檢查。
+- **歷史還原的上層目錄檢查**：快照還原寫入路徑時，`files.create`、`files.write`、`files.append`、`files.install`、`files.chmod`、`files.remove` 會收到內部欄位 `parents`（路徑上方每一層目錄應有的型別：`directory`，或快照記錄的 `link`（含可讀到的目標）、`file`、`special`），在寫入的同一個命令開頭以 `[ -d ]`、`[ ! -L ]`、`[ -L ]` 與 `readlink` 重新檢查，任一層不符就回報 `CONFLICT`、不寫入任何東西（含旁邊的暫存檔、無雜湊工具時儲存前的裝置端副本與其刪除）。只用 shell 內建測試與 `readlink`，沒有 `stat` 的 BusyBox 也適用；需要比對連結目標而裝置沒有 `readlink` 時拒絕寫入。此欄位不在公開的操作 schema 中，但任何呼叫端（包括 MCP 的 `device_write`）都能傳入；它只增加條件，不取代各操作原有的前置條件，名稱須是寫入路徑上方的目錄，否則回報 `INVALID_REQUEST`。檢查與寫入在同一個 shell 命令中但不是原子操作：兩者之間被換成符號連結的目錄不會被發現。
 
 ### BusyBox／GNU 與 macOS（BSD）差異
 

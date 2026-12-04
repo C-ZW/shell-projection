@@ -231,6 +231,8 @@ impl ShellTarget {
             content: String,
             version: String,
         }
+        // Internal (history restores): see `parents_guard`.
+        let parents = input["parents"].clone();
         let save: Save =
             serde_json::from_value(input).map_err(|_| "INVALID_REQUEST: 儲存參數無效")?;
         let writable = self
@@ -251,6 +253,10 @@ impl ShellTarget {
         }
         let path = absolute_path(&save.path)?;
         let p = quote(&path);
+        // Every command below that writes (the copy, the save, the removal of
+        // the copy) re-tests the directories above the path first, before
+        // it creates or removes anything next to it.
+        let parents = self.parents_guard(&path, &parents)?;
         let staging = || {
             join(
                 parent(&path),
@@ -286,7 +292,7 @@ impl ShellTarget {
                 let taken = self
                     .checked(
                         &format!(
-                            "set -e; {}{}[ ! -e {o} ]; (umask 077; set -C; : > {o}); trap {} 0; cat {p} > {o}; trap - 0",
+                            "set -e; {parents}{}{}[ ! -e {o} ]; (umask 077; set -C; : > {o}); trap {} 0; cat {p} > {o}; trap - 0",
                             fail_unless(&regular_file(&p), NOT_REGULAR),
                             // Never copy more than the editor can open.
                             fail_unless(
@@ -299,7 +305,7 @@ impl ShellTarget {
                     )
                     .and_then(|_| self.read_file(copy));
                 if taken.is_err() {
-                    let _ = self.checked(&format!("rm -f {o}"), ExecOptions::default());
+                    let _ = self.checked(&format!("{parents}rm -f {o}"), ExecOptions::default());
                 }
                 taken?
             }
@@ -309,7 +315,10 @@ impl ShellTarget {
         // exit), or here when the save does not start.
         if read["version"] != save.version {
             if let Some(copy) = &snapshot {
-                let _ = self.checked(&format!("rm -f {}", quote(copy)), ExecOptions::default());
+                let _ = self.checked(
+                    &format!("{parents}rm -f {}", quote(copy)),
+                    ExecOptions::default(),
+                );
             }
             return Err(SAVE_CONFLICT.into());
         }
@@ -344,8 +353,11 @@ impl ShellTarget {
             }
         };
         let guard = fail_unless(&format!("{} && {same}", regular_file(&p)), SAVE_CONFLICT);
+        // `parents` runs before the trap that removes the copy is set: when
+        // it fails, nothing next to the path is touched, not even that copy
+        // (which then stays in the directory that was replaced).
         let script = format!(
-            "set -e; {early}{}; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; {done}trap - 0",
+            "set -e; {parents}{early}{}; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; {done}trap - 0",
             regular_file(&p),
             quote(&cleanup),
             save.content.len()
@@ -496,6 +508,8 @@ impl WriteTarget for ShellTarget {
                 }
                 let directory = input["directory"].as_bool().unwrap_or(false);
                 let command = if directory { "rmdir" } else { "rm" };
+                // Internal (history restores): see `parents_guard`.
+                let parents = self.parents_guard(&path, &input["parents"])?;
                 // Optional `expected`: a files.stat signature the file must
                 // still have, re-tested by the removing command itself.
                 let guard = match &input["expected"] {
@@ -506,7 +520,7 @@ impl WriteTarget for ShellTarget {
                     expected => self.unchanged_guard(&path, expected)?,
                 };
                 self.checked(
-                    &format!("{guard}{command} {}", quote(&path)),
+                    &format!("{parents}{guard}{command} {}", quote(&path)),
                     ExecOptions::default(),
                 )?;
                 Ok(Value::Null)

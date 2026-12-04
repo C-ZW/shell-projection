@@ -53,6 +53,18 @@ assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.read。�
 assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.chmod。缺少必要工具 chmod'),'UNSUPPORTED_OPERATION: This device does not support files.chmod. The device lacks the required tool chmod.');
 assert.equal(translate('裝置缺少 grep；內容搜尋改由 PC 進行。Serial 連線較慢，每次最多讀取 64 KiB'), 'The device has no grep; content search runs on the PC. The serial link is slow, so at most 64 KiB is read per search.');
 assert.equal(translate('UNSUPPORTED_OPERATION: 無法以內容驗證目的檔案是否已變更（裝置缺少雜湊工具且檔案超過 PC 端雜湊上限）；請改用重新命名或略過'), 'UNSUPPORTED_OPERATION: Cannot verify by content whether the destination file changed (the device has no hashing tool and the file exceeds the PC-side hashing limit). Choose rename or skip instead.');
+// History restores (crates/core/src/history): messages naming a path, and the parent re-test of the file writes.
+assert.equal(translate('CONFLICT: 上層目錄已變更（例如已換成符號連結），未進行變更'), 'CONFLICT: A parent directory has changed (for example, it was replaced by a symbolic link). Nothing was changed.');
+assert.equal(translate('INVALID_REQUEST: parents 無效'), 'INVALID_REQUEST: Invalid parents.');
+assert.equal(translate('UNSUPPORTED_OPERATION: 缺少必要工具 readlink'), 'UNSUPPORTED_OPERATION: The device lacks the required tool readlink.');
+const historyPath = '/etc/設定/app.conf';
+const stored = translate(`CONFLICT: 歷史：${historyPath} 在目前內容存到 PC 期間已變更，存下的副本不是這次變更要取代的內容；未寫入任何內容`);
+assert.equal(stored, `CONFLICT: History: ${historyPath} changed while its current content was being stored on the PC, so the stored copy is not what this change would replace. Nothing was written.`);
+assert.equal(translate(stored), stored, 'history error is idempotent');
+assert.equal(translate(`歷史：無法計算 ${historyPath} 目前內容的雜湊值來與存到 PC 的副本比對，這次變更將無法復原；未寫入任何內容`), `History: the current content of ${historyPath} could not be hashed to compare it with the copy stored on the PC, so this change could not be undone. Nothing was written.`);
+const modeNotApplied = translate(`CONFLICT: 歷史：${historyPath} 在還原寫入內容後已變更，未套用記錄的權限`);
+assert.equal(modeNotApplied, `CONFLICT: History: ${historyPath} changed after the restore wrote its content, so the recorded mode was not applied.`);
+assert.equal(translate(modeNotApplied), modeNotApplied, 'history error is idempotent');
 const filename = '/tmp/中文.txt';
 const unusualPath = '/tmp/中文.txt\n檔案已被其他程序修改。請重新開啟並合併变更後再儲存。';
 assert.equal(translate(`UNSUPPORTED_OPERATION: 無法傳輸符號連結或特殊檔案：${unusualPath}`), `UNSUPPORTED_OPERATION: Symbolic links and special files cannot be transferred: ${unusualPath}`, 'a captured path must not be recursively translated');
