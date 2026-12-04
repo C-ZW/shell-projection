@@ -23,20 +23,8 @@ pub fn describe(current: &Session) -> Result<Value> {
 pub fn disconnect(app: &tauri::AppHandle, id: &str) -> Result<()> {
     let state = app.state::<DesktopState>();
     let previous = state.sessions.lock().map_err(|_| "連線鎖錯誤")?.remove(id);
-    let legacy = {
-        let mut selected = state.session.lock().map_err(|_| "連線鎖錯誤")?;
-        if selected.as_ref().is_some_and(|s| s.profile_id == id) {
-            selected.take();
-            true
-        } else {
-            false
-        }
-    };
     if let Some(current) = previous {
         current.driver.disconnect();
-    }
-    if legacy {
-        let _ = app.emit_to("main", "session", json!({"state":"disconnected"}));
     }
     let _ = app.emit_to("main", "devices-changed", ());
     Ok(())
@@ -123,7 +111,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             }
             Ok(json!(entries))
         }
-        "device-connect" => crate::connect(app, payload, false),
+        "device-connect" => crate::connect(app, payload),
         "device-dirty" => {
             let id = input_text(&payload, "id", 160)?;
             if !id.starts_with("device-") {

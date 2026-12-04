@@ -58,7 +58,6 @@ struct DesktopState {
     custom_dirty: AtomicBool,
     custom_local: Arc<LocalTransport>,
     custom_local_writes: Mutex<()>,
-    session: Mutex<Option<Arc<Session>>>,
     sessions: Mutex<std::collections::HashMap<String, Arc<Session>>>,
     device_dirty: Mutex<std::collections::HashSet<String>>,
     generation: AtomicU64,
@@ -66,7 +65,6 @@ struct DesktopState {
     store: Mutex<ConnectionStore>,
     webapps: Mutex<shell_projection_core::webapps::WebAppStore>,
     active: AtomicUsize,
-    dirty: AtomicBool,
     closing: AtomicBool,
     confirming: AtomicBool,
     #[cfg(debug_assertions)]
@@ -88,27 +86,6 @@ fn number(input: &Value, field: &str, default: u32) -> Result<u32> {
             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
             .ok_or_else(|| format!("{field} 數值無效")),
     }
-}
-fn disconnect(app: &tauri::AppHandle) -> Result<()> {
-    let current = app
-        .state::<DesktopState>()
-        .session
-        .lock()
-        .map_err(|_| "連線鎖錯誤")?
-        .clone();
-    if let Some(current) = current {
-        devices::disconnect(app, &current.profile_id)?;
-    }
-    Ok(())
-}
-fn session(app: &tauri::AppHandle) -> Result<Arc<Session>> {
-    app.state::<DesktopState>()
-        .session
-        .lock()
-        .map_err(|_| "連線鎖錯誤")?
-        .clone()
-        .filter(|s| s.driver.transport.connected())
-        .ok_or_else(|| "請先連接裝置".into())
 }
 fn valid_session(app: &tauri::AppHandle, current: &Session) -> bool {
     devices::session(app, &current.profile_id).is_ok_and(|s| s.generation == current.generation)
@@ -134,15 +111,12 @@ fn connection_label(config: &Value, profiles: &[Value]) -> Result<Option<String>
         .filter(|label| !label.is_empty() && !label.chars().any(char::is_control))
         .map(str::to_owned))
 }
-fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value> {
+fn connect(app: &tauri::AppHandle, config: Value) -> Result<Value> {
     let state = app.state::<DesktopState>();
     let _gate = state
         .connect_gate
         .try_lock()
         .map_err(|_| "正在連線，請稍候")?;
-    if legacy && state.dirty.load(Ordering::SeqCst) {
-        return Err("請先儲存或放棄編輯變更".into());
-    }
     let profile_id = shell_projection_core::store::profile_id(&config)?;
     let label = connection_label(
         &config,
@@ -154,10 +128,6 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
             .profiles,
     )?;
     if let Ok(current) = devices::session(app, &profile_id) {
-        if legacy {
-            *state.session.lock().map_err(|_| "連線鎖錯誤")? = Some(current.clone());
-            let _ = app.emit_to("main", "session", devices::describe(&current)?);
-        }
         return devices::describe(&current);
     }
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -176,7 +146,6 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
         if current.generation != generation {
             return;
         }
-        let legacy = session(&events_app).is_ok_and(|s| s.generation == generation);
         match event {
             TransportEvent::Terminal(data) => {
                 if current.profile["type"] == "serial" {
@@ -187,9 +156,6 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
                     "device-terminal",
                     json!({"id":event_id,"generation":generation,"data":data}),
                 );
-                if legacy {
-                    let _ = events_app.emit_to("main", "terminal-data", data);
-                }
             }
             TransportEvent::Notice(message) => {
                 // A serial transport that fell back to its console (device
@@ -201,9 +167,6 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
                     *info = Value::Null;
                     drop(info);
                     let _ = events_app.emit_to("main", "devices-changed", ());
-                    if legacy && let Ok(described) = devices::describe(&current) {
-                        let _ = events_app.emit_to("main", "session", described);
-                    }
                 }
                 let _ = events_app.emit_to(
                     "main",
@@ -342,10 +305,6 @@ fn connect(app: &tauri::AppHandle, config: Value, legacy: bool) -> Result<Value>
     });
     let warning = history::register_session(&state.history, &state.sessions, &current)?;
     history::report_attach(app, &current, warning);
-    if legacy {
-        *state.session.lock().map_err(|_| "連線鎖錯誤")? = Some(current.clone());
-        let _ = app.emit_to("main", "session", devices::describe(&current)?);
-    }
     let _ = app.emit_to("main", "devices-changed", ());
     devices::describe(&current)
 }
@@ -408,18 +367,6 @@ fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Val
             ));
         }
         "serial-ports" => return shell_projection_core::serial_ports(),
-        "connect" => return connect(app, payload, true),
-        "disconnect" => {
-            disconnect(app)?;
-            return Ok(Value::Null);
-        }
-        "set-dirty" => {
-            let value = payload.as_bool().ok_or("編輯狀態無效")?;
-            app.state::<DesktopState>()
-                .dirty
-                .store(value, Ordering::SeqCst);
-            return Ok(Value::Null);
-        }
         "choose-key" => {
             return Ok(
                 match app
@@ -439,8 +386,7 @@ fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Val
         }
         _ => {}
     }
-    let current = session(app)?;
-    dispatch_session(app, &current, command, payload)
+    Err("不支援的操作".into())
 }
 fn dispatch_session(
     app: &tauri::AppHandle,
@@ -490,9 +436,6 @@ fn dispatch_session(
             current.driver.transport.gui_mode(false)?;
             *current.info.lock().map_err(|_| "裝置資訊鎖錯誤")? = Value::Null;
             let _ = app.emit_to("main", "devices-changed", ());
-            if session(app).is_ok_and(|s| s.generation == current.generation) {
-                let _ = app.emit_to("main", "session", devices::describe(current)?);
-            }
             Ok(Value::Null)
         }
         "serial-probe" => {
@@ -506,9 +449,6 @@ fn dispatch_session(
                 Ok(info) => {
                     *current.info.lock().map_err(|_| "裝置資訊鎖錯誤")? = info.clone();
                     let _ = app.emit_to("main", "devices-changed", ());
-                    if session(app).is_ok_and(|s| s.generation == current.generation) {
-                        let _ = app.emit_to("main", "session", devices::describe(current)?);
-                    }
                     Ok(info)
                 }
                 Err(e) => {
@@ -676,7 +616,6 @@ fn smoke_report(app: tauri::AppHandle, window: tauri::WebviewWindow, result: Val
         flush_and_exit(&app);
         return Ok(());
     }
-    let _ = disconnect(&app);
     state.closing.store(true, Ordering::SeqCst);
     app.exit(if result["ok"] == true { 0 } else { 1 });
     Ok(())
@@ -684,8 +623,7 @@ fn smoke_report(app: tauri::AppHandle, window: tauri::WebviewWindow, result: Val
 fn needs_exit_confirmation(app: &tauri::AppHandle) -> bool {
     let state = app.state::<DesktopState>();
     !state.closing.load(Ordering::SeqCst)
-        && (state.dirty.load(Ordering::SeqCst)
-            || file_jobs::active(app)
+        && (file_jobs::active(app)
             || state.custom_dirty.load(Ordering::SeqCst)
             || state.active.load(Ordering::SeqCst) > 0
             || state.sessions.lock().map(|s| !s.is_empty()).unwrap_or(true)
@@ -903,7 +841,6 @@ fn main() {
                 custom_dirty: AtomicBool::new(false),
                 custom_local: Arc::new(LocalTransport::new(silent_events())),
                 custom_local_writes: Mutex::new(()),
-                session: Mutex::new(None),
                 sessions: Mutex::new(std::collections::HashMap::new()),
                 device_dirty: Mutex::new(std::collections::HashSet::new()),
                 generation: AtomicU64::new(0),
@@ -911,7 +848,6 @@ fn main() {
                 store: Mutex::new(ConnectionStore::new(&directory)),
                 webapps: Mutex::new(shell_projection_core::webapps::WebAppStore::new(&directory)),
                 active: AtomicUsize::new(0),
-                dirty: AtomicBool::new(false),
                 closing: AtomicBool::new(false),
                 confirming: AtomicBool::new(false),
                 #[cfg(debug_assertions)]
