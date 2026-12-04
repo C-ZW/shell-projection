@@ -117,9 +117,11 @@ The web server uses the desktop app's data directory, so profiles, trusted host 
 - macOS: `~/Library/Application Support/dev.shell-projection.desktop/`
 - Other systems: `$XDG_DATA_HOME/dev.shell-projection.desktop/`, or `~/.local/share/dev.shell-projection.desktop/` when `XDG_DATA_HOME` is not an absolute path or is not set.
 
-`SHELL_PROJECTION_APP_DIR` overrides the location of the history and HTML-app store, as it does for the desktop. The files are listed in the [desktop guide](desktop.md#configuration-and-migration).
+The desktop app, the web server and the MCP server resolve this directory the same way (the MCP server's history and HTML-app catalog live in it), so they agree on every platform.
 
-Both front ends take an exclusive lock on `front-end.lock` in that directory for as long as they run. The desktop app and the web server cannot run at the same time on one profile; the one that starts second prints (or shows) a message naming the other and its process ID, and exits without reading or writing the profile. Two web servers on the same profile are refused the same way, even on different ports. The lock is released when the process ends, including a crash. The MCP server does not take the lock.
+`SHELL_PROJECTION_APP_DIR` overrides the location of the history and HTML-app store only (not profiles, preferences or the lock), for all three, as it does for the desktop. The files are listed in the [desktop guide](desktop.md#configuration-and-migration).
+
+The desktop app and the web server each take an exclusive lock on `front-end.lock` in the data directory for as long as they run. They cannot run at the same time on one profile; the one that starts second prints (or shows) a message naming the other and its process ID, and exits without reading or writing the profile. Two web servers on the same profile are refused the same way, even on different ports. The lock is released when the process ends, including a crash. The MCP server does not take the lock: it can run next to either front end and shares only the history and the HTML-app catalog with it (each has its own cross-process lock: the catalog's `html-apps.lock`, and a per-device lock in the history). The lock does not look at `SHELL_PROJECTION_APP_DIR`.
 
 ## Limits and known limitations
 

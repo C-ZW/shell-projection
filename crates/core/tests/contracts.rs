@@ -105,7 +105,10 @@ fn host_pins_follow_the_profile_identity_not_the_spelling_of_the_host() {
     assert!(store.trust_host("[Router]:22", "SHA256:changed").is_err());
     store.trust_host("[Router]:22", "SHA256:first").unwrap();
     let saved = std::fs::read_to_string(dir.path().join("connections.json")).unwrap();
-    assert!(!saved.contains("Router") && !saved.contains("ROUTER"), "{saved}");
+    assert!(
+        !saved.contains("Router") && !saved.contains("ROUTER"),
+        "{saved}"
+    );
     // A different port is a different pin.
     assert!(!store.known_host("[ROUTER]:2222", "SHA256:first").unwrap());
 }
