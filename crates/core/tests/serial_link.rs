@@ -35,6 +35,13 @@ const RS: u8 = 0x1e;
 const US: u8 = 0x1f;
 /// What the transport types to check that the target still reads.
 const PING: &[u8] = b"\r";
+/// The test shell (macOS `/bin/sh`, bash 3.2, with job control as on a
+/// console) prints `sh: child setpgid (<pid> to <pid>): Operation not
+/// permitted` when a child it starts exits before the shell has set the
+/// child's process group. Whether it does depends on scheduling, and the
+/// message lands wherever the shell's output is, a frame included, which
+/// damages that frame.
+const SETPGID: &[u8] = b"child setpgid (";
 /// An injected noise line (a kernel message and a terminal query).
 const NOISE: &[u8] = b"\r\n[  42.123456] usb 1-1: noise line between frames\r\n\x1b[6n";
 
@@ -83,8 +90,8 @@ struct FaultTrace {
     /// Kind and tag of every frame the target sent (the transport's random
     /// session id replaced by `*`).
     headers: Vec<Vec<u8>>,
-    /// Frames started and lines completed when the first fault whose effect
-    /// on the transport depends on timing was injected (see `Faults::leak`).
+    /// Frames started and lines completed at the first event whose effect on
+    /// the transport depends on timing (see `Faults::leak`).
     leak: Option<(u64, u64)>,
 }
 
@@ -130,6 +137,10 @@ struct Faults {
     /// in a frame (tag or staging path) on the way back.
     pinned: bool,
     trace: Mutex<FaultTrace>,
+    /// Keep the raw log of a passing rig too (its temporary file is then
+    /// left in `kept_log` for the test to remove or report).
+    keep_log: AtomicBool,
+    kept_log: Mutex<Option<PathBuf>>,
 }
 
 /// Environment variable that sets the seed of a fault-injection run: every
@@ -256,14 +267,16 @@ impl Faults {
         self.injected.fetch_add(1, Ordering::Relaxed);
         self.trace.lock().unwrap().faults.push((stream, a, b, kind));
     }
-    /// A fault was injected whose effect on the transport depends on
-    /// timing: one that hit a ping (how many there are depends on timing),
-    /// one that hit a stray end marker or turned a byte into a marker
-    /// outside a well-formed frame (where it lands depends on the order of
-    /// the chatter around it). The transport counts a stray marker as a
-    /// damaged frame and may retry at once, so from here on the two runs of
-    /// a seed may differ. Recorded conservatively: a marker made inside a
-    /// frame counts too.
+    /// An event whose effect on the transport depends on timing, so that
+    /// from here on two runs of a seed may differ:
+    /// - a fault that hit a ping (how many there are depends on timing);
+    /// - a fault that hit a stray end marker or turned a byte into a marker
+    ///   outside a well-formed frame (where it lands depends on the order of
+    ///   the chatter around it); the transport counts a stray marker as a
+    ///   damaged frame and may retry at once. Recorded conservatively: a
+    ///   marker made inside a frame counts too;
+    /// - the test shell's own `child setpgid (...): Operation not permitted`
+    ///   (see `SETPGID`).
     fn leak(&self, frames: u64, lines: u64) {
         self.trace
             .lock()
@@ -354,16 +367,18 @@ impl RawLog {
             self.failed_at = Some(self.written);
         }
     }
-    /// End of the rig: remove the temporary log of a passing test; for a
-    /// failing one keep it and print where it is, the seed, and the last
-    /// lines before the failure.
-    fn finish(&mut self, failed: bool, seed: u64) {
+    /// End of the rig: remove the temporary log of a passing test (or with
+    /// `keep`, keep it and return its path); for a failing one keep it and
+    /// print where it is, the seed, and the last lines before the failure.
+    fn finish(&mut self, failed: bool, keep: bool, seed: u64) -> Option<PathBuf> {
         let _ = io::Write::flush(&mut self.out);
         if !failed {
-            if let Some(temp) = self.temp.take() {
-                let _ = temp.close();
+            let temp = self.temp.take()?;
+            if keep {
+                return temp.keep().ok().map(|(_, path)| path);
             }
-            return;
+            let _ = temp.close();
+            return None;
         }
         if let Some(temp) = self.temp.take() {
             match temp.keep() {
@@ -394,7 +409,32 @@ impl RawLog {
             tail.len(),
             tail.join("\n")
         );
+        None
     }
+}
+
+/// Whether the last bytes in `recent` (the latest in the low byte) are
+/// `pattern` (at most 16 bytes).
+fn recent_ends_with(recent: u128, pattern: &[u8]) -> bool {
+    let bits = pattern.len() as u32 * 8;
+    let want = pattern.iter().fold(0u128, |v, b| v << 8 | *b as u128);
+    let mask = u128::MAX.checked_shr(128 - bits).unwrap_or(0);
+    recent & mask == want
+}
+
+#[test]
+fn rig_recent_bytes_match_patterns() {
+    let feed = |text: &[u8]| text.iter().fold(0u128, |v, b| v << 8 | *b as u128);
+    let shell = feed(b"\x1eDabc1:0:1:sh: child setpgid (");
+    assert!(recent_ends_with(shell, SETPGID));
+    assert!(!recent_ends_with(shell, b"-serial-"));
+    let path = feed(b"/T/.tmpAbc123/.shell-projection-serial-");
+    assert!(recent_ends_with(path, b"-serial-"));
+    assert!(!recent_ends_with(path, SETPGID));
+    assert!(!recent_ends_with(
+        feed(b"child setpgid ("),
+        b"xchild setpgid ("
+    ));
 }
 
 /// The transport's session id in what the host writes (see `Faults::pinned`).
@@ -459,9 +499,10 @@ struct TestLink {
     in_frame: bool,
     rx_off: u64,
     header: Option<Vec<u8>>,
-    /// The last 8 target bytes, and how many of the next ones are a session
-    /// id in a staging path (after `-serial-`, see `Faults::pinned`).
-    rx_recent: u64,
+    /// The last 16 target bytes, and how many of the next ones are a
+    /// session id in a staging path (after `-serial-`, see
+    /// `Faults::pinned`).
+    rx_recent: u128,
     rx_id_left: u8,
     /// Position of the next host byte: lines completed, offset in the
     /// current line, pings typed.
@@ -609,9 +650,12 @@ impl TestLink {
             // A session id in a staging path: the 8 bytes after `-serial-`.
             let in_path_id = self.rx_id_left > 0;
             self.rx_id_left = self.rx_id_left.saturating_sub(1);
-            self.rx_recent = self.rx_recent << 8 | byte as u64;
-            if self.rx_recent == u64::from_be_bytes(*b"-serial-") {
+            self.rx_recent = self.rx_recent << 8 | byte as u128;
+            if recent_ends_with(self.rx_recent, b"-serial-") {
                 self.rx_id_left = 8;
+            }
+            if recent_ends_with(self.rx_recent, SETPGID) {
+                f.leak(self.rx_frames, self.tx_lines);
             }
             if let Some(h) = self.header.as_mut() {
                 if byte == b':' || byte == US || at.2 >= 24 {
@@ -848,13 +892,18 @@ struct Rig {
 }
 /// Finishes a link's raw log (see `RawLog::finish`) when dropped: at the end
 /// of the rig, or while `build` unwinds from a failed takeover.
-struct RawLogGuard(Arc<Mutex<RawLog>>, u64);
+struct RawLogGuard(Arc<Mutex<RawLog>>, Arc<Faults>);
 impl Drop for RawLogGuard {
     fn drop(&mut self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish(std::thread::panicking(), self.1);
+        let f = &self.1;
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner()).finish(
+            std::thread::panicking(),
+            f.keep_log.load(Ordering::SeqCst),
+            f.seed,
+        );
+        if kept.is_some() {
+            *f.kept_log.lock().unwrap_or_else(|e| e.into_inner()) = kept;
+        }
     }
 }
 impl Drop for Rig {
@@ -1153,7 +1202,7 @@ fn build(opts: Opts) -> Rig {
             })
         })
     };
-    let rawlog = RawLogGuard(Arc::new(Mutex::new(RawLog::new())), faults.seed);
+    let rawlog = RawLogGuard(Arc::new(Mutex::new(RawLog::new())), faults.clone());
     let transport = Arc::new(
         SerialTransport::with_link(
             Box::new(test_link(master, faults.clone(), rawlog.0.clone())),
@@ -1743,6 +1792,8 @@ fn serial_fault_seed_replays_the_same_faults() {
     const SEED: u64 = 0x005e_ed0f_fa17;
     let run = || {
         let faults = Faults::with_seed(SEED, true);
+        // Kept until the runs are compared.
+        faults.keep_log.store(true, Ordering::SeqCst);
         let r = fault_rig(Profile::Full, Duration::from_secs(4), &faults);
         let takeover = faults.trace.lock().unwrap().headers.len();
         for i in 0..2 {
@@ -1758,10 +1809,11 @@ fn serial_fault_seed_replays_the_same_faults() {
             let _ = fs::remove_dir_all(&dir);
             std::thread::sleep(Duration::from_millis(50));
         }
-        (trace, takeover)
+        let log = faults.kept_log.lock().unwrap().take();
+        (trace, takeover, log)
     };
-    let (first, takeover) = run();
-    let (second, _) = run();
+    let (first, takeover, log1) = run();
+    let (second, _, log2) = run();
     // Compare frames before the one in progress at the first leak of either
     // run, and lines completed before it. Frames still arriving when a run
     // ended are not compared (the shorter run decides).
@@ -1798,7 +1850,6 @@ fn serial_fault_seed_replays_the_same_faults() {
         first.faults.len(),
         second.faults.len()
     );
-    assert!(frames >= takeover as u64, "the takeover is always compared");
     // Where the runs part, with some context.
     fn first_difference<T: PartialEq + std::fmt::Debug>(x: &[T], y: &[T]) -> Option<String> {
         let at = (0..x.len().max(y.len())).find(|i| x.get(*i) != y.get(*i))?;
@@ -1810,11 +1861,21 @@ fn serial_fault_seed_replays_the_same_faults() {
             .map(|h| String::from_utf8_lossy(h).into_owned())
             .collect()
     };
-    if let Some(at) = first_difference(&headers(&one.0), &headers(&two.0)) {
-        panic!("the target sent different frames {at}");
-    }
-    if let Some(at) = first_difference(&one.1, &two.1) {
-        panic!("different faults {at}");
+    let failure = if frames < takeover as u64 {
+        Some("the takeover was not compared".to_string())
+    } else if let Some(at) = first_difference(&headers(&one.0), &headers(&two.0)) {
+        Some(format!("the target sent different frames {at}"))
+    } else {
+        first_difference(&one.1, &two.1).map(|at| format!("different faults {at}"))
+    };
+    let logs = [log1, log2];
+    match failure {
+        None => {
+            for log in logs.iter().flatten() {
+                let _ = fs::remove_file(log);
+            }
+        }
+        Some(failure) => panic!("{failure}; raw logs of the two runs kept: {logs:?}"),
     }
 }
 
