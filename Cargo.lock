@@ -3068,6 +3068,7 @@ dependencies = [
 name = "shell-projection-service"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "shell-projection-core",

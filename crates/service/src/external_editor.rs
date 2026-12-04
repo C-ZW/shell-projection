@@ -1,5 +1,5 @@
 //! Native-only external text editing. Remote copies remain recoverable until explicitly untracked.
-use crate::{Event, Result, Service, Session, devices, valid_session};
+use crate::{Event, Result, Service, Session, devices, history, valid_session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shell_projection_core::{
@@ -11,7 +11,10 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -54,7 +57,14 @@ impl Record {
 pub struct Store {
     root: PathBuf,
     runtime: String,
+    /// Held for a whole writeback, which talks to the device without the
+    /// store lock: writebacks run one at a time, so a second save of a copy
+    /// reads the version the first one stored, and list, open, reopen and
+    /// remove never wait for a device.
+    save_gate: Arc<Mutex<()>>,
 }
+const STALE_COPY: &str =
+    "STALE_SESSION: 副本屬於先前連線；請保留本機副本，重新開啟來源檔案並合併變更";
 fn private_directory(path: &Path) -> Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -95,10 +105,10 @@ fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     }
     let mut options = fs::OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x100); // O_NOFOLLOW on macOS.
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     let mut bytes = Vec::new();
     options
@@ -158,6 +168,7 @@ impl Store {
         Self {
             root: directory.join("external-editor"),
             runtime: identifier(),
+            save_gate: Arc::new(Mutex::new(())),
         }
     }
     fn prepare(&self) -> Result<()> {
@@ -302,7 +313,20 @@ impl Store {
         record.updated_at = shell_projection_core::now();
         self.write(record)
     }
-    fn save(&self, id: &str, current: &Session, valid: impl Fn() -> bool) -> Result<Record> {
+    /// The record is stale: its connection is gone or replaced. Persisted, so
+    /// the list says so after the session disappears.
+    fn stale(&self, record: &mut Record) -> Result<String> {
+        self.status(record, "stale_session")?;
+        Ok(STALE_COPY.into())
+    }
+    /// Phase 1 of a writeback, under the store lock: the record, checked
+    /// against the session, and the local text to write.
+    fn begin_save(
+        &self,
+        id: &str,
+        current: &Session,
+        valid: impl Fn() -> bool,
+    ) -> Result<(Record, String)> {
         let mut record = self.read(id)?;
         if record.runtime != self.runtime
             || record.session.id != current.profile_id
@@ -310,30 +334,25 @@ impl Store {
             || !current.driver.transport.connected()
             || !valid()
         {
-            self.status(&mut record, "stale_session")?;
-            return Err(
-                "STALE_SESSION: 副本屬於先前連線；請保留本機副本，重新開啟來源檔案並合併變更"
-                    .into(),
-            );
+            return Err(self.stale(&mut record)?);
         }
         let content = copy_content(Path::new(&record.local_path))?;
-        let _write = current.writes.lock().map_err(|_| "修改佇列錯誤")?;
-        if !valid() {
-            return Err("STALE_SESSION: 裝置連線已變更，本機副本已保留".into());
-        }
-        let result = current.driver.write.invoke(
-            W::Save,
-            json!({"path":record.path,"content":content,"version":record.version}),
-        );
-        match result {
+        Ok((record, content))
+    }
+    /// Phase 3, under the store lock: record what the device answered. The
+    /// copy may have been untracked while the device was written; the write
+    /// still happened, so the result is returned but the record is not
+    /// brought back.
+    fn finish_save(&self, mut record: Record, written: Result<Value>) -> Result<Record> {
+        let tracked = self.read(&record.id).is_ok();
+        match written {
             Ok(document) => {
-                if !valid() {
-                    return Err(
-                        "STALE_SESSION: 寫回期間連線已變更；結果未知，本機副本已保留".into(),
-                    );
-                }
                 record.version = document["version"].as_str().ok_or("寫回版本無效")?.into();
-                self.status(&mut record, "saved")?;
+                if tracked {
+                    self.status(&mut record, "saved")?;
+                } else {
+                    record.status = "saved".into();
+                }
                 Ok(record)
             }
             Err(error) => {
@@ -342,7 +361,9 @@ impl Store {
                 } else {
                     "error"
                 };
-                self.status(&mut record, status)?;
+                if tracked {
+                    self.status(&mut record, status)?;
+                }
                 Err(format!("{error}；本機副本已保留：{}", record.local_path))
             }
         }
@@ -354,6 +375,74 @@ impl Store {
             self.directory(id)?.join("untracked.json"),
         )
         .map_err(|e| e.to_string())
+    }
+}
+/// How the device write of a writeback ended.
+enum Written {
+    /// The device stored the text; its answer.
+    Stored(Value),
+    /// The device refused or failed.
+    Failed(String),
+    /// The session changed around the write; the record is left as it was.
+    Abandoned(String),
+}
+/// Phase 2 of a writeback: the device write, in the session's write queue.
+/// Runs without the store lock.
+fn write_back(
+    current: &Session,
+    record: &Record,
+    content: &str,
+    valid: impl Fn() -> bool,
+) -> Written {
+    let Ok(_write) = current.writes.lock() else {
+        return Written::Abandoned("修改佇列錯誤".into());
+    };
+    if !valid() {
+        return Written::Abandoned("STALE_SESSION: 裝置連線已變更，本機副本已保留".into());
+    }
+    match current.driver.write.invoke(
+        W::Save,
+        json!({"path":record.path,"content":content,"version":record.version}),
+    ) {
+        Ok(document) if valid() => Written::Stored(document),
+        Ok(_) => Written::Abandoned(
+            "STALE_SESSION: 寫回期間連線已變更；結果未知，本機副本已保留".into(),
+        ),
+        Err(error) => Written::Failed(error),
+    }
+}
+/// The whole writeback of one copy. The store lock is held for the local
+/// steps only, never across the device write.
+fn save(service: &Service, id: &str) -> Result<Value> {
+    let lock = || {
+        service
+            .external_editor
+            .lock()
+            .map_err(|_| String::from("外部編輯鎖錯誤"))
+    };
+    let gate = lock()?.save_gate.clone();
+    let _gate = gate.lock().map_err(|_| "外部編輯鎖錯誤")?;
+    let record = lock()?.read(id)?;
+    // A session that is gone is as stale as one that was replaced.
+    let Ok(current) = devices::session(service, &record.session.id) else {
+        let store = lock()?;
+        let mut record = store.read(id)?;
+        return Err(store.stale(&mut record)?);
+    };
+    let valid = || valid_session(service, &current);
+    let (record, content) = lock()?.begin_save(id, &current, valid)?;
+    match write_back(&current, &record, &content, valid) {
+        Written::Abandoned(error) => Err(error),
+        Written::Stored(document) => {
+            // As a normal save does: say so when its history is incomplete.
+            history::notify_warning(service, &current, &document);
+            lock()?
+                .finish_save(record, Ok(document))
+                .map(|record| record.public())
+        }
+        Written::Failed(error) => lock()?
+            .finish_save(record, Err(error))
+            .map(|record| record.public()),
     }
 }
 #[derive(Deserialize)]
@@ -430,11 +519,8 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
             Ok(record.public())
         }
         "external-editor-save" => {
-            let record = store.read(&request.id)?;
-            let current = devices::session(service, &record.session.id)?;
-            store
-                .save(&request.id, &current, || valid_session(service, &current))
-                .map(|record| record.public())
+            drop(store);
+            save(service, &request.id)
         }
         "external-editor-remove" => {
             store.remove(&request.id)?;
@@ -448,7 +534,19 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
 mod tests {
     use super::*;
     use shell_projection_core::target::Driver;
-    use std::{os::unix::fs::PermissionsExt, sync::Mutex};
+    use std::os::unix::fs::PermissionsExt;
+
+    impl Store {
+        /// The three phases of `save`, one after the other without a service.
+        fn save(&self, id: &str, current: &Session, valid: impl Fn() -> bool) -> Result<Record> {
+            let (record, content) = self.begin_save(id, current, &valid)?;
+            match write_back(current, &record, &content, &valid) {
+                Written::Abandoned(error) => Err(error),
+                Written::Stored(document) => self.finish_save(record, Ok(document)),
+                Written::Failed(error) => self.finish_save(record, Err(error)),
+            }
+        }
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {
