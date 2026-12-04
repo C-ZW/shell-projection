@@ -3073,6 +3073,7 @@ dependencies = [
  "serde_json",
  "shell-projection-core",
  "url",
+ "uuid",
 ]
 
 [[package]]

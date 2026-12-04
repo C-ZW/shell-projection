@@ -39,11 +39,11 @@ pub fn export_definition(service: &Service, payload: &Value) -> Result<AppDefini
 }
 /// Write an exported definition (pretty JSON) to a chosen PC file.
 pub fn write_definition(definition: &AppDefinition, path: &Path) -> Result<()> {
-    std::fs::write(
+    crate::preferences::write_private(
         path,
-        serde_json::to_vec_pretty(definition).map_err(|e| e.to_string())?,
+        ".custom-export-",
+        &serde_json::to_vec_pretty(definition).map_err(|e| e.to_string())?,
     )
-    .map_err(|e| e.to_string())
 }
 pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Value> {
     let state = service;
@@ -245,4 +245,74 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
     Ok(
         json!({"result":result,"target":destination,"operation":operation,"source":if write {"write"} else {"read"}}),
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn definition() -> AppDefinition {
+        parse_definition(serde_json::to_string(&json!({
+            "version":1,"name":"Test app","icon":"terminal","targets":{"reader":"Reader"},
+            "implementation":{"read":{"read":{"target":"reader","program":"true","args":[],"parser":"text"}},"write":{}},
+            "views":[{"label":"Output","kind":"output","source":"read"}]
+        })).unwrap().as_bytes()).unwrap()
+    }
+    fn directory(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-export-{name}-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn export_is_private_and_replaces_a_regular_file() {
+        let dir = directory("regular");
+        let path = dir.join("app.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_definition(&definition(), &path).unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["name"], "Test app");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        write_definition(&definition(), &dir.join("new.json")).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.join("new.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(names.len(), 2, "no temporary file is left behind");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_does_not_write_through_a_symbolic_link() {
+        let dir = directory("link");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        let path = dir.join("app.json");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        write_definition(&definition(), &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["name"], "Test app");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
