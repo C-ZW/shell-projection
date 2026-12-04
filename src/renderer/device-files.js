@@ -116,7 +116,7 @@ DeviceApp.prototype.renderFiles=function(){
     const artwork=element('i');drawFileIcon(artwork,entry);label.append(artwork,element('span',entry.relative||entry.name,'file-label-text'));
     label.ondblclick=()=>this.openEntry(entry);label.onkeydown=event=>{if(event.key==='Enter')this.openEntry(entry);};
     // Preserve native double-click: selection updates classes, not the click target.
-    label.onclick=null; label.addEventListener('mousedown',event=>{if(event.detail>1)event.preventDefault();});
+    label.addEventListener('mousedown',event=>{if(event.detail>1)event.preventDefault();});
     row.append(label);if(entry.size!==undefined)row.append(element('small',bytes(entry.size)));
     this.files.append(row);
   }
