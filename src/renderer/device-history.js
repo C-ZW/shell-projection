@@ -105,13 +105,15 @@ function historyBusy(progress, action) {
   return action().finally(() => { const n = Number(progress.dataset.n) - 1; progress.dataset.n = String(n); progress.hidden = n > 0 ? false : true; });
 }
 function historyRecordingToggle() {
-  const box = element('input'); box.type = 'checkbox'; box.checked = desktopPrefs.value.historyRecording !== false;
+  const box = element('input'); box.type = 'checkbox'; box.checked = historyRecordingOn();
   box.onchange = () => { desktopPrefs.value.historyRecording = box.checked; storeDesktopSettings(); };
   const label = element('label', undefined, 'console-log-keep'); label.title = t("關閉後，之後的寫入不會記錄，也無法還原。","When off, later writes are not recorded and restores are unavailable.");
   label.append(box, ' ', t("記錄檔案歷史","Record file history"));
   return label;
 }
 function historyRecordingOn() { return desktopPrefs.value.historyRecording !== false; }
+// Restores need recording on (the restore itself is recorded); refuses with a notice otherwise.
+function historyRecordingRefused() { if (historyRecordingOn()) return false; toast(t("檔案歷史記錄已關閉。請先開啟「記錄檔案歷史」，還原本身也會被記錄。","File history recording is off. Turn on “Record file history” first; restores are recorded too."), true); return true; }
 
 DeviceApp.prototype.hist = function(kind, operation, input = null, generation = null) {
   const envelope = { apiVersion: 1, operation, input };
@@ -278,7 +280,7 @@ DeviceApp.prototype.historyRestore = function() {
   if (!version) return toast(t("先選擇一個版本","Select a version first."));
   if (version.state === 'skipped') return toast(t("此版本未保存內容，無法還原。","This version did not capture the content and cannot be restored."), true);
   if (!this.online) return toast(t("裝置離線；還原需要連線。","The device is offline. Restoring needs a connection."), true);
-  if (!historyRecordingOn()) return toast(t("檔案歷史記錄已關閉。請先開啟「記錄檔案歷史」，還原本身也會被記錄。","File history recording is off. Turn on “Record file history” first; restores are recorded too."), true);
+  if (historyRecordingRefused()) return;
   if (this.editorBusy()) return;
   const path = version.path;
   return this.task('history', async (_rpc, generation) => {
@@ -493,7 +495,7 @@ DeviceApp.prototype.snapshotRestore = function() {
   if (!item || !paths.length || !ui.diff) return;
   const stale = t("比較結果來自先前的連線；請重新比較後再還原。","The comparison is from an earlier connection. Compare again before restoring.");
   if (ui.diff.generation !== this.entry.generation) return toast(stale, true);
-  if (!historyRecordingOn()) return toast(t("檔案歷史記錄已關閉。請先開啟「記錄檔案歷史」，還原本身也會被記錄。","File history recording is off. Turn on “Record file history” first; restores are recorded too."), true);
+  if (historyRecordingRefused()) return;
   const dirty = t("編輯器中有這些檔案的未儲存變更；請先儲存或放棄後再還原。","The editor has unsaved changes to some of these files. Save or discard them before restoring.");
   if (this.editorDirtyUnder(paths)) return toast(dirty, true);
   return this.snapshotTask(t("正在還原…","Restoring…"), async generation => {
