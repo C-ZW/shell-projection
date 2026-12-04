@@ -1641,6 +1641,9 @@ fn available(path: &Path) -> u64 {
 }
 
 const E_FULL: &str = "Target 暫存目錄無法寫入（空間不足？）";
+/// The output copy failed after the command ran: the error must say it ran.
+const E_RAN_FULL: &str =
+    "Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出";
 
 #[test]
 fn serial_full_staging_area_is_reported_and_keeps_the_session() {
@@ -2078,7 +2081,8 @@ fn serial_silent_long_commands_keep_gui_mode_head_without_c_flag() {
 /// stdout and stderr are captured to raw files, then copied for transfer. A
 /// staging area with room for the raw capture but not for its copy as well
 /// must not turn into a shorter output with exit code 0: it is reported as
-/// a full staging area, and the session stays usable.
+/// a full staging area, saying that the command ran, and the session stays
+/// usable.
 fn output_copy_on_full_staging(profile: Profile) {
     let disk = SmallDisk::new();
     let r = build(Opts {
@@ -2097,13 +2101,18 @@ fn output_copy_on_full_staging(profile: Profile) {
     // A large stderr after a small stdout (on HFS+, a copy file cannot even
     // be created once the disk is full, so stdout must be the small one to
     // show a truncated copy), then a large stdout.
-    let commands = [format!("echo out; {{ {dd}; }} >&2"), dd.clone()];
+    let ran = r.dir.join("ran");
+    let mark = format!("echo x >> {}", ran.display());
+    let commands = [
+        format!("{mark}; echo out; {{ {dd}; }} >&2"),
+        format!("{mark}; {dd}"),
+    ];
     let filler = disk.fill("output-filler", 256 * 1024);
     eprintln!(
         "{profile:?}: free after fill: {} bytes",
         available(&disk.mount)
     );
-    for command in &commands {
+    for (runs, command) in commands.iter().enumerate() {
         match r.transport.exec(command, ExecOptions::default()) {
             Ok(out) => panic!(
                 "{profile:?}: `{command}` returned {} stdout and {} stderr bytes (of {size}) with exit code {}",
@@ -2111,8 +2120,16 @@ fn output_copy_on_full_staging(profile: Profile) {
                 out.stderr.len(),
                 out.code
             ),
-            Err(error) => assert!(error.starts_with(E_FULL), "{profile:?}: {error}"),
+            Err(error) => assert!(
+                error.starts_with(E_RAN_FULL) && error.contains("KiB"),
+                "{profile:?}: {error}"
+            ),
         }
+        assert_eq!(
+            fs::read_to_string(&ran).unwrap(),
+            "x\n".repeat(runs + 1),
+            "{profile:?}: the command ran exactly once"
+        );
         assert!(r.transport.connected() && r.transport.gui_active());
     }
     let out = r

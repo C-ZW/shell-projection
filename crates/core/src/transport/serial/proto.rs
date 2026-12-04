@@ -82,6 +82,10 @@ pub(super) const E_NOT_READING: &str = "Target 沒有讀取 Serial 輸入（可�
 /// Staging write failure (full disk, quota, read-only): formatted with the
 /// directory and free space.
 pub(super) const E_STAGING_FULL: &str = "Target 暫存目錄無法寫入（空間不足？）";
+/// The same failure while copying the output of a command that already ran
+/// (formatted the same way): the caller must not take it for "not run".
+pub(super) const E_COPY_FULL: &str =
+    "Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出";
 /// The run id could not be recorded in the high-water file: nothing ran.
 pub(super) const E_ID_WRITE: &str = "Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用";
 
@@ -1508,7 +1512,8 @@ impl Proto {
 
     /// The command ran, but a copy of its output failed (status `c`,
     /// verified like any status): a staging write is known to have failed,
-    /// so this is reported as a full staging area, never as shorter output.
+    /// so this is reported as a full staging area, never as shorter output,
+    /// and the report says that the command ran.
     fn copy_failed(&mut self) -> Result<Fail, Fail> {
         Ok(self
             .staging_failure(true)?
@@ -1517,7 +1522,8 @@ impl Proto {
 
     /// `check_staging`; with `known`, the target already reported a failed
     /// staging write in a verified reply, and the probe only measures the
-    /// free space (the report is always made).
+    /// free space (the report is always made). `known` is the output copy of
+    /// a command that already ran (`copy_failed`), and the report says so.
     fn staging_failure(&mut self, known: bool) -> Result<Option<Fail>, Fail> {
         let caps = self.caps();
         let size = if caps.wc { "n=$(wc -c<$t);" } else { "" };
@@ -1570,8 +1576,9 @@ impl Proto {
             Some(kib) => format!("可用 {kib} KiB"),
             None => "可用空間未知".to_string(),
         };
+        let lead = if known { E_COPY_FULL } else { E_STAGING_FULL };
         Ok(Some(Fail::Soft(format!(
-            "{E_STAGING_FULL}：{dir}（{free}）；已清除本次暫存檔，連線仍可使用"
+            "{lead}：{dir}（{free}）；已清除本次暫存檔，連線仍可使用"
         ))))
     }
 
