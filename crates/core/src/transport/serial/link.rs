@@ -355,7 +355,7 @@ fn lock_file(path: &str) -> Result<std::fs::File, String> {
         .collect();
     let file_path = dir.join(format!(
         "serial-{name}-{:08x}.lock",
-        super::proto::posix_cksum(key.as_bytes())
+        super::codec::posix_cksum(key.as_bytes())
     ));
     let mut file = std::fs::OpenOptions::new()
         .read(true)

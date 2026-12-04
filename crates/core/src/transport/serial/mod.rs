@@ -6,14 +6,15 @@
 //! failure means the session shell is gone (logout, reboot, replaced), so GUI
 //! mode is left with a notice and the console stream resumes; a *fatal* or
 //! *link* failure disconnects.
+mod codec;
 mod link;
 mod proto;
 
 use super::*;
+pub use codec::{DigestTool, posix_cksum};
 #[cfg(unix)]
 pub use link::FdLink;
 pub use link::{PortLink, SerialLink, open_device};
-pub use proto::{DigestTool, posix_cksum};
 use proto::{Fail, Proto};
 use std::{
     sync::{
