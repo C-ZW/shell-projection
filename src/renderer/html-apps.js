@@ -69,7 +69,7 @@ async function createHtmlApp(id) {
         const bindings = {...entry.bindings}; if (select.value) bindings[alias] = profiles.find(p => p.id === select.value); else delete bindings[alias];
         await htmlCatalog('app_update', {...entry, bindings}); runtime.dispose(); await openHtmlApp(id); await refreshHtmlApps();
       });
-      toolbar.append(select, button(t("連接", "Connect"), () => { const profile = entry.bindings[alias]; if (profile) openConnect(profile); else openConnect(); }));
+      toolbar.append(select, button(t("連接", "Connect"), () => openConnect(entry.bindings[alias])));
     }
     toolbar.append(button(t("重新載入", "Reload"), () => work(t("載入 App…", "Loading app…"), async () => { if (runtime.pending) throw new Error(t("操作進行中，請稍候", "An operation is in progress. Please wait.")); runtime.dispose(); await openHtmlApp(id); })));
     const frame = element('iframe'); frame.title = entry.definition.name; frame.setAttribute('sandbox', 'allow-scripts'); runtime.frame = frame;
