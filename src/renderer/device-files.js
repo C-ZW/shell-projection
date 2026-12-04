@@ -246,18 +246,20 @@ DeviceApp.prototype.findText=function(query){if(!query||!this.file)return false;
 DeviceApp.prototype.replaceText=function(query,replacement,all){if(!query||!this.file||this.pending.has('editor'))return;if(all){this.editorText.value=this.editorText.value.split(query).join(replacement);}else{if(this.editorText.value.slice(this.editorText.selectionStart,this.editorText.selectionEnd)!==query&&!this.findText(query))return;this.editorText.setRangeText(replacement,this.editorText.selectionStart,this.editorText.selectionEnd,'end');}this.recordDocument();};
 // The same normalization the backend applies to a device path (absolute_path in crates/core/src/target.rs).
 function normalizeDevicePath(value){if(typeof value!=='string'||!value.startsWith('/'))return value;const parts=[];for(const part of value.split('/')){if(part===''||part==='.')continue;if(part==='..')parts.pop();else parts.push(part);}return '/'+parts.join('/');}
+// Save As over a path open in another tab with unsaved changes replaces that draft; ask first.
+function askDiscardOtherTab(path){return ask(t("放棄另一個分頁的未儲存變更？","Discard unsaved changes in the other tab?"),t("{path} 已在另一個分頁開啟，且有尚未儲存的變更；另存後會被取代。","{path} is open in another tab with unsaved changes. Saving over it replaces them.",{path}),{danger:true,confirm:t("放棄變更","Discard Changes")});}
 DeviceApp.prototype.saveAs=function(){if(this.offlineRefused())return;return this.task('editor',async(rpc,generation)=>{
   if(!this.file)return false;const content=this.editorText.value;const typed=await ask(t("另存新檔","Save As"),this.entry.profile.label,{input:this.file.path,confirm:t("儲存","Save")});if(!typed)return false;const path=normalizeDevicePath(typed);
   // The destination may be open in another tab; its unsaved draft and undo history are replaced.
   const draft=path!==this.currentDocument&&this.documents.get(path);
-  if(draft&&draft.value!==draft.file.content&&!await ask(t("放棄另一個分頁的未儲存變更？","Discard unsaved changes in the other tab?"),t("{path} 已在另一個分頁開啟，且有尚未儲存的變更；另存後會被取代。","{path} is open in another tab with unsaved changes. Saving over it replaces them.",{path}),{danger:true,confirm:t("放棄變更","Discard Changes")}))return false;
+  if(draft&&draft.value!==draft.file.content&&!await askDiscardOtherTab(path))return false;
   let result;const existing=await rpc('stat',path);
   if(existing.exists){if(!await ask(t("覆寫既有檔案？","Overwrite the existing file?"),path,{danger:true,confirm:t("覆寫","Overwrite")}))return false;const original=await rpc('read',path);result=await rpc('save',{path,version:original.version,content});}
   else result=await rpc('create',{path,content});
   if(generation!==this.entry.generation)return;
   // The backend may resolve the path differently than foreseen here; never replace another tab's draft unasked.
   const other=result.path!==path&&result.path!==this.currentDocument&&this.documents.get(result.path);
-  if(other&&other.value!==other.file.content&&!await ask(t("放棄另一個分頁的未儲存變更？","Discard unsaved changes in the other tab?"),t("{path} 已在另一個分頁開啟，且有尚未儲存的變更；另存後會被取代。","{path} is open in another tab with unsaved changes. Saving over it replaces them.",{path:result.path}),{danger:true,confirm:t("放棄變更","Discard Changes")})){this.tools.get('editor').status.textContent=t("已另存至 {path}；另一個分頁的未儲存變更已保留","Saved to {path}; the other tab's unsaved changes were kept",{path:result.path});return;}
+  if(other&&other.value!==other.file.content&&!await askDiscardOtherTab(result.path)){this.tools.get('editor').status.textContent=t("已另存至 {path}；另一個分頁的未儲存變更已保留","Saved to {path}; the other tab's unsaved changes were kept",{path:result.path});return;}
   if(generation!==this.entry.generation)return;this.captureDocument();this.documents.set(result.path,editorDocument(result,content));this.currentDocument=result.path;this.file=result;this.editorText.value=content;this.updateEditor();this.tools.get('editor').status.textContent=t("已另存新檔","Saved as a new file");
 });};
 // Refresh really rereads the current file instead of selecting its existing tab.
