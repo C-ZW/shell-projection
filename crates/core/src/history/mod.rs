@@ -137,6 +137,22 @@ pub struct Snapshot {
     pub truncated: bool,
     pub files: Vec<SnapshotFile>,
     pub skipped: Vec<Skipped>,
+    /// Directories above the roots that were not plain directories when the
+    /// snapshot was taken (for example a symbolic link). Every other
+    /// directory above a root must still be a directory for a restore.
+    #[serde(default)]
+    pub ancestors: Vec<Ancestor>,
+}
+/// A path above a snapshot root and what it was when the snapshot was taken.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ancestor {
+    pub path: String,
+    /// `files.stat` type then: `link`, `file` or `special`.
+    pub kind: String,
+    /// Target of a link, when the device could read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 /// What a hook captured for one path.
@@ -403,10 +419,16 @@ impl History {
         };
         Ok((version, content))
     }
+    /// Store `bytes` under their sha256. A blob already at that name counts
+    /// as stored only when it holds exactly these bytes; a damaged one
+    /// (truncated, overwritten) is replaced, since it may be the only undo copy.
     fn put_blob(directory: &Path, bytes: &[u8]) -> Result<String> {
         let sha = sha256(bytes);
         let path = Self::blob_path(directory, &sha);
-        if !path.is_file() {
+        let intact = fs::metadata(&path)
+            .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+            && fs::read(&path).is_ok_and(|stored| stored == bytes);
+        if !intact {
             write_atomic(&path, bytes)?;
         }
         Ok(sha)
