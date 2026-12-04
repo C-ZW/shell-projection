@@ -131,6 +131,10 @@ struct Faults {
     drop_guarded: AtomicBool,
     /// Drop the next join of a staged upload written by the host.
     drop_join: AtomicBool,
+    /// Damage the next join of a staged upload so that its loop never ends:
+    /// `i=$((i+1))` becomes `i=$((i+0))` (one flipped bit), and the target
+    /// appends and prints `PROGRESS` without end.
+    endless_join: AtomicBool,
     /// Damage the next N target frames of this kind (inserts ESC after the
     /// kind byte, so the frame no longer parses).
     mangle_kind: AtomicU8,
@@ -1374,6 +1378,24 @@ impl SerialLink for TestLink {
         if start == 0 && line.starts_with(JOIN) && f.drop_join.swap(false, Ordering::SeqCst) {
             self.dropping_tx = Some(b"\r");
         }
+        // The join's counter step, in whichever piece its `1` arrives.
+        const STEP: &[u8] = b"i=$((i+1))";
+        let one = line
+            .starts_with(JOIN)
+            .then(|| self.line.windows(STEP.len()).position(|w| w == STEP))
+            .flatten()
+            .map(|at| at + STEP.len() - 3)
+            .filter(|at| *at >= start);
+        let endless;
+        let data = match one {
+            Some(at) if f.endless_join.swap(false, Ordering::SeqCst) => {
+                let mut d = data.to_vec();
+                d[at - start] = b'0';
+                endless = d;
+                &endless[..]
+            }
+            _ => data,
+        };
         self.learn_session_id();
         if let Some(end) = self.line.iter().rposition(|b| *b == b'\r') {
             self.line.drain(..=end);
@@ -3070,6 +3092,66 @@ fn serial_lost_join_of_a_slow_upload_is_sent_again() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// A join whose loop was damaged so that it never ends (here its counter
+/// no longer advances) prints `PROGRESS` without end. The host credits at
+/// most one per piece and then the allowance for the report, so the wait
+/// ends, the resync stops the loop, and the join sent again succeeds. The
+/// test bounds its own time: a wait that never ends fails it instead of
+/// hanging it.
+#[test]
+fn serial_endless_join_of_an_upload_is_given_up() {
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        slow_join: Some(Duration::from_millis(60)),
+        ..Opts::default()
+    });
+    let data = random_bytes(&r.faults, 16 * 1024);
+    let target = r.dir.join("endless.bin");
+    let path = target.to_str().unwrap().to_string();
+    r.driver
+        .write
+        .invoke(W::Create, json!({"path":path,"content":""}))
+        .unwrap();
+    let probes = r.faults.probes.load(Ordering::SeqCst);
+    r.faults.endless_join.store(true, Ordering::SeqCst);
+    let transport = r.transport.clone();
+    let r = Arc::new(r);
+    let (done, result) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    {
+        let (r, data, path) = (r.clone(), data.clone(), path.clone());
+        std::thread::spawn(move || {
+            let out = r.driver.write.invoke(
+                W::Append,
+                json!({"path":path,"offset":0,"data":STANDARD.encode(&data)}),
+            );
+            let _ = done.send(out.map(|_| ()).map_err(|e| e.to_string()));
+        });
+    }
+    // Uploading the pieces, about 40 credited steps of 60 ms, the report's
+    // allowance, a resync and a second join: well under this.
+    let bound = Duration::from_secs(40);
+    let out = match result.recv_timeout(bound) {
+        Ok(out) => out,
+        Err(_) => {
+            // Stops the wait (see `Rig::drop`) so the thread ends.
+            transport.disconnect();
+            panic!("the endless join was still awaited after {bound:?}");
+        }
+    };
+    eprintln!("append took {:?}", started.elapsed());
+    out.unwrap();
+    assert!(
+        !r.faults.endless_join.load(Ordering::SeqCst),
+        "no join was sent"
+    );
+    assert!(
+        r.faults.probes.load(Ordering::SeqCst) > probes,
+        "the endless join was never given up"
+    );
+    assert_eq!(fs::read(&target).unwrap(), data);
 }
 
 /// Without a checksum tool, staged files are verified by reading them back.
