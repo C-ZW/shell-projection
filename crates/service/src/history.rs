@@ -4,7 +4,7 @@
 //! decides where the store lives, attaches the recorder to every desktop
 //! session, and routes the renderer's `history-read` / `history-write` commands
 //! to the core's operation envelope (the same one MCP exposes).
-use crate::{Event, Result, Service, Session, devices};
+use crate::{CLOSING, Event, Result, Service, Session, devices};
 use serde_json::Value;
 use shell_projection_core::{
     history::{self, History, HistoryRequest},
@@ -110,26 +110,39 @@ fn apply_to_session(history: &DesktopHistory, current: &Session) -> Option<Strin
 /// the insert closes that gap (no lock is held across the two steps, and the
 /// application itself reads the preference under the session's write lock).
 /// Returns the warning of the last application.
-pub fn register_session(
-    history: &DesktopHistory,
-    sessions: &Mutex<HashMap<String, Arc<Session>>>,
+pub(crate) fn register_session(
+    service: &Service,
     current: &Arc<Session>,
 ) -> Result<Option<String>> {
-    register_with(history, sessions, current, || {})
+    register_with(
+        &service.history,
+        &service.sessions,
+        &service.closing,
+        current,
+        || {},
+    )
 }
 
 fn register_with(
     history: &DesktopHistory,
     sessions: &Mutex<HashMap<String, Arc<Session>>>,
+    closing: &AtomicBool,
     current: &Arc<Session>,
     after_attach: impl FnOnce(),
 ) -> Result<Option<String>> {
     apply_to_session(history, current);
     after_attach();
-    sessions
-        .lock()
-        .map_err(|_| "連線鎖錯誤")?
-        .insert(current.profile_id.clone(), current.clone());
+    let replaced = {
+        let mut sessions = sessions.lock().map_err(|_| "連線鎖錯誤")?;
+        // Share the lock with mark_closing: either shutdown drains this
+        // session, or this connection is refused and never enters the map.
+        if closing.load(Ordering::SeqCst) {
+            return Err(CLOSING.into());
+        }
+        sessions.insert(current.profile_id.clone(), current.clone())
+    };
+    // A dropped transport may publish an event that reads the registry.
+    drop(replaced);
     Ok(apply_to_session(history, current))
 }
 
@@ -320,6 +333,30 @@ mod tests {
         assert_eq!(warning_of(&json!({"historyWarning":"x"})), Some("x"));
         assert_eq!(warning_of(&json!({"path":"/a"})), None);
         assert_eq!(warning_of(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_connection_cannot_register_after_shutdown_starts() {
+        let history = DesktopHistory::new(PathBuf::new(), false);
+        let sessions = Mutex::new(HashMap::new());
+        let closing = AtomicBool::new(false);
+        let connecting = Arc::new(Session {
+            profile: json!({"type":"local","label":"Fixture"}),
+            info: Mutex::new(Value::Null),
+            profile_id: "fixture".into(),
+            driver: Driver::macos().unwrap().into(),
+            generation: 1,
+            writes: Default::default(),
+            serial: None,
+        });
+        let result = register_with(&history, &sessions, &closing, &connecting, || {
+            // The front end reaches the closing point after recording was
+            // applied but before the connecting session was published.
+            let _sessions = sessions.lock().unwrap();
+            closing.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(result.unwrap_err(), CLOSING);
+        assert!(sessions.lock().unwrap().is_empty());
     }
 
     /// Recording attaches to a session driver, honors the preference in both
@@ -536,7 +573,7 @@ mod tests {
             writes: Default::default(),
             serial: None,
         });
-        register_session(&service.history, &service.sessions, &current).unwrap();
+        register_session(&service, &current).unwrap();
         let file = work.join("a.txt").to_string_lossy().into_owned();
         current
             .driver
@@ -648,9 +685,15 @@ mod tests {
             }
         };
         assert!(
-            register_with(&history, &sessions, &current, turn_off)
-                .unwrap()
-                .is_none()
+            register_with(
+                &history,
+                &sessions,
+                &AtomicBool::new(false),
+                &current,
+                turn_off
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
             !current.driver.write.intercepted(),

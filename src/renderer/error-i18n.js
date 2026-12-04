@@ -103,6 +103,10 @@ const errorI18nExact = new Map([
   ['多個來源會貼到同一個目的項目；請改用重新命名', 'Several sources would be pasted to the same destination item. Choose Rename instead.'],
   ['無法確認目的位置與來源在裝置上是否為同一位置', 'Could not confirm on the device whether the destination and the source are the same location.'],
   ['無法找到可用名稱', 'No available destination name was found.'],
+  ['無法判定來源裝置的家目錄', 'The home directory of the source device could not be determined.'],
+  ['無法在裝置上比對路徑是否為同一項目', 'Could not compare on the device whether the paths are the same entry.'],
+  ['裝置回傳的路徑比對結果無效', 'The device returned an invalid path comparison result.'],
+  ['裝置回傳的路徑比對結果不完整', 'The device returned an incomplete path comparison result.'],
   ['使用者取消工作', 'The job was cancelled.'],
   ['來源裝置正在修改，請稍後重試', 'Another operation is modifying the source device. Try again later.'],
   ['目的裝置正在修改，請稍後重試', 'Another operation is modifying the destination device. Try again later.'],
@@ -256,6 +260,7 @@ const errorI18nFallback = {
 };
 const errorI18nPatterns = [
   [/^無法傳輸符號連結或特殊檔案：([\s\S]+)$/, (_, path) => `Symbolic links and special files cannot be transferred: ${path}`],
+  [/^先前寫入的副本已不存在，或已不是檔案或資料夾：([\s\S]+)$/, (_, path) => `The installed copy no longer exists or is no longer a file or folder: ${path}`],
   // Transfer job warnings.
   [/^未保留 setuid（複本擁有者與來源不同）：([\s\S]+)$/, (_, path) => `setuid was not kept (the copy's owner differs from the source's): ${path}`],
   [/^未保留 setgid（複本群組與來源不同）：([\s\S]+)$/, (_, path) => `setgid was not kept (the copy's group differs from the source's): ${path}`],
@@ -294,6 +299,13 @@ const errorI18nPatterns = [
   [/^([A-Za-z][A-Za-z0-9_]*) 數值無效$/, (_, field) => `Invalid numeric value for ${field}.`],
   [/^([A-Za-z][A-Za-z0-9_]*) 無效$/, (_, field) => `Invalid ${field}.`],
 ];
+// An unfinished cut names both paths and a core detail, which is translated
+// too; the paths stay verbatim.
+const errorI18nUnfinishedCut = new Map([
+  ['無法確認副本是否已寫入；來源未刪除，請先檢查兩個路徑再重試', 'Could not confirm that the copy was installed. The source was not removed; inspect both paths before trying again.'],
+  ['副本已寫入，但無法確認最終權限；來源未刪除', 'The copy was installed, but its final permissions could not be verified. The source was not removed.'],
+  ['無法確認此目的項目與其他目的項目是不同項目；來源未刪除，請先檢查兩個路徑再重試', 'Could not confirm that this destination is separate from the other destinations. The source was not removed; inspect both paths before trying again.'],
+]);
 // These leading phrases also make a second error boundary idempotent when a
 // translated message contains a Chinese filename or an untranslated diagnostic.
 const errorI18nEnglishPrefixes = [
@@ -304,12 +316,14 @@ const errorI18nEnglishPrefixes = [
   'The device lacks the required tool ', 'The device has no grep; content search runs on the PC',
   'Cannot write to the device staging folder', 'The serial lock folder is not private:', 'History: ',
   'setuid was not kept', 'setgid was not kept', 'The copy did not get all of its permissions',
+  'The installed copy no longer exists or is no longer a file or folder:', ...errorI18nUnfinishedCut.values(),
 ];
 function localizeError(message, code) {
   const original = String(message ?? '');
   if (typeof uiLocale !== 'function' || !/^en(?:-|$)/i.test(uiLocale())) return original;
   // Keep the stable error prefix, if present. The caller owns the Error.code field.
-  const prefix = /^(CONFLICT|STALE_SESSION|UNSUPPORTED_OPERATION|INVALID_REQUEST|LIMIT_EXCEEDED|CANCELLED|TIMEOUT|OPERATION_FAILED):\s*/.exec(original);
+  const codePrefix = /^(CONFLICT|STALE_SESSION|UNSUPPORTED_OPERATION|INVALID_REQUEST|LIMIT_EXCEEDED|CANCELLED|TIMEOUT|OPERATION_FAILED):\s*/;
+  const prefix = codePrefix.exec(original);
   const body = prefix ? original.slice(prefix[0].length) : original;
   const effectiveCode = code || prefix?.[1] || 'OPERATION_FAILED';
   const translate = text => {
@@ -326,6 +340,12 @@ function localizeError(message, code) {
     if (parts) return `${translate(parts[1])}\nThe source is still under a temporary name: ${parts[2]}`;
     parts = /^此裝置不支援 ([a-z][a-z0-9_.-]*)。([\s\S]*)$/.exec(text);
     if (parts) return `This device does not support ${parts[1]}.${parts[2] ? ` ${translate(parts[2])}` : ''}`;
+    parts = /^([^。]+)。目的：([\s\S]+?)；來源：([\s\S]+?)；原因：([\s\S]*)$/.exec(text);
+    if (parts && errorI18nUnfinishedCut.has(parts[1])) {
+      const code = codePrefix.exec(parts[4]);
+      const detail = code ? `${code[1]}: ${translate(parts[4].slice(code[0].length))}` : translate(parts[4]);
+      return `${errorI18nUnfinishedCut.get(parts[1])}\nDestination: ${parts[2]}\nSource: ${parts[3]}\nReason: ${detail}`;
+    }
     if (!/[\u3400-\u9fff]/u.test(text) || errorI18nEnglishPrefixes.some(english => text.startsWith(english))) return text;
     // Unknown native diagnostics remain verbatim after a clear English explanation.
     return `${errorI18nFallback[effectiveCode] || errorI18nFallback.OPERATION_FAILED}\nOriginal diagnostic: ${text}`;

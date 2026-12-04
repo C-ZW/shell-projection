@@ -14,7 +14,9 @@ mod hook;
 mod ops;
 
 pub use hook::attach;
-pub use ops::{HistoryRequest, descriptors, dispatch, operations, request_schema};
+pub use ops::{
+    HistoryRequest, descriptors, dispatch, operations, operations_for_session, request_schema,
+};
 
 use crate::Result;
 use serde::{Deserialize, Serialize};

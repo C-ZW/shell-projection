@@ -7,6 +7,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+const HOST_KEY_CHANGED: &str = "主機金鑰已變更，已拒絕連線。請先向裝置管理者核對身分。";
 #[derive(Default, Serialize, Deserialize)]
 pub struct SavedConnections {
     pub profiles: Vec<Value>,
@@ -92,23 +93,43 @@ impl ConnectionStore {
         Ok(profile)
     }
     pub fn known_host(&self, host: &str, fingerprint: &str) -> Result<bool> {
-        match self.read()?.hosts.get(&pin_key(host)) {
+        match saved_pin(&self.read()?.hosts, host.trim())? {
             Some(known) if known == fingerprint => Ok(true),
-            Some(_) => Err("主機金鑰已變更，已拒絕連線。請先向裝置管理者核對身分。".into()),
+            Some(_) => Err(HOST_KEY_CHANGED.into()),
             None => Ok(false),
         }
     }
     pub fn trust_host(&self, host: &str, fingerprint: &str) -> Result<()> {
         let mut saved = self.read()?;
         let host = pin_key(host);
-        if let Some(known) = saved.hosts.get(&host)
+        if let Some(known) = saved_pin(&saved.hosts, &host)?
             && known != fingerprint
         {
             return Err("主機金鑰已變更".into());
         }
+        saved
+            .hosts
+            .retain(|key, _| !key.trim().eq_ignore_ascii_case(&host));
         saved.hosts.insert(host, fingerprint.into());
         self.write(&saved)
     }
+}
+
+/// Older releases kept the host's original spelling. Keep honoring those
+/// pins even before that host's entry is next written. If the old spellings
+/// disagree, never pick one based on the order in the hash map.
+fn saved_pin<'a>(hosts: &'a HashMap<String, String>, host: &str) -> Result<Option<&'a str>> {
+    let mut pins = hosts
+        .iter()
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(host))
+        .map(|(_, pin)| pin.as_str());
+    let first = pins.next();
+    if let Some(pin) = first
+        && pins.any(|other| other != pin)
+    {
+        return Err(HOST_KEY_CHANGED.into());
+    }
+    Ok(first)
 }
 
 /// The key of a host-key pin. The host is compared as `profile_id` compares it

@@ -34,3 +34,4 @@ mod substitute;
 pub mod history;
 pub mod html_apps;
 pub mod operation_catalog;
+mod path_identity;

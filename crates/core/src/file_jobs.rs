@@ -3,10 +3,12 @@ use crate::{
     Result,
     file_ops::CHUNK,
     operations::{ReadOperation as R, WriteOperation as W},
-    target::{Driver, absolute_path, quote},
+    path_identity::{Identity, PathRelation, identities, relation, relations},
+    target::{Driver, absolute_path, parent, quote},
     transport::ExecOptions,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use icu_normalizer::DecomposingNormalizer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -59,6 +61,27 @@ fn mode_of(item: &Item) -> Result<String> {
             }
         })
 }
+/// The mode [`apply_mode`] gives the copy `copy` of `item`, and the special
+/// bits it drops (see there).
+fn intended_mode(item: &Item, copy: &Value) -> Result<(String, u32)> {
+    let mode = u32::from_str_radix(&mode_of(item)?, 8).map_err(|_| "檔案權限無效")?;
+    let same = |key: &str| copy[key].is_string() && copy[key] == item.metadata[key];
+    let mut dropped = 0;
+    if !same("uid") {
+        dropped |= mode & 0o4000;
+    }
+    if item.metadata["type"] == "file" && !same("gid") {
+        dropped |= mode & 0o2000;
+    }
+    Ok((format!("{:03o}", mode & !dropped), dropped))
+}
+fn mode_applied(observed: &Value, intended: &str) -> bool {
+    observed["mode"]
+        .as_str()
+        .and_then(crate::file_ops::canonical_mode)
+        .as_deref()
+        == Some(intended)
+}
 /// Give the copy at `path` the mode of the source `item`, and check what the
 /// device applied. The copy belongs to the login user, so a setuid bit is
 /// kept only when the copy has the source's owner (uid), and a setgid bit on
@@ -72,34 +95,31 @@ fn mode_of(item: &Item) -> Result<String> {
 fn apply_mode(driver: &Driver, path: &str, item: &Item, progress: &dyn Fn(Value)) -> Result<bool> {
     // chmod accepts a metadata signature; no content digest is needed.
     let copy = driver.read.invoke(R::Stat, json!(path))?.json()?;
-    let mut mode = u32::from_str_radix(&mode_of(item)?, 8).map_err(|_| "檔案權限無效")?;
-    // Owners are numeric text on every stat strategy; anything missing
-    // counts as different.
-    let same = |key: &str| copy[key].is_string() && copy[key] == item.metadata[key];
-    if mode & 0o4000 != 0 && !same("uid") {
-        mode &= !0o4000;
+    if copy["exists"] != true || copy["type"] != item.metadata["type"] {
+        return Err(MODE_NOT_APPLIED.into());
+    }
+    let (intended, dropped) = intended_mode(item, &copy)?;
+    if dropped & 0o4000 != 0 {
         progress(
             json!({"warning":format!("未保留 setuid（複本擁有者與來源不同）：{}", item.path)}),
         );
     }
-    if item.metadata["type"] == "file" && mode & 0o2000 != 0 && !same("gid") {
-        mode &= !0o2000;
+    if dropped & 0o2000 != 0 {
         progress(json!({"warning":format!("未保留 setgid（複本群組與來源不同）：{}", item.path)}));
     }
-    let intended = format!("{mode:03o}");
     let applied = driver.write.invoke(
         W::Chmod,
         json!({"path":path,"mode":intended,"signature":copy["signature"]}),
     )?;
-    let applied = applied["mode"]
-        .as_str()
-        .and_then(crate::file_ops::canonical_mode);
-    if applied.as_deref() == Some(intended.as_str()) {
+    if applied["exists"] == true
+        && applied["type"] == copy["type"]
+        && mode_applied(&applied, &intended)
+    {
         return Ok(false);
     }
     progress(json!({"warning":format!(
         "複本權限未完全套用（預期 {intended}，實際 {}）：{}",
-        applied.as_deref().unwrap_or("?"),
+        applied["mode"].as_str().unwrap_or("?"),
         item.path
     )}));
     Ok(true)
@@ -112,6 +132,84 @@ fn list(driver: &Driver, path: &str) -> Result<Vec<Value>> {
 }
 fn path_join(a: &str, b: &str) -> String {
     format!("{}/{}", a.trim_end_matches('/'), b)
+}
+/// Narrow candidate lookups, never evidence that two live paths alias.
+pub(crate) fn potential_path_key(path: &str) -> String {
+    let nfd = DecomposingNormalizer::new_nfd();
+    nfd.normalize(&nfd.normalize(path).to_lowercase().to_uppercase())
+        .into_owned()
+}
+/// `target` (just installed) is proven a separate entry from each of
+/// `other`, or `other` is absent: one device command.
+fn check_cut_target(driver: &Driver, target: &str, other: &[&str]) -> Result<()> {
+    if relations(driver, target, other)?
+        .iter()
+        .any(|state| !matches!(state, PathRelation::Separate | PathRelation::RightMissing))
+    {
+        return Err(SAME_DESTINATION.into());
+    }
+    Ok(())
+}
+/// The existing ones of `targets` are proven to be separate entries: one
+/// device command for the whole list, compared on the PC.
+fn check_existing_cut_targets(driver: &Driver, targets: &[&str]) -> Result<()> {
+    if targets.len() < 2 {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for identity in identities(driver, targets)? {
+        match identity {
+            Identity::Missing => {}
+            Identity::Known(token) if !seen.contains(&token) => {
+                seen.insert(token);
+            }
+            _ => return Err(SAME_DESTINATION.into()),
+        }
+    }
+    Ok(())
+}
+/// No cut root is the source's home directory or one of its ancestors, also
+/// through another spelling or a link: one device command for all roots.
+fn protect_cut_home(
+    source: &Driver,
+    roots: &[&String],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    const PROTECTED: &str = "INVALID_REQUEST: 不能刪除根目錄或家目錄";
+    check()?;
+    let info = source.read.invoke(R::Info, Value::Null)?.json()?;
+    let home = info["home"]
+        .as_str()
+        .ok_or("INVALID_REQUEST: 無法判定來源裝置的家目錄")?;
+    let home = absolute_path(home)?;
+    let mut ancestors = vec![home.as_str()];
+    while let Some(path) = ancestors.last().copied().filter(|path| *path != "/") {
+        ancestors.push(parent(path));
+    }
+    for root in roots {
+        if **root == home || home.starts_with(&format!("{root}/")) {
+            return Err(PROTECTED.into());
+        }
+    }
+    check()?;
+    let paths: Vec<&str> = ancestors
+        .iter()
+        .copied()
+        .chain(roots.iter().map(|root| root.as_str()))
+        .collect();
+    let found = identities(source, &paths)?;
+    let (above, found_roots) = found.split_at(ancestors.len());
+    for (root, root_identity) in roots.iter().zip(found_roots) {
+        let key = potential_path_key(root);
+        if ancestors.iter().zip(above).any(|(path, identity)| {
+            let state = relation(root_identity, identity);
+            state == PathRelation::Same
+                || (state == PathRelation::Unknown && potential_path_key(path) == key)
+        }) {
+            return Err(PROTECTED.into());
+        }
+    }
+    Ok(())
 }
 fn hash(driver: &Driver, path: &str, size: u64, check: &dyn Fn() -> Result<()>) -> Result<String> {
     let mut digest = Sha256::new();
@@ -347,6 +445,12 @@ fn finish_removal(
     same_session: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    let copy = stat(destination, target)?;
+    if !matches!(copy["type"].as_str(), Some("file" | "directory")) {
+        return Err(format!(
+            "CONFLICT: 先前寫入的副本已不存在，或已不是檔案或資料夾：{target}"
+        ));
+    }
     if stat(source, root)?["exists"] != true {
         return Ok(());
     }
@@ -526,6 +630,10 @@ pub fn transfer_with_pending(
             return Err("INVALID_REQUEST: 來源不能重複或包含彼此".into());
         }
     }
+    if options.cut {
+        // Do not remove children from a tree whose home root won't be removed.
+        protect_cut_home(source, &all, check)?;
+    }
     for (root, target) in &pending {
         // Comparing a source with itself (or its own subtree) would delete
         // the only copy.
@@ -591,15 +699,25 @@ pub fn transfer_with_pending(
     // never overwritten by a later root, even under another spelling of the
     // name (a case-insensitive file system) or through a symbolic link.
     let mut installed: Vec<String> = pending.iter().map(|(_, target)| target.clone()).collect();
+    let protect_overwrite = options.cut && options.conflict == "overwrite";
+    if protect_overwrite {
+        let targets: Vec<_> = installed
+            .iter()
+            .map(String::as_str)
+            .chain(names.iter().map(|(_, target)| target.as_str()))
+            .collect();
+        check()?;
+        check_existing_cut_targets(destination, &targets)?;
+    }
     for (root, target) in pending {
         check()?;
         finish_removal(source, destination, &root, &target, same_session, check)?;
         progress(json!({"completed":root,"target":target}));
     }
-    for (root, (name, target)) in roots.iter().zip(names) {
+    for (index, (root, (name, target))) in roots.iter().zip(&names).enumerate() {
         check()?;
         let root = root.clone();
-        let mut target = target;
+        let mut target = target.clone();
         let mut existing = stat(destination, &target)?;
         if existing["exists"] == true && !rename && !installed.is_empty() {
             // The entry there may be one this batch installed, under another
@@ -610,8 +728,19 @@ pub fn transfer_with_pending(
                 .iter()
                 .map(|copy| (target.as_str(), copy.as_str()))
                 .collect();
-            if inside(destination, &pairs)?.is_some() {
-                return Err(SAME_DESTINATION.into());
+            match inside(destination, &pairs) {
+                Ok(None) => {}
+                result => {
+                    if protect_overwrite {
+                        // The earlier roots of this batch completed, their
+                        // sources removed. Retry omits completed roots, so
+                        // their installed copies would no longer be
+                        // protected and this overwrite could replace the
+                        // only copy: Retry is not offered.
+                        progress(json!({"phase":"verifying","target":target,"retryBlocked":true}));
+                    }
+                    return Err(result.err().unwrap_or_else(|| SAME_DESTINATION.into()));
+                }
             }
         }
         if existing["exists"] == true {
@@ -649,6 +778,10 @@ pub fn transfer_with_pending(
         let mut items = enumerate(source, &root, check)?;
         if existing["exists"] == true && items[0].metadata["type"] != "file" {
             return Err("CONFLICT: 不以資料夾覆寫檔案".into());
+        }
+        if items[0].metadata["type"] == "directory" {
+            // Validate source metadata before the directory is published.
+            mode_of(&items[0])?;
         }
         if same_session && items[0].metadata["type"] == "directory" {
             // `directory` may be a folder of this tree mounted elsewhere.
@@ -774,19 +907,54 @@ pub fn transfer_with_pending(
                 mode_differs |= apply_mode(destination, &path, item, progress)?;
             }
             check()?;
-            destination.write.invoke(
+            progress(json!({"phase":"installing","target":target}));
+            if let Err(error) = destination.write.invoke(
                 W::Install,
                 json!({"from":stage,"to":target,"expected":existing["signature"]}),
-            )?;
+            ) {
+                if error.starts_with("CONFLICT:") {
+                    // The install guard refused before moving the staging item.
+                    return Err(error);
+                }
+                progress(json!({"phase":"install-unknown","target":target}));
+                if stat(destination, &stage).is_ok_and(|state| state["exists"] == false) {
+                    cleanup.clear();
+                }
+                return Err(format!(
+                    "無法確認副本是否已寫入；來源未刪除，請先檢查兩個路徑再重試。目的：{target}；來源：{root}；原因：{error}"
+                ));
+            }
             cleanup.clear();
             installed.push(target.clone());
             if items[0].metadata["type"] == "directory" {
                 // Do not cancel between installation and restoring the root mode.
                 // If chmod fails, retain both the installed copy and the source.
-                mode_differs |= apply_mode(destination, &target, &items[0], progress)?;
+                progress(json!({"phase":"finalizing","target":target}));
+                mode_differs |= apply_mode(destination, &target, &items[0], progress)
+                    .map_err(|error| format!("副本已寫入，但無法確認最終權限；來源未刪除。目的：{target}；來源：{root}；原因：{error}"))?;
+            }
+            if protect_overwrite && index + 1 < names.len() {
+                let later: Vec<_> = names[index + 1..]
+                    .iter()
+                    .map(|(_, path)| path.as_str())
+                    .collect();
+                // An absent future name may now resolve to this installed
+                // entry. Check before consuming the original: Retry omits
+                // completed roots, losing their target names.
+                if let Err(error) = check_cut_target(destination, &target, &later) {
+                    return Err(if error == SAME_DESTINATION {
+                        error
+                    } else {
+                        format!(
+                            "無法確認此目的項目與其他目的項目是不同項目；來源未刪除，請先檢查兩個路徑再重試。目的：{target}；來源：{root}；原因：{error}"
+                        )
+                    });
+                }
             }
             progress(json!({"copied":root,"target":target,"phase":"committed"}));
             if options.cut {
+                // The copy is installed: Retry finishes the removal without
+                // comparing modes (the user accepts the warning).
                 if mode_differs {
                     return Err(MODE_NOT_APPLIED.into());
                 }

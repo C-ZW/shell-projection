@@ -1,5 +1,5 @@
 'use strict';
-// Node-level checks of the device editor, History and Snapshots windows with a stub DOM and a
+// Node-level checks of the file manager, editor, History, Snapshots and Custom Apps with a stub DOM and a
 // scripted backend: unsaved text, restores and reloads that race with dialogs or tab switches,
 // snapshot comparisons across reconnects, Save As onto another open tab, terminal prefill and
 // offline actions. The native UI tests cover the same windows against real devices.
@@ -37,6 +37,10 @@ class FakeElement {
   set textContent(text) { this.children = []; this.ownText = String(text); }
   adopt(node) { if (typeof node === 'string') { const text = new FakeElement('#text'); text.ownText = node; node = text; } node.remove(); node.parentElement = this; return node; }
   append(...nodes) { for (const node of nodes) this.children.push(this.adopt(node)); }
+  prepend(...nodes) { this.children.unshift(...nodes.map(node => this.adopt(node))); }
+  get childElementCount() { return this.children.length; }
+  get options() { return this.descendants().filter(node => node.tagName === 'OPTION'); }
+  checkValidity() { return true; }
   replaceChildren(...nodes) { for (const child of this.children) child.parentElement = null; this.children = []; this.ownText = ''; this.append(...nodes); }
   insertBefore(node, ref) { node = this.adopt(node); const index = this.children.indexOf(ref); if (index < 0) this.children.push(node); else this.children.splice(index, 0, node); return node; }
   remove() { if (this.parentElement) { const list = this.parentElement.children, index = list.indexOf(this); if (index >= 0) list.splice(index, 1); this.parentElement = null; } }
@@ -62,6 +66,7 @@ class FakeElement {
   }
   descendants() { return this.children.flatMap(child => [child, ...child.descendants()]); }
   querySelectorAll(selector) {
+    if (selector.includes(',')) return [...new Set(selector.split(',').flatMap(part => this.querySelectorAll(part)))];
     const parts = selector.trim().split(/\s+(?![^[]*\])/);
     let scope = [this];
     for (const part of parts) scope = [...new Set(scope.flatMap(node => node.descendants().filter(item => item.matches(part))))];
@@ -71,20 +76,23 @@ class FakeElement {
   closest() { return null; }
 }
 
-function load({ loading = false } = {}) {
+function load({ loading = false, preferences } = {}) {
   const backend = { requests: [], history: [], handlers: {}, deviceLists: 0, list: [], subscribers: {} };
   const asks = [], toasts = [], picks = [];
   const windowsStub = {
     windows: new Map(),
     register(id, _title, _icon, node) { this.windows.set(id, { node, open: false }); },
+    unregister(id) { this.windows.get(id)?.node.remove(); this.windows.delete(id); },
+    syncDock() {},
     restoreRect() {}, open(id) { const w = this.windows.get(id); if (w) w.open = true; },
   };
   // PC-side list reads answer at once; everything else waits for the test to answer it.
   const automatic = { 'history.files': { files: [] }, 'history.versions': { versions: [] }, 'history.snapshots': { snapshots: [] } };
   const pending = (list, request) => new Promise((resolve, reject) => { list.push({ ...request, resolve, reject }); if (request.operation in automatic) resolve(automatic[request.operation]); });
   const api = new Proxy({}, { get(_target, name) {
+    if (Object.hasOwn(backend.handlers, name)) return backend.handlers[name];
     if (name === 'subscribe') return (topic, listener) => { (backend.subscribers[topic] ||= []).push(listener); };
-    if (name === 'preferences-load') return async () => ({ version: 1, windows: {}, associations: {} });
+    if (name === 'preferences-load') return async () => preferences ?? { version: 1, windows: {}, associations: {} };
     if (name === 'device-list') return async () => { backend.deviceLists++; return structuredClone(backend.list); };
     if (name === 'device-request') return envelope => pending(backend.requests, { operation: envelope.operation, input: envelope.input, generation: envelope.session.generation });
     if (typeof name === 'string' && name.startsWith('device-pick')) return async () => { picks.push(name); return null; };
@@ -121,8 +129,8 @@ function load({ loading = false } = {}) {
   return { context, backend, asks, toasts, picks, automatic, emit, finishLoading: () => loaded.splice(0).forEach(listener => listener()) };
 }
 
-function setup() {
-  const h = load();
+function setup(options) {
+  const h = load(options);
   const entry = { profile: { id: 'profile-aa', label: 'Board', type: 'ssh' }, generation: 1, state: 'connected', info: { writable: true, home: '/root' } };
   const runtime = vm.runInContext('(entry => new DeviceApp(entry))', h.context)(entry);
   runtime.create('editor'); runtime.create('history'); runtime.create('snapshots');
@@ -152,6 +160,24 @@ function setup() {
   return h;
 }
 const version = file => ({ id: 'ver-1', path: file, state: 'present', timestamp: 0, operation: 'files.write', phase: 'after' });
+
+function loadCustomApp() {
+  const h = load(), nodes = new Map();
+  h.context.$ = selector => { if (!nodes.has(selector)) nodes.set(selector, new FakeElement('div')); return nodes.get(selector); };
+  h.context.windows.windows.set('appbuilder', {});
+  const entry = { id:'app', revision:1, definition:{ name:'Fixture', icon:'file', description:'', targets:{ device:'Device' },
+    inputs:[{ id:'path', label:'Path', kind:'text', default:'/default' }], implementation:{read:{},write:{}},
+    views:[], actions:[], refresh_seconds:5, read_on_open:false } };
+  h.preferences = { bindings:{device:'p1'}, parameters:{path:'/saved'}, auto_refresh:false, refresh_seconds:5 };
+  const {handlers} = h.backend;
+  handlers['custom-list'] = async () => [entry];
+  handlers['custom-state-load'] = async () => ({ definition_changed:false, preferences:h.preferences });
+  handlers['custom-context'] = async () => ({ local:false, profiles:[{type:'ssh',id:'p1',label:'Fixture device'}], sessions:{p1:1} });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/custom-apps.js'), 'utf8'), h.context, { filename:'custom-apps.js' });
+  h.open = async () => { await tick(); await h.context.customOpenApp(entry); return vm.runInContext("customApps.runtimes.get('app')", h.context); };
+  h.frame = () => h.context.windows.windows.get('custom-app');
+  return h;
+}
 
 const tests = {
   // DeviceApp is completed by device-files.js and device-history.js: nothing may load the device
@@ -529,6 +555,226 @@ const tests = {
       assert.equal(chooser.length, 0, `${label} opened an option dialog while offline`);
       assert.equal(h.picks.length, 0, `${label} opened a picker while offline`);
     }
+  },
+  async 'a completed cut clears only the clipboard entry it pasted'() {
+    const h = setup(), r = h.runtime, jobs = [];
+    const clipboard = () => vm.runInContext('fileClipboard.value', h.context);
+    r.listing = { path: '/destination', entries: [] };
+    h.context.chooseFileOption = async () => 'rename';
+    h.context.startFileJob = async (request, complete) => { jobs.push({ request, complete }); return jobs.length; };
+    r.selection = new Set(['/original']); r.copyFiles(true);
+    await r.pasteFiles();
+    assert.deepEqual(Array.from(jobs[0].request.input.paths), ['/original']);
+    assert.equal(jobs[0].request.input.cut, true);
+    r.selection = new Set(['/newer']); r.copyFiles(false);
+    const newer = clipboard();
+    jobs[0].complete({ state: 'completed' });
+    assert.equal(clipboard(), newer, 'completion preserves a newer Copy');
+
+    r.copyFiles(true);
+    await r.pasteFiles();
+    jobs[1].complete({ state: 'completed' });
+    assert.equal(clipboard(), null, 'a cut that is still current is consumed');
+  },
+  async 'a closed file manager cannot reuse rows from the previous connection'() {
+    const h = setup(), r = h.runtime;
+    r.open('files'); r.sortFiles.value = 'name';
+    const first = await h.request('files.list');
+    first.resolve({path:'/fixture', entries:[{path:'/fixture/stale', name:'stale', type:'file'}], fetchedAt:1}); await tick();
+    r.selection.add('/fixture/stale');
+    h.context.windows.windows.get(r.tools.get('files').id).open = false;
+    r.update({...h.entry, state:'disconnected', generation:undefined});
+    r.update({...h.entry, generation:2});
+    assert.equal(r.selection.size, 0, 'the previous session selection is no longer actionable');
+    assert.ok(!r.files.textContent.includes('stale'));
+    r.copyFiles(false);
+    assert.equal(vm.runInContext('fileClipboard.value', h.context), null, 'old rows cannot be copied with a new session reference');
+    await r.deleteFiles();
+    assert.equal(h.asks.length, 0, 'Delete does not act while there is no current listing');
+    assert.equal(h.toasts.filter(item => item.error).length, 0, 'no listing is not an error');
+    r.open('files');
+    const current = await h.request('files.list');
+    assert.equal(current.generation, 2);
+    assert.equal(current.input, '/fixture', 'reopen refreshes the previously committed directory');
+    current.resolve({path:'/fixture',entries:[{path:'/fixture/current',name:'current',type:'file'}],fetchedAt:2}); await tick();
+    assert.ok(r.files.textContent.includes('current'));
+  },
+  async 'a transfer completion leaves navigation and search in control of the file listing'() {
+    const h = setup(), r = h.runtime, completions = [];
+    r.create('files'); r.sortFiles.value = 'name';
+    r.listing = { path: '/destination', entries: [] }; r.path.value = '/destination';
+    h.context.chooseFileOption = async () => 'rename';
+    h.context.startFileJob = async (_request, complete) => completions.push(complete);
+    r.selection.add('/destination/file'); r.copyFiles(false);
+    await r.pasteFiles();
+
+    const navigation = r.loadFiles('/next');
+    const list = await h.request('files.list');
+    completions[0]({state:'completed'});
+    assert.equal(h.backend.requests.filter(request => request.operation === 'files.list').length, 1, 'completion must not issue a stale list over pending navigation');
+    list.resolve({ path: '/next', entries: [], fetchedAt: 1 }); await navigation;
+    assert.equal(r.path.value, '/next');
+
+    await r.pasteFiles();
+    r.path.value = '/typed-but-not-opened'; r.selection.add('/next/selected');
+    completions[1]({state:'completed'});
+    const refresh = await h.request('files.list');
+    assert.equal(refresh.input, '/next', 'a transfer into the open directory can still refresh it');
+    refresh.resolve({path:'/next',entries:[{path:'/next/selected',name:'selected',type:'file'}],fetchedAt:2}); await tick();
+    assert.equal(r.path.value, '/typed-but-not-opened');
+    assert.ok(r.selection.has('/next/selected'));
+
+    await r.pasteFiles();
+    r.searchQuery.value = 'file';
+    await r.searchFiles();
+    const search = r.searchJob;
+    completions[2]({state:'completed'});
+    assert.equal(r.searchJob, search, 'a background completion must not cancel the active search');
+    completions[3]({state:'completed',result:{path:'/next',entries:[],search:true,fetchedAt:3}});
+    assert.equal(r.listing.search, true);
+  },
+  async 'the file manager jobs button shows cached and retained jobs'() {
+    const h = setup(), r = h.runtime, layer = new FakeElement('div');
+    h.context.$ = selector => selector === '#window-layer' ? layer : layer.descendants().find(node => `#${node.id}` === selector) || null;
+    r.create('files');
+    const job = (id, root) => ({id, kind:'search', input:{root}, state:'completed', revision:1});
+    vm.runInContext('updateFileJob', h.context)(job(1, '/cached'));
+    let resolveList;
+    h.backend.handlers['device-job-list'] = () => new Promise(resolve => { resolveList = resolve; });
+    const open = r.fileActions.children.find(node => node.textContent === '檔案工作').listeners.click[0]();
+    const jobs = h.context.$('#file-jobs');
+    assert.match(jobs.textContent, /\/cached/, 'cached events render before the snapshot returns');
+    assert.equal(typeof resolveList, 'function', 'opening from the File Manager requests retained jobs');
+    resolveList([job(2, '/retained')]); await open;
+    assert.match(jobs.textContent, /\/retained/);
+  },
+  async 'a completed transfer displays the service warnings'() {
+    const h = setup(), layer = new FakeElement('div');
+    h.context.$ = selector => selector === '#window-layer' ? layer : layer.descendants().find(node => '#' + node.id === selector) || null;
+    h.context.localizeError = warning => warning === 'mode-warning' ? 'localized warning' : warning;
+    vm.runInContext('jobWindow()', h.context);
+    vm.runInContext('updateFileJob', h.context)({
+      id: 3, kind: 'transfer', input: { paths: ['/a'], directory: '/other' }, state: 'completed', revision: 1,
+      completedPaths: ['/a'], skippedPaths: [], warnings: ['mode-warning'],
+    });
+    assert.match(h.context.$('#file-jobs').textContent, /警告：localized warning/);
+  },
+  async 'job retry is blocked after an uncertain install and compares canonical roots'() {
+    const h = setup(), layer = new FakeElement('div'), restarts = [];
+    h.context.$ = selector => selector === '#window-layer' ? layer : layer.descendants().find(node => `#${node.id}` === selector) || null;
+    h.context.startFileJob = async request => restarts.push(request);
+    const update = vm.runInContext('updateFileJob', h.context);
+    const job = {id:1, kind:'transfer', state:'failed', revision:1, completedPaths:['/source/done'], skippedPaths:[],
+      copiedPaths:[{path:'/source/finish',target:'/dest/finish'}],
+      input:{paths:['/source/./done','/source/../source/finish','/source/remaining'], finish:[{path:'/source/./finish',target:'/dest/finish'}], directory:'/dest', cut:true}};
+    vm.runInContext('jobWindow()', h.context);
+    update({...job, id:2, retryBlocked:true, phase:'install-unknown', input:{...job.input, directory:'/uncertain'}});
+    update(job);
+    const rows = h.context.$('#file-jobs').children;
+    assert.equal(rows.find(row => row.textContent.includes('/uncertain')).descendants().filter(node => node.tagName === 'BUTTON').length, 0);
+    const retry = rows.find(row => row.textContent.includes('/dest')).descendants().find(node => node.tagName === 'BUTTON').listeners.click[0];
+    await retry();
+    assert.deepEqual(Array.from(restarts[0].input.paths), ['/source/remaining']);
+    assert.equal(restarts[0].input.finish.length, 1);
+    assert.equal(restarts[0].input.finish[0].path, '/source/finish');
+    update({...job, revision:2, retryBlocked:true, phase:'finalizing'});
+    await retry();
+    assert.equal(restarts.length, 1, 'a previously rendered button cannot bypass a more recent retry block');
+  },
+  async 'reopening a custom app retries a failed initial load'() {
+    for (const command of ['custom-state-load','custom-context']) {
+      const h = loadCustomApp(), handle = h.backend.handlers[command];
+      h.backend.handlers[command] = async () => { throw new Error('temporary connection loss'); };
+      const failed = await h.open();
+      assert.equal(failed.preferencesReady, false);
+      assert.equal(failed.inputs.get('path').disabled, true);
+      const frame = h.frame();
+      assert.ok(await frame.beforeClose()); frame.open = false; frame.onClose();
+      h.backend.handlers[command] = handle;
+      const reopened = await h.open();
+      assert.equal(reopened.preferencesReady, true, `${command} recovery reloads preferences and context`);
+      assert.equal(reopened.inputs.get('path').disabled, false);
+      assert.equal(reopened.inputs.get('path').value, '/saved');
+      assert.equal(reopened.bindings.get('device').value, 'p1');
+    }
+  },
+  async 'only the current custom app preview validation may install a form'() {
+    const h = loadCustomApp();
+    const [{definition}] = await h.backend.handlers['custom-list']();
+    h.context.$('#custom-json').value = JSON.stringify(definition);
+    const validations = [];
+    h.backend.handlers['custom-validate'] = input => new Promise(resolve => validations.push(() => resolve(input)));
+    const old = h.context.customApplyPreview(), next = h.context.customApplyPreview();
+    validations[1](); await next;
+    const preview = () => vm.runInContext('customApps.preview', h.context);
+    const live = preview(); live.inputs.get('path').value = '/entered';
+    validations[0](); await old;
+    assert.ok(preview() === live, 'an older validation must not remount the form');
+    assert.equal(live.inputs.get('path').value, '/entered');
+
+    const closing = h.context.customApplyPreview();
+    assert.ok(await h.context.windows.windows.get('appbuilder').beforeClose());
+    validations[2](); await closing;
+    assert.equal(preview(), null, 'validation finishing after the editor closes cannot recreate a preview');
+  },
+  async 'closing a custom app locks inputs until preferences finish saving'() {
+    const h = loadCustomApp(), app = await h.open(), input = app.inputs.get('path');
+    let finishSave;
+    h.backend.handlers['custom-state-save'] = async ({preferences}) => {
+      await new Promise(resolve => { finishSave = resolve; }); h.preferences = preferences;
+    };
+    input.value = '/before-close'; input.dispatchEvent({type:'input'});
+    await until(() => finishSave, 'pending autosave');
+    const frame = h.frame(), closing = frame.beforeClose();
+    assert.equal(input.disabled, true, 'the window must not admit changes while flushing');
+    assert.equal(app.busy, true, 'other actions cannot start while flushing');
+    finishSave(); assert.ok(await closing);
+    frame.open = false; frame.onClose();
+    assert.equal(h.preferences.parameters.path, '/before-close');
+    await h.open();
+    assert.equal(input.disabled, false, 'the form becomes editable again after reopening');
+  },
+  async 'custom app reset waits for prior saves and blocks competing saves'() {
+    const h = loadCustomApp(), app = await h.open(), input = app.inputs.get('path'), saves = [];
+    let finishSave, finishReset;
+    h.backend.handlers['custom-state-save'] = async ({preferences}) => {
+      saves.push(preferences);
+      await new Promise(resolve => { finishSave = resolve; });
+      h.preferences = preferences;
+    };
+    h.backend.handlers['custom-state-reset'] = async () => {
+      await new Promise(resolve => { finishReset = resolve; });
+      h.preferences = { bindings:{}, parameters:{}, auto_refresh:false, refresh_seconds:5 };
+    };
+    input.value = '/before-reset'; input.dispatchEvent({type:'input'});
+    await until(() => finishSave, 'preexisting save');
+    const resetting = app.resetPreferences();
+    assert.equal(input.disabled, true, 'the form is locked as soon as Reset starts');
+    assert.equal(finishReset, undefined, 'a previous autosave must finish before reset');
+    assert.equal(await h.frame().beforeClose(), false, 'the App cannot close mid-reset');
+    finishSave(); await until(() => finishReset, 'reset after preexisting save');
+    const late = app.persistPreferences(); // A delayed save callback may try to run during Reset.
+    finishReset(); await Promise.all([late, resetting]);
+    assert.equal(saves.length, 1, 'no late save resurrects the old preferences');
+    assert.deepEqual(h.preferences.parameters, {});
+    assert.equal(input.value, '/default');
+    assert.equal(app.bindings.get('device').value, '');
+    assert.equal(input.disabled, false);
+  },
+  async 'history recording controls agree on loaded settings and later changes'() {
+    let loadPreferences;
+    const h = setup({preferences:new Promise(resolve => { loadPreferences = resolve; })}), r = h.runtime;
+    const recordBox = view => r.tools.get(view).node.descendants().find(node => node.tagName === 'INPUT' && node.type === 'checkbox');
+    const history = recordBox('history'), snapshots = recordBox('snapshots');
+    assert.ok(history.disabled && snapshots.disabled, 'settings cannot change before their saved value loads');
+    loadPreferences({version:1, windows:{}, associations:{}, historyRecording:false}); await tick();
+    assert.ok(!history.disabled && !snapshots.disabled);
+    assert.equal(history.checked, false); assert.equal(snapshots.checked, false);
+    history.checked = true; history.onchange();
+    assert.equal(snapshots.checked, true);
+    snapshots.checked = false; snapshots.onchange();
+    assert.equal(history.checked, false);
+    assert.equal(vm.runInContext('historyRecordingOn()',h.context), false);
   },
   // A real textarea turns CRLF into LF (the double above does too): a CRLF file must not look
   // modified when untouched, and saving must not change the endings of the lines the user left alone.

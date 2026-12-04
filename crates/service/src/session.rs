@@ -1,5 +1,5 @@
 //! Device sessions: connecting, and running one device command on a session.
-use crate::{Event, Prompt, Result, Service, devices, history, input_text, number};
+use crate::{CLOSING, Event, Prompt, Result, Service, devices, history, input_text, number};
 use serde_json::{Value, json};
 use shell_projection_core::{
     operations::{ReadOperation as R, WriteOperation as W},
@@ -109,9 +109,21 @@ fn connection_label(config: &Value, profiles: &[Value]) -> Result<Option<String>
         .map(str::to_owned))
 }
 pub fn connect(service: &Arc<Service>, config: Value) -> Result<Value> {
-    connect_with(service, config, &|path, baud, events| {
-        SerialTransport::connect(path, baud, events)
-    })
+    connect_with_prompt(service, config, |prompt| service.confirm(prompt))
+}
+
+/// Connect with a prompt scoped to the front-end request that started it.
+pub fn connect_with_prompt(
+    service: &Arc<Service>,
+    config: Value,
+    confirm: impl FnOnce(Prompt) -> bool,
+) -> Result<Value> {
+    connect_with(
+        service,
+        config,
+        &|path, baud, events| SerialTransport::connect(path, baud, events),
+        confirm,
+    )
 }
 /// Opens the port of a serial profile (tests substitute a pty link).
 type SerialOpener<'a> = dyn Fn(&str, u32, EventSink) -> Result<SerialTransport> + 'a;
@@ -119,10 +131,11 @@ fn connect_with(
     service: &Arc<Service>,
     config: Value,
     open_serial: &SerialOpener<'_>,
+    confirm: impl FnOnce(Prompt) -> bool,
 ) -> Result<Value> {
     let state = service;
-    if state.closing.load(Ordering::SeqCst) {
-        return Err("程式正在結束".into());
+    if state.closing() {
+        return Err(CLOSING.into());
     }
     let profile_id = shell_projection_core::store::profile_id(&config)?;
     // One connect per endpoint: two would both dial, and the later one would
@@ -249,6 +262,9 @@ fn connect_with(
             let transport = SshTransport::connect(
                 ssh,
                 |fingerprint| {
+                    if state.closing() {
+                        return Ok(false);
+                    }
                     if state
                         .store
                         .lock()
@@ -261,7 +277,7 @@ fn connect_with(
                         format!("首次連接 {host}:{port}\n\n請比對裝置的主機指紋：\n{fingerprint}\n\n確認後將記住此指紋。"),
                         format!("First connection to {host}:{port}\n\nVerify the device host fingerprint:\n{fingerprint}\n\nThis fingerprint will be remembered after confirmation."),
                     );
-                    let approved = state.confirm(Prompt {
+                    let approved = confirm(Prompt {
                         title: state
                             .tr("確認 SSH 主機身分", "Verify SSH host identity")
                             .into(),
@@ -269,7 +285,7 @@ fn connect_with(
                         accept: state.tr("信任並連線", "Trust and connect").into(),
                         cancel: state.tr("取消", "Cancel").into(),
                     });
-                    if !approved || state.closing.load(Ordering::SeqCst) {
+                    if !approved || state.closing() {
                         return Ok(false);
                     }
                     state
@@ -316,8 +332,8 @@ fn connect_with(
     } else {
         driver.read.invoke(R::Info, Value::Null)?.json()?
     };
-    if state.closing.load(Ordering::SeqCst) {
-        return Err("程式正在結束".into());
+    if state.closing() {
+        return Err(CLOSING.into());
     }
     let profile = state
         .store
@@ -333,11 +349,10 @@ fn connect_with(
         writes: Arc::default(),
         serial,
     });
-    let warning = history::register_session(&state.history, &state.sessions, &current)?;
-    // Shutdown marks the service closing, then closes every registered
-    // session. Checked after the insert: either that close saw this session,
-    // or this check sees the flag.
-    if state.closing.load(Ordering::SeqCst) {
+    let warning = history::register_session(state, &current)?;
+    // Registration cannot begin after closing. Shutdown may still have begun
+    // during the second application of the history preference.
+    if state.closing() {
         let mut sessions = state
             .sessions
             .lock()
@@ -350,7 +365,7 @@ fn connect_with(
         }
         drop(sessions);
         current.driver.disconnect();
-        return Err("程式正在結束".into());
+        return Err(CLOSING.into());
     }
     // Output held back until now, in order: later output waits for the lock.
     {
@@ -696,6 +711,7 @@ mod session_tests {
                 opened.store(true, Ordering::SeqCst);
                 Err("test: the port was opened".into())
             },
+            |_| false,
         )
         .unwrap_err();
         assert_eq!(error, "程式正在結束");
@@ -713,11 +729,16 @@ mod session_tests {
         let slow = {
             let service = fixture.service.clone();
             std::thread::spawn(move || {
-                connect_with(&service, serial_config("/dev/sp-test-a"), &|_, _, _| {
-                    entered.send(()).unwrap();
-                    released.recv().unwrap();
-                    Err("test: A answered".into())
-                })
+                connect_with(
+                    &service,
+                    serial_config("/dev/sp-test-a"),
+                    &|_, _, _| {
+                        entered.send(()).unwrap();
+                        released.recv().unwrap();
+                        Err("test: A answered".into())
+                    },
+                    |_| false,
+                )
             })
         };
         wait_entered.recv().unwrap();
@@ -725,11 +746,13 @@ mod session_tests {
             &fixture.service,
             serial_config("/dev/sp-test-b"),
             &|_, _, _| Err("test: B dialed".into()),
+            |_| false,
         );
         let same = connect_with(
             &fixture.service,
             serial_config("/dev/sp-test-a"),
             &|_, _, _| Err("test: A dialed twice".into()),
+            |_| false,
         );
         release.send(()).unwrap();
         assert_eq!(slow.join().unwrap().unwrap_err(), "test: A answered");
@@ -740,6 +763,7 @@ mod session_tests {
             &fixture.service,
             serial_config("/dev/sp-test-a"),
             &|_, _, _| Err("test: A dialed again".into()),
+            |_| false,
         );
         assert_eq!(again.unwrap_err(), "test: A dialed again");
     }
@@ -914,6 +938,7 @@ mod session_tests {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 transport
             },
+            |_| false,
         )
         .unwrap();
         let id = connected["profile"]["id"].as_str().unwrap().to_owned();
@@ -952,6 +977,7 @@ mod session_tests {
                 let link = FdLink::from_fd(fd).map_err(|e| e.to_string())?;
                 SerialTransport::with_link(Box::new(link), SerialConfig::new(baud), events)
             },
+            |_| false,
         )
         .unwrap();
         assert_eq!(connected["state"], "serial-login");

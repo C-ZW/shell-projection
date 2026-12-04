@@ -2,12 +2,10 @@ use serde_json::{Value, json};
 use shell_projection_core::{
     api::ApiError,
     custom_apps::parse_definition,
-    operation_catalog::{self as catalog, SourceKind},
+    operation_catalog::{self as catalog, SourceKind, Surface},
     operations::{ReadOperation, WriteOperation},
+    target::Driver,
 };
-
-#[cfg(target_os = "macos")]
-use shell_projection_core::{operation_catalog::Surface, target::Driver};
 
 #[test]
 fn catalog_operations_match_runtime_dispatch_and_separate_sources() {
@@ -100,6 +98,47 @@ fn errors_have_machine_codes_and_recovery_without_implying_safe_replay() {
     let error = ApiError::from("legacy failure");
     assert_eq!(error.code, "OPERATION_FAILED");
     assert!(error.recovery.contains("partially completed"));
+}
+
+#[test]
+fn desktop_discovery_hides_internal_transfer_operations() {
+    // Non-null device info models an active session. Null now represents an
+    // unprobed device, which hides all file operations independently of the adapter.
+    let driver = Driver::macos().unwrap();
+    let info = json!({});
+    let available = catalog::discover(&driver, &info, Surface::Desktop, false);
+    let advertised = available["operations"].as_array().unwrap();
+    for operation in advertised {
+        let name = operation["descriptor"]["operation"].as_str().unwrap();
+        assert!(
+            shell_projection_core::api::command(name).is_some(),
+            "{name}"
+        );
+    }
+    let all = catalog::discover(&driver, &info, Surface::Desktop, true);
+    let internal = driver.capabilities(&info);
+    for name in [
+        "files.download",
+        "files.chunk",
+        "files.append",
+        "files.install",
+    ] {
+        assert_eq!(internal["operations"][name]["supported"], true, "{name}");
+        let operation = all["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["descriptor"]["operation"] == name)
+            .unwrap();
+        assert_eq!(operation["capability"]["supported"], false, "{name}");
+        assert!(
+            operation["capability"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("device-job-start"),
+            "{name}"
+        );
+    }
 }
 
 #[test]

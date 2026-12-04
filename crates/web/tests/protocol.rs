@@ -964,6 +964,7 @@ fn a_prompt_is_false_when_its_page_disconnects_or_there_is_none() {
     let host = server.handle.host();
     assert!(!host.confirm(prompt()), "no controller");
     let mut ws = server.controller();
+    let host = server.handle.host();
     let asking = std::thread::spawn(move || host.confirm(prompt()));
     assert_eq!(ws.recv()["type"], "prompt");
     drop(ws);
@@ -1479,6 +1480,10 @@ fn exit_proceeds_when_the_page_does_not_answer_or_did_not_save() {
     assert_eq!(ws.recv()["topic"], "flush-settings");
     assert_eq!(ws.ok(1, "finish-exit", json!(false)), Value::Null);
     assert_eq!(ws.recv(), json!({"type":"shutdown"}));
+    assert!(
+        server.handle.service().closing(),
+        "shutdown must stop accepting requests before closing the sockets"
+    );
     assert_eq!(server.wait_exit(), 0);
     // A failed flush must still leave the service closing (no new connections).
     assert!(server.handle.service().closing());

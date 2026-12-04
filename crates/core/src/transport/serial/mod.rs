@@ -103,6 +103,8 @@ impl SerialTransport {
                     && !closing.load(Ordering::SeqCst)
                     && let Ok(mut proto) = proto.try_lock()
                     && !gui.load(Ordering::SeqCst)
+                    && !closing.load(Ordering::SeqCst)
+                    && live.load(Ordering::SeqCst)
                 {
                     match proto.read_raw(Duration::from_millis(50)) {
                         Ok(bytes) if !bytes.is_empty() => {
@@ -140,7 +142,7 @@ impl SerialTransport {
     }
 
     fn ensure_connected(&self) -> Result<()> {
-        if self.connected() {
+        if self.connected() && !self.closing.load(Ordering::SeqCst) {
             Ok(())
         } else {
             Err("Serial 已中斷".into())
@@ -148,34 +150,38 @@ impl SerialTransport {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Proto>> {
-        self.proto.lock().map_err(|_| "Serial 鎖錯誤".into())
+        self.ensure_connected()?;
+        let proto = self.proto.lock().map_err(|_| "Serial 鎖錯誤")?;
+        self.ensure_connected()?;
+        Ok(proto)
     }
 
-    fn mark_dead(&self) {
-        if self.live.swap(false, Ordering::SeqCst) {
-            if let Ok(mut proto) = self.proto.try_lock() {
-                proto.close();
-            }
+    fn close_failed(&self, mut proto: MutexGuard<'_, Proto>) {
+        let was_live = self.live.swap(false, Ordering::SeqCst);
+        proto.close();
+        drop(proto);
+        if was_live {
             (self.events)(TransportEvent::Disconnected);
         }
     }
 
-    /// Maps a protocol failure to the caller's error and the session state.
-    /// Call without holding the proto lock.
-    fn fail(&self, fail: Fail) -> String {
+    /// Update the session mode and protocol together before admitting another
+    /// operation. Notify the caller after releasing the lock.
+    fn fail(&self, proto: MutexGuard<'_, Proto>, fail: Fail) -> String {
         match fail {
             Fail::Soft(message) => message,
             Fail::Console(message) => {
                 self.gui.store(false, Ordering::SeqCst);
+                drop(proto);
                 (self.events)(TransportEvent::Notice(message.clone()));
                 message
             }
             Fail::Fatal(message) => {
-                self.mark_dead();
+                self.close_failed(proto);
                 message
             }
             Fail::Link(message) => {
-                self.mark_dead();
+                self.close_failed(proto);
                 format!("{}：{message}", proto::E_UNKNOWN)
             }
         }
@@ -197,39 +203,32 @@ impl Transport for SerialTransport {
     /// directory and resume the console event stream. Waits for an operation
     /// in flight to finish first. GUI mode can be entered again afterwards.
     fn gui_mode(&self, value: bool) -> Result<()> {
-        self.ensure_connected()?;
+        let mut proto = self.lock()?;
         if value {
             // `gui` changes only under the lock, and only once the takeover
             // succeeded: console input that waits for the lock meanwhile
             // (`terminal_write`) is refused only if GUI mode then is active.
             // The console reader stays out while the lock is held.
-            let mut proto = self.lock()?;
             if proto.is_ready() {
                 self.gui.store(true, Ordering::SeqCst);
                 return Ok(());
             }
             let result = proto.takeover();
-            if result.is_ok() {
-                self.gui.store(true, Ordering::SeqCst);
-            }
-            drop(proto);
-            result.map_err(|e| self.fail(e))
+            self.gui.store(result.is_ok(), Ordering::SeqCst);
+            result.map_err(|e| self.fail(proto, e))
         } else {
-            let mut proto = self.lock()?;
             proto.restore();
             self.gui.store(false, Ordering::SeqCst);
             Ok(())
         }
     }
     fn exec(&self, command: &str, options: ExecOptions) -> Result<CommandOutput> {
-        self.ensure_connected()?;
         let mut proto = self.lock()?;
         if !self.gui.load(Ordering::SeqCst) || !proto.is_ready() {
             return Err("請先登入並啟用 Serial GUI 模式".into());
         }
         let result = proto.exec(command, &options.input, options.timeout, options.max_bytes);
-        drop(proto);
-        result.map_err(|e| self.fail(e))
+        result.map_err(|e| self.fail(proto, e))
     }
     fn terminal_open(&self) -> Result<()> {
         self.ensure_connected()
@@ -246,10 +245,8 @@ impl Transport for SerialTransport {
         if self.gui.load(Ordering::SeqCst) {
             return Err(E_GUI_ACTIVE.into());
         }
-        let result = proto.write_raw(value.as_bytes());
-        drop(proto);
-        result.map_err(|e| {
-            self.mark_dead();
+        proto.write_raw(value.as_bytes()).map_err(|e| {
+            self.close_failed(proto);
             e.to_string()
         })
     }
@@ -346,7 +343,8 @@ impl Drop for SerialTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::take_utf8;
+    use super::*;
+    use std::{io, sync::mpsc};
 
     #[test]
     fn split_characters_wait_for_their_rest() {
@@ -360,5 +358,92 @@ mod tests {
         let mut buffer = b"a\xffb\xe4\xb8".to_vec();
         assert_eq!(take_utf8(&mut buffer), "a\u{FFFD}b");
         assert_eq!(buffer, b"\xe4\xb8");
+    }
+
+    #[test]
+    fn pending_takeover_does_not_publish_gui_ready() {
+        struct PausedTakeover {
+            entered: mpsc::Sender<()>,
+            resume: mpsc::Receiver<()>,
+        }
+        impl SerialLink for PausedTakeover {
+            fn read(&mut self, _: &mut [u8], timeout: Duration) -> io::Result<usize> {
+                // Takeover first listens for 100 ms; the console reader
+                // polls for only 50 ms.
+                if timeout == Duration::from_millis(100) {
+                    self.entered.send(()).unwrap();
+                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    return Err(io::Error::other("fixture disconnected"));
+                }
+                Ok(0)
+            }
+            fn write_all(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (entered, waiting) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let transport = SerialTransport::with_link(
+            Box::new(PausedTakeover {
+                entered,
+                resume: resume_rx,
+            }),
+            SerialConfig::new(115200),
+            silent_events(),
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let enable = scope.spawn(|| transport.gui_mode(true));
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let early_gui = transport.gui_active();
+            resume.send(()).unwrap();
+            assert!(enable.join().unwrap().is_err());
+            assert!(!early_gui);
+            assert!(!transport.gui_active());
+        });
+    }
+
+    #[test]
+    fn console_write_is_refused_while_disconnect_is_waiting_for_the_protocol() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct QuietLink(Arc<AtomicUsize>);
+        impl SerialLink for QuietLink {
+            fn read(&mut self, _: &mut [u8], _: Duration) -> io::Result<usize> {
+                Ok(0)
+            }
+            fn write_all(&mut self, _: &[u8]) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let transport = SerialTransport::with_link(
+            Box::new(QuietLink(writes.clone())),
+            SerialConfig::new(115200),
+            silent_events(),
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let held = transport.proto.lock().unwrap();
+            let disconnect = scope.spawn(|| transport.disconnect());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !transport.closing.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "disconnect did not start");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let (done, result) = mpsc::channel();
+            let transport = &transport;
+            scope.spawn(move || {
+                done.send(transport.terminal_write("fixture")).unwrap();
+            });
+            let write = result.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            disconnect.join().unwrap();
+            assert!(write.expect("console write waited for the lock").is_err());
+        });
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
     }
 }

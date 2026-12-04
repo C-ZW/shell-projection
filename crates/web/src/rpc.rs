@@ -86,6 +86,12 @@ pub(crate) fn dispatch(shared: &Shared, conn: ConnId, command: &str, payload: Va
             .and_then(|path| service.custom_import_file(&path))
             .map_err(Into::into),
         "custom-export" => custom_export(shared, &payload).map_err(Into::into),
+        "device-connect" => {
+            shell_projection_service::connect_with_prompt(service, payload, |prompt| {
+                shared.page.confirm_for(conn, prompt)
+            })
+            .map_err(Into::into)
+        }
         // The dirty mirrors belong to the controlling page; the lease check
         // and the update happen under one lock (see `Page::close`).
         "device-dirty" | "custom-dirty" => {

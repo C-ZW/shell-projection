@@ -97,7 +97,14 @@ class DeviceApp {
       for (const tool of this.tools.values()) tool.status.textContent = this.online ? t("已連線，請重新整理資料","Connected. Refresh to load current data.") : entry.state === 'serial-login' ? t("等待登入 · 請先在終端機登入裝置","Waiting for login · Log in through the terminal first") : t("裝置離線 · 顯示上次讀取內容","Device offline · Showing the last loaded content");
       if (this.term) { this.term.reset(); this.term.write(t('\r\n[連線狀態已變更]\r\n','\r\n[Connection state changed]\r\n')); }
       this.replayLaterOutput();
-      if (this.online && this.tools.get('files')?.node && windows.windows.get(this.tools.get('files').id)?.open) this.loadFiles(this.path?.value || entry.info.home);
+      const files = this.tools.get('files');
+      if (files) {
+        this.listLoading = null; this.cancelSearch();
+        if (this.online) {
+          const path = this.resetFileListing();
+          if (windows.windows.get(files.id)?.open) this.loadFiles(path);
+        }
+      }
     }
     this.updateTerminalLogin();
     this.updateEditor();
@@ -204,7 +211,7 @@ class DeviceApp {
   }
   open(view) {
     const tool = this.tools.get(view) || this.create(view); windows.open(tool.id);
-    if (view === 'files' && !this.listing && this.online) this.loadFiles(this.entry.info.home);
+    if (view === 'files' && !this.listing && this.online && this.listLoading === null) this.loadFiles(this.path.value);
     if (view === 'terminal') requestAnimationFrame(() => this.fit?.fit());
     if (view === 'history') this.historyOpened();
     if (view === 'snapshots') this.snapshotsOpened();
