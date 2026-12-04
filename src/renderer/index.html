@@ -10,8 +10,8 @@
   <button id="system-menu-button" class="system-logo" aria-label="系統選單" aria-expanded="false"><i data-icon="projection"></i></button>
   <strong id="view-title">桌面</strong>
   <button id="menubar-files" data-view="files">檔案</button><button id="menubar-windows">視窗</button>
-  <div class="menu-target"><span class="tiny-dot" id="footer-dot"></span><span id="footer-target">Shell Projection</span></div>
-  <div class="system-tray"><span id="connection-state" class="status"><i></i>未連線</span><button id="connect-button" aria-label="連接裝置"><i data-icon="connection"></i>連接</button><button id="disconnect-button" hidden>中斷連線</button><time id="clock"></time></div>
+  <div class="menu-target"><span class="tiny-dot"></span><span id="footer-target">Shell Projection</span></div>
+  <div class="system-tray"><span id="connection-state" class="status"><i></i>未連線</span><button id="connect-button" aria-label="連接裝置"><i data-icon="connection"></i>連接</button><time id="clock"></time></div>
 </header>
 <main id="desktop" aria-label="桌面">
   <div class="wallpaper" aria-hidden="true"><div class="landscape landscape-back"></div><div class="landscape landscape-mid"></div><div class="landscape landscape-front"></div><div class="wallpaper-grain"></div></div>
@@ -23,18 +23,8 @@
   <div id="device-shortcuts" aria-label="裝置 App 捷徑"></div>
   <div id="custom-shortcuts" aria-label="自訂 App 捷徑"></div>
   <div id="webapp-shortcuts" aria-label="網頁應用捷徑"></div>
-  <div id="desktop-items" class="desktop-items" aria-label="桌面檔案"></div>
-  <div class="desktop-signature"><span>Shell Projection</span><small id="desktop-device-label">你的裝置，你的桌面。</small></div>
-  <div id="desktop-message" role="status"></div>
+  <div class="desktop-signature"><span>Shell Projection</span><small>你的裝置，你的桌面。</small></div>
   <div id="window-layer">
-<section id="view-files" class="app-window" role="dialog" aria-label="檔案管理器" hidden><div class="window-content"><div class="explorer-layout"><aside class="explorer-sidebar"><span>位置</span><button data-location="home"><i data-icon="home"></i>個人資料夾</button><button data-location="desktop"><i data-icon="desktop"></i>桌面</button><button data-location="root"><i data-icon="drive"></i>檔案系統</button><div class="explorer-device"><i data-icon="computer"></i><span id="explorer-host">尚未連線</span></div></aside><div class="explorer-main">
-<form id="path-form" class="pathbar"><button type="button" id="parent-dir" title="上一層" aria-label="上一層">↑</button><input id="file-path" aria-label="遠端目錄" placeholder="/home/user"><button type="submit">前往</button><button type="button" id="refresh-files" title="重新讀取">↻</button><button type="button" id="new-folder">新增資料夾</button></form>
-<div class="list-toolbar"><label><input type="checkbox" id="show-hidden"> 顯示隱藏檔</label><input id="file-search" placeholder="搜尋名稱…" aria-label="篩選檔案"><span id="file-count" class="muted"></span></div><div id="file-list" class="file-list empty-box">連線後即可瀏覽檔案。</div><div id="file-timestamp" class="fetch-time"></div>
-</div></div></div></section>
-<section id="view-editor" class="app-window" role="dialog" aria-label="文字編輯器" hidden><div class="window-content"><div class="app-toolbar"><button id="save-file" class="primary" disabled>儲存 <kbd>⌘ S</kbd></button></div><div class="editor-head"><span id="editor-path">尚未開啟檔案</span><span id="editor-dirty" class="dirty-label"></span><button id="editor-reload" disabled>重新讀取</button></div><textarea id="editor-content" class="editor" spellcheck="false" aria-label="遠端文字檔內容" placeholder="從檔案管理器開啟文字檔。" disabled></textarea><div class="editor-foot"><span id="editor-size">UTF-8</span><span id="editor-state">未開啟檔案</span></div></div></section>
-<section id="view-launcher" class="app-window" role="dialog" aria-label="執行命令" hidden><div class="window-content"><form id="run-form" class="command-form"><label>工作目錄<input id="run-cwd" placeholder="/home/user" required></label><label>Shell 命令<textarea id="run-command" class="code-input" placeholder="例如：uname -a" required></textarea></label><div class="command-footer"><span class="muted">單次執行上限 60 秒；互動程式使用 SSH 終端機。</span><button id="run-button" class="primary">執行 ▶</button></div></form><div class="section-head"><h3>執行輸出</h3><span id="run-status" class="mono muted">IDLE</span></div><pre id="run-output" class="output">尚未執行命令。</pre></div></section>
-<section id="view-processes" class="app-window" role="dialog" aria-label="工作管理員" hidden><div class="window-content"><div class="app-toolbar"><button id="refresh-processes">重新整理</button></div><div class="list-toolbar"><input id="process-search" placeholder="搜尋程序或 PID…" aria-label="篩選程序"><label><input type="checkbox" id="auto-processes"> 每 5 秒更新</label><span id="process-count" class="muted"></span></div><div id="process-list" class="file-list empty-box">連線後即可讀取程序。</div><div id="process-timestamp" class="fetch-time"></div></div></section>
-<section id="view-terminal" class="app-window" role="dialog" aria-label="終端機" hidden><div class="window-content"><div class="app-toolbar"><span id="terminal-help">SSH 互動式 Shell</span><button id="open-terminal">開啟 Shell</button><button id="serial-probe" class="primary" hidden>已登入，啟用 GUI</button></div><div id="terminal" class="terminal"></div></div></section>
 <section id="view-customapps" class="app-window" role="dialog" aria-label="自訂 App" hidden><div class="window-content custom-library">
 <div class="app-toolbar"><button id="custom-create" class="primary">＋ 建立 App</button><button id="custom-import">匯入定義檔</button><input id="custom-search" aria-label="搜尋自訂 App" placeholder="搜尋 App…"></div>
 <div id="custom-list" class="webapp-list"></div><div class="editor-foot"><span id="custom-count">載入中…</span><span>這台電腦的應用程式</span></div></div></section>
@@ -48,9 +38,7 @@
 </div></section>
 <section id="view-settings" class="app-window" role="dialog" aria-label="系統設定" hidden><div class="window-content settings-content">
   <div class="settings-section language-settings"><label for="interface-language">介面語言</label><select id="interface-language" aria-label="介面語言"><option value="zh-TW">繁體中文</option><option value="en">English</option></select><p>切換語言會重新開啟桌面，請先儲存編輯內容。</p></div>
-  <div class="settings-heading"><i data-icon="computer"></i><div><h2 id="device-hostname">尚未連接裝置</h2><p id="device-detail">連接 SSH／Serial 裝置，或調整桌面設定。</p><span id="settings-status">離線</span></div></div>
   <div class="settings-section"><div class="settings-label"><h3>裝置</h3><button id="add-target">新增連線</button></div><div id="profiles" class="profiles"></div></div>
-  <div class="settings-section"><h3>桌面位置</h3><p>將裝置上的目錄顯示在桌面。</p><form id="desktop-path-form"><input id="desktop-path" aria-label="桌面目錄" placeholder="/home/user/Desktop"><button>套用</button></form></div>
   <details id="advanced-settings" class="settings-section advanced-settings"><summary>進階</summary><h3>本機工具</h3><p>開啟這台 Mac 的檔案與程序工具，供本機操作或開發測試使用。上傳、下載不需要手動開啟。</p><button id="advanced-local-open" type="button">開啟本機 Mac 工具</button></details>
   <div class="settings-section"><h3>關於這個桌面</h3><p>Shell Projection 0.2.0</p><p>檔案與程序由連接的裝置提供，桌面介面在這台電腦執行。</p></div>
 </div></section>

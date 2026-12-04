@@ -90,4 +90,4 @@ No model SDK, API key, paid agent run, or agent-specific configuration is added 
 
 ## Terminal input ordering
 
-`npm run test:terminal` runs deterministic bridge tests with adversarial native-worker scheduling. It checks per-device FIFO input, independent generations, failure cancellation, and immutable legacy targets even when reconnect completes before an admitted write. `npm test` includes these checks. Native device tests also verify editor reload completion and cancelled-action status recovery.
+`npm run test:terminal` runs deterministic bridge tests with adversarial native-worker scheduling. It checks per-device FIFO input, independent generations, failure cancellation, and that admitted input keeps the session it was typed for even when reconnect completes first; it also drives real device terminal windows on a stub DOM. `npm test` includes these checks. Native device tests also verify editor reload completion and cancelled-action status recovery.

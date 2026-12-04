@@ -1,7 +1,7 @@
 'use strict';
 let changingLanguage = false;
 function languageChangeBlocked() {
-  if (dirty() || window.customDraftDirty || [...deviceApps.runtimes.values()].some(runtime => runtime.dirty())) {
+  if (window.customDraftDirty || [...deviceApps.runtimes.values()].some(runtime => runtime.dirty())) {
     return t('請先儲存或關閉尚未儲存的編輯內容，再切換語言。','Save or close unsaved edits before changing language.');
   }
   if (state.busy || customApps.busy || customApps.preview?.busy || webApps.saving || externalCopies.busy.size

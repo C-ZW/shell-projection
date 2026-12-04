@@ -14,7 +14,7 @@ function initializeNativeLanguage() {
 }
 initializeNativeLanguage();
 let languageRequestsPaused = false, activeRequests = 0;
-const languageFlushCommands = new Set(['language-set','preferences-save','custom-state-save','device-dirty','custom-dirty','set-dirty']);
+const languageFlushCommands = new Set(['language-set','preferences-save','custom-state-save','device-dirty','custom-dirty']);
 const projection = {};
 projection.beginLanguageChange = () => {
   if (activeRequests || nativeLanguagePending) return false;
@@ -26,24 +26,14 @@ projection.pendingRequests = () => activeRequests + Number(nativeLanguagePending
 projection.languageChanging = () => languageRequestsPaused;
 // One outstanding write per terminal: native blocking workers are not FIFO.
 const terminalWrites = new Map();
-let legacyTerminalEpoch = 0, legacySessionSignature, legacyTerminalSession;
 function terminalFailure(code, zh, en) { return Object.assign(new Error(t(zh, en)), {code}); }
 async function invokeProjection(command, payload) {
   const checkAdmission = () => {
     if (languageRequestsPaused && !languageFlushCommands.has(command)) throw new Error(t('正在切換語言，請稍候。','Changing language. Please wait.'));
   };
   checkAdmission();
-  if (command === 'connect' || command === 'disconnect') legacyTerminalEpoch++;
-  let terminalKey, epoch;
-  if (command === 'terminal-write') {
-    epoch = legacyTerminalEpoch;
-    terminalKey = `legacy:${epoch}`;
-    if (!legacyTerminalSession) throw terminalFailure('STALE_SESSION', '終端連線已變更，未送出排隊中的輸入。', 'The terminal session changed. Queued input was not sent.');
-    // Pin even the first admitted native worker: ambient selection may change
-    // before that worker starts. The explicit route also supports Serial login.
-    command = 'device-request';
-    payload = {...legacyTerminalSession, command:'terminal-write', payload};
-  } else if (command === 'device-request' && (payload?.operation === 'terminal.write' || payload?.command === 'terminal-write')) {
+  let terminalKey;
+  if (command === 'device-request' && (payload?.operation === 'terminal.write' || payload?.command === 'terminal-write')) {
     // Capture the destination at admission; never retarget queued input after reconnect.
     payload = {...payload, ...(payload.session ? {session:{...payload.session}} : {})};
     terminalKey = JSON.stringify(['device', payload.session?.id ?? payload.id, payload.session?.generation ?? payload.generation]);
@@ -52,7 +42,6 @@ async function invokeProjection(command, payload) {
   const execute = async () => {
     await Promise.all(command === 'language-set' ? subscriptions : [initializeNativeLanguage(), ...subscriptions]);
     checkAdmission();
-    if (epoch !== undefined && epoch !== legacyTerminalEpoch) throw terminalFailure('STALE_SESSION', '終端連線已變更，未送出排隊中的輸入。', 'The terminal session changed. Queued input was not sent.');
     const result = await native.core.invoke('request', {command, payload:payload ?? null});
     if (command === 'language-set') languageReady = Promise.resolve(result);
     return result;
@@ -75,22 +64,15 @@ for (const command of ['html-catalog','html-session','html-operations','html-rea
     catch (error) { throw Object.assign(new Error(localizeError(error.message || String(error), error.code)), {code:error.code || 'OPERATION_FAILED'}); }
   };
 }
-for (const command of ['language-set', 'external-editor-open', 'external-editor-list', 'external-editor-reopen', 'external-editor-save', 'external-editor-remove', 'device-operations', 'custom-operations', 'preferences-load', 'preferences-save', 'console-log-info', 'console-log-tail', 'console-log-clear', 'console-log-reveal', 'history-read', 'history-write', 'device-job-start', 'device-job-list', 'device-job-cancel', 'device-pick-files', 'device-pick-folder', 'device-list', 'device-connect', 'device-disconnect', 'device-request', 'device-dirty', 'finish-exit', 'custom-state-load', 'custom-state-save', 'custom-state-reset', 'custom-dirty', 'custom-context', 'custom-list', 'custom-save', 'custom-remove', 'custom-validate', 'custom-import', 'custom-export', 'custom-read', 'custom-write', 'custom-preview-read', 'custom-preview-write', 'webapps-list', 'webapps-save', 'webapps-remove', 'webapps-open', 'webapps-close', 'webapps-home', 'profiles', 'serial-ports', 'choose-key', 'connect', 'disconnect', 'serial-probe', 'list', 'read', 'save', 'mkdir', 'rename', 'remove', 'download', 'processes', 'terminate', 'run', 'terminal-open', 'terminal-write', 'terminal-resize', 'set-dirty']) {
+for (const command of ['language-set', 'external-editor-open', 'external-editor-list', 'external-editor-reopen', 'external-editor-save', 'external-editor-remove', 'device-operations', 'custom-operations', 'preferences-load', 'preferences-save', 'console-log-info', 'console-log-tail', 'console-log-clear', 'console-log-reveal', 'history-read', 'history-write', 'device-job-start', 'device-job-list', 'device-job-cancel', 'device-pick-files', 'device-pick-folder', 'device-list', 'device-connect', 'device-disconnect', 'device-request', 'device-dirty', 'finish-exit', 'custom-state-load', 'custom-state-save', 'custom-state-reset', 'custom-dirty', 'custom-context', 'custom-list', 'custom-save', 'custom-remove', 'custom-validate', 'custom-import', 'custom-export', 'custom-read', 'custom-write', 'custom-preview-read', 'custom-preview-write', 'webapps-list', 'webapps-save', 'webapps-remove', 'webapps-open', 'webapps-close', 'webapps-home', 'profiles', 'serial-ports', 'choose-key']) {
   projection[command] = async payload => {
     try { return await invokeProjection(command, payload); }
     catch (error) { const failure = new Error(localizeError(typeof error === 'string' ? error : error.message || String(error), error?.code)); failure.code = error?.code || 'OPERATION_FAILED'; if (failure.code === 'UNSUPPORTED_OPERATION') window.dispatchEvent(new CustomEvent('projection-unsupported', { detail: failure.message })); throw failure; }
   };
 }
 projection.subscribe = (topic, listener) => {
-  if (!['device-job', 'devices-changed', 'device-terminal', 'session', 'notice', 'terminal-data', 'webapps-changed', 'custom-changed', 'flush-settings'].includes(topic)) throw new Error('Invalid event');
+  if (!['device-job', 'devices-changed', 'device-terminal', 'notice', 'webapps-changed', 'custom-changed', 'flush-settings'].includes(topic)) throw new Error('Invalid event');
   const ready = native.event.listen(topic, event => {
-    if (topic === 'session') {
-      const session = event.payload;
-      legacyTerminalSession = typeof session?.profile?.id === 'string' && Number.isSafeInteger(session.generation)
-        ? {id:session.profile.id, generation:session.generation} : undefined;
-      const signature = JSON.stringify(event.payload);
-      if (signature !== legacySessionSignature) { legacySessionSignature = signature; legacyTerminalEpoch++; }
-    }
     listener(topic === 'notice' && typeof event.payload === 'string' ? localizeError(event.payload) : event.payload);
   });
   subscriptions.push(ready);

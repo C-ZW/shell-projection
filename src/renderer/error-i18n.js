@@ -2,7 +2,6 @@
 // Error-boundary only: never apply this helper to successful device data or command output.
 const errorI18nExact = new Map([
   ['裝置未連線', 'The device is not connected.'],
-  ['請先連接裝置', 'Connect a device first.'],
   ['裝置連線已變更', 'The device connection has changed.'],
   ['裝置連線已變更，請重新操作', 'The device connection has changed. Start the operation again.'],
   ['連線已變更，請重新操作', 'The connection has changed. Start the operation again.'],
@@ -13,7 +12,6 @@ const errorI18nExact = new Map([
   ['連線已變更，工作停止；不會自動重播', 'The connection has changed. The job stopped and will not retry automatically.'],
   ['正在連線，請稍候', 'Connecting. Please wait.'],
   ['操作過多，請稍候', 'Too many operations are running. Please wait.'],
-  ['請先儲存或放棄編輯變更', 'Save or discard your edits first.'],
   ['使用設定尚未保存，已取消結束程式', 'Preferences have not been saved. Quitting was cancelled.'],
   ['程式正在結束', 'The application is closing.'],
   ['未要求結束程式', 'No quit request is pending.'],

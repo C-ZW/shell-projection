@@ -54,7 +54,7 @@ function renderWebApps() {
     shortcut.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); webAppAction('webapps-open', entry); } });
     $('#webapp-shortcuts').append(shortcut);
   }
-  $('#desktop').classList.toggle('has-webapps', webApps.entries.length > 0); windows.syncDock();
+  windows.syncDock();
 }
 $('#add-webapp').addEventListener('click', () => editWebApp());
 $('#webapp-search').addEventListener('input', renderWebApps);

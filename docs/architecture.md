@@ -52,7 +52,7 @@ Serial 需要使用者已登入 shell。桌面在使用者按下「Logged In —
 
 桌面維護以連線設定 ID 為鍵的 session 登錄（`src-tauri/src/devices.rs`）。每個 session 有獨立的 driver、寫入佇列與遞增的 generation，同時可以有多個本機、SSH 與 Serial session。`device-request` 需要 profile ID 與 generation；請求在分派前、完成後都會檢查，寫入在取得 session 寫入鎖之後再檢查一次。
 
-`src/renderer/device-apps.js` 為每個裝置建立各自的工具視窗，每個視窗保留自己的檔案列表、編輯器緩衝、命令輸出與終端機。焦點只影響共用啟動器要開哪個裝置，不會改變既有視窗的目標。關閉視窗不中斷連線；明確中斷只影響所選裝置；結束程式時中斷全部連線。PTY 事件帶有 profile ID 與 generation，只送給受信任的主視窗。舊的單一 session IPC 為相容而保留，不用於裝置視窗。
+`src/renderer/device-apps.js` 為每個裝置建立各自的工具視窗，每個視窗保留自己的檔案列表、編輯器緩衝、命令輸出與終端機。焦點只影響共用啟動器要開哪個裝置，不會改變既有視窗的目標。關閉視窗不中斷連線；明確中斷只影響所選裝置；結束程式時中斷全部連線。PTY 事件帶有 profile ID 與 generation，只送給受信任的主視窗。桌面沒有「目前裝置」的 IPC：每個裝置請求都指明 profile ID 與 generation。
 
 桌面中的每個 session 也會附上檔案歷史（`src-tauri/src/history.rs`）；序列埠 session 另有主控台紀錄（`src-tauri/src/console_log.rs`，見 [console-log.md](console-log.md)）。
 

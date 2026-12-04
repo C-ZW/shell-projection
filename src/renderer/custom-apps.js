@@ -97,7 +97,7 @@ function customRenderLibrary() {
     shortcut.addEventListener('dblclick', () => customOpenApp(entry)); shortcut.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); customOpenApp(entry); } });
     $('#custom-shortcuts').append(shortcut);
   }
-  $('#desktop').classList.toggle('has-customapps', customApps.entries.length > 0); windows.syncDock();
+  windows.syncDock();
 }
 async function customOpenApp(entry) {
   const id = `custom-${entry.id}`;
@@ -256,7 +256,7 @@ class CustomRuntime {
 
   async request(source, operation) {
     const command = `custom-${this.preview ? 'preview-' : ''}${source}`;
-    const payload = { operation, parameters: Object.fromEntries([...this.inputs].map(([id, input]) => [id, input.value])), bindings: Object.fromEntries([...this.bindings].map(([id, input]) => [id, input.value])), generation: this.context.generation, generations: this.context.sessions };
+    const payload = { operation, parameters: Object.fromEntries([...this.inputs].map(([id, input]) => [id, input.value])), bindings: Object.fromEntries([...this.bindings].map(([id, input]) => [id, input.value])), generations: this.context.sessions };
     if (this.preview) payload.definition = this.definition; else { payload.id = this.saved.id; payload.revision = this.saved.revision; }
     return api[command](payload);
   }

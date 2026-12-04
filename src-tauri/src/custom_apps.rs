@@ -1,4 +1,4 @@
-use crate::{DesktopState, Result, input_text, session};
+use crate::{DesktopState, Result, input_text};
 use serde_json::{Value, json};
 use shell_projection_core::custom_apps::*;
 use std::{
@@ -29,8 +29,6 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
                 .map_err(|_| "連線設定鎖錯誤")?
                 .read()?
                 .profiles;
-            let active = session(app).ok();
-            let generation = active.as_ref().map(|s| s.generation).unwrap_or(0);
             let sessions: BTreeMap<String, u64> = state
                 .sessions
                 .lock()
@@ -40,7 +38,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
                 .map(|(id, s)| (id.clone(), s.generation))
                 .collect();
             return Ok(
-                json!({"generation":generation,"sessions":sessions,"connected":active.is_some(),"active_profile_id":active.map(|current|current.profile_id.clone()),"profiles":profiles,"local":cfg!(target_os="macos")}),
+                json!({"sessions":sessions,"profiles":profiles,"local":cfg!(target_os="macos")}),
             );
         }
         "custom-state-load" | "custom-state-save" | "custom-state-reset" => {
@@ -218,9 +216,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
     } else {
         None
     };
-    let expected = payload["generations"][destination]
-        .as_u64()
-        .or_else(|| payload["generation"].as_u64());
+    let expected = payload["generations"][destination].as_u64();
     let target: Arc<dyn CommandTarget> = match destination.as_str() {
         destination if destination.starts_with("profile-") => {
             let session = current.as_ref().unwrap();

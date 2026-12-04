@@ -31,6 +31,8 @@ for(const match of html.matchAll(/(?:aria-label|title|placeholder)="([^"]+)"/g))
 for(const label of staticLabels.filter(label=>/[\u3400-\u9fff]/.test(label)&&label!=='繁體中文')) {
   assert.equal(vm.runInContext(`Object.hasOwn(staticEnglish, ${JSON.stringify(label)})`,ctx),true,`Untranslated static UI: ${label}`);
 }
+// The table only translates index.html; an entry it does not use is left over from removed markup.
+for(const key of vm.runInContext('Object.keys(staticEnglish)',ctx))assert(staticLabels.includes(key),`staticEnglish entry not used by index.html: ${key}`);
 async function bridgeAdmission() {
   const calls=[];let initializationFailures=1, releaseWrite;
   const ctx=vm.createContext({uiLocale:()=> 'en',t:(_zh,en)=>en,localizeError:message=>message,
@@ -67,7 +69,7 @@ async function bridgeAdmission() {
 async function switching(overrides={}) {
   const setup=context('zh-TW'), control={value:'en',disabled:false,addEventListener(){}};
   Object.assign(setup.ctx,{
-    $:()=>control,dirty:()=>false,window:{customDraftDirty:false,location:{reload(){setup.reloaded=true;}}},
+    $:()=>control,window:{customDraftDirty:false,location:{reload(){setup.reloaded=true;}}},
     state:{busy:0},deviceApps:{runtimes:new Map()},customApps:{busy:false,runtimes:new Map()},
     htmlApps:{opening:new Map(),running:new Map()},webApps:{saving:false},externalCopies:{busy:new Set()},
     toast:message=>{setup.message=message;},ask:async()=>true,
@@ -80,9 +82,10 @@ async function switching(overrides={}) {
   return setup;
 }
 (async()=>{
-  // Unsaved text or a running operation in a device window, a busy desktop or a pending HTML App call blocks the switch.
-  const deviceRuntime=overrides=>new Map([['profile-a',{dirty:()=>false,pending:new Set(),...overrides}]]);
-  for(const overrides of [{deviceApps:{runtimes:deviceRuntime({dirty:()=>true})}},{deviceApps:{runtimes:deviceRuntime({pending:new Set(['editor'])})}},{state:{busy:1}},{htmlApps:{opening:new Map(),running:new Map([['app',{pending:1}]])}}]){
+  // Unsaved text or a running operation in any device window, a busy desktop or a pending HTML App call blocks the switch.
+  const deviceRuntime=(overrides,others=[])=>new Map([...others,['profile-a',{dirty:()=>false,pending:new Set(),...overrides}]]);
+  const cleanRuntime=['profile-b',{dirty:()=>false,pending:new Set()}];
+  for(const overrides of [{deviceApps:{runtimes:deviceRuntime({dirty:()=>true})}},{deviceApps:{runtimes:deviceRuntime({dirty:()=>true},[cleanRuntime])}},{deviceApps:{runtimes:deviceRuntime({pending:new Set(['editor'])})}},{state:{busy:1}},{htmlApps:{opening:new Map(),running:new Map([['app',{pending:1}]])}}]){
     const result=await switching(overrides);assert.equal(result.result,false);assert.equal(result.storage.get('projection.language'),'zh-TW');assert(!result.reloaded);
   }
   for(const overrides of [{ask:async()=>false},{flushDevicePreferences:async()=>{throw new Error('disk full');}},{api:{'language-set':async()=>{throw new Error('native failure');}}}]){
