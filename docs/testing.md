@@ -9,7 +9,8 @@
 | Serial protocol on a pseudo-terminal against a local shell | `crates/core/tests/serial_link.rs` with injected corruption, drops and noise. macOS only. Runs in CI as part of `npm test` on the macOS job. |
 | SSH | Disposable Alpine/OpenSSH Docker container (`npm run test:ssh`, `npm run test:mcp:ssh`). Runs in CI on Linux. |
 | Desktop UI | Scripted smoke runs of the native app on macOS (`npm run test:ui`, `npm run test:devices`, `npm run test:i18n:ui`). `test:ui` runs in CI; the other two are local. `npm run test:serial-desktop` (below) is local too. |
-| Windows and Linux desktop builds | Not built or tested. |
+| Web front end ([web.md](web.md)) | The desktop's UI scenarios plus a web-only scenario, run against the debug web server in headless Google Chrome on macOS (`npm run test:web`; `test:web:devices` and `test:web:i18n` are local). Rust protocol tests and a transport test on a stub DOM run in `npm test`. Safari, Firefox, headed browsers and non-macOS desktops are not tested. |
+| Windows and Linux desktop builds | Not built or tested. The service and web crates build, lint and run their Rust tests on Linux in CI. |
 | Other boards, BusyBox builds and distributions | Not tested. One Alpine image and one OpenWrt image do not certify other devices. |
 
 The 28-case count is the number of `runCase` calls in `scripts/test-serial-qemu.cjs`. The pass result is recorded by the maintainer from local runs; CI does not reproduce it.
@@ -64,6 +65,29 @@ The deterministic MCP client is an integration test, not an LLM evaluation. Its 
 
 `npm run test:ssh` builds `tests/ssh/Dockerfile` (Alpine/BusyBox with a real OpenSSH server) and publishes a random port on `127.0.0.1` only. It covers password authentication, a wrong password, a wrong fingerprint and reconnection; device discovery, unusual filenames, read/save/download, conflict detection, rename and removal; working directory, stdout, stderr, exit status, binary data and `/proc` process listing; PTY execution, resize, timeouts, output limits and disconnect behavior. The test account is `fixture` with the password `test-only`; no host directory is mounted, and the container is removed afterwards (the image is kept for reuse). `npm run test:devices` starts two such containers with the native app and checks concurrent sessions, independent editors, PTY output isolation, custom-app routing, window behavior, failed connections and stale requests after reconnecting. Its report is `artifacts/device-smoke.json`; the native UI report from `test:ui` is `artifacts/tauri-smoke.json`. Docker tests are opt-in and not started by `npm test`.
 
+## Web front end in headless Chrome
+
+The scenarios of the desktop UI run against the web server (`crates/web`) in a headless browser. Each suite takes `--frontend=web`; the npm scripts below set it.
+
+| Command | Same scenario as | Needs |
+| --- | --- | --- |
+| `npm run test:web` | `npm run test:ui`, then a web-only scenario | macOS, Google Chrome (the macOS application or `google-chrome`/`chromium` on `PATH`, or `SP_CHROME=<executable>`), a debug build of `shell-projection-web` (the script builds it). In CI on macOS. |
+| `npm run test:web:i18n` | `npm run test:i18n:ui` | The same; local only. |
+| `npm run test:web:devices` | `npm run test:devices` | The same, plus Docker for two SSH targets; local only. |
+
+Nothing is downloaded: the driver uses the Chrome that is installed. The suites need no display and no WebView window, so they do not take the screen, and several of them may run at the same time (each has its own test root and port). The WebView suites above must run one at a time.
+
+How the driver works (`scripts/gui-frontend.cjs`):
+
+- It starts the debug web server with `SHELL_PROJECTION_SMOKE=<test root>` on a loopback port picked once per test root (the port stays the same across server restarts within a run, because `localStorage` belongs to the origin and the language scenario relies on it surviving a restart), with the test root's `profile` as the data directory, and reads the address from `--url-file`. The server's standard output, which carries the token, is not echoed.
+- It starts headless Chrome with a throwaway profile inside the test root and the address on its command line. This is acceptable only because the token and the profile are test values.
+- In debug builds with `SHELL_PROJECTION_SMOKE` the server adds routes under `/__smoke/*` (`crates/web/src/smoke.rs`): the served `index.html` loads `/__smoke/prelude.js`, which defines the progress and report hooks the scenarios already use on the desktop and loads the scenario; `POST /__smoke/progress` appends to `<root>/progress.log`, `POST /__smoke/report` writes `<root>/result.json` and ends the server (through the same exit handshake as SIGINT when the scenario asks for the flush check), and `POST /__smoke/drop-socket` cuts the controlling socket without a close frame. They need no token and no lease, but they still pass the Host check (and the exact Origin for POST), and none of them exists in a release build or without the test root.
+- The page asks the driver for things it cannot do itself by writing `driver: <action>` lines to the progress log: `restart-server` (SIGINT, wait for the exit, start again on the same port) and `press-escape <tab title>` (a real, trusted Escape key press through the DevTools protocol; a key event dispatched by script is not trusted and does not reach a dialog's cancel handling).
+- The run ends when the server exits. It fails fast if Chrome exits first, and fails when the page logged a Content-Security-Policy violation or a failed resource load. Reports are written to `artifacts/web-*.json` (so the desktop's reports are not overwritten) and `chrome.log` is kept on a failure.
+- Chrome is closed through the DevTools protocol (`Browser.close` over `--remote-debugging-pipe`), not with a signal. SIGTERM ends headless Chrome without committing pending `localStorage` writes when a page has a `beforeunload` or `pagehide` listener, as `transport-web.js` has; the language scenario needs those writes after the restart. A signal is used only if Chrome does not exit within 10 seconds.
+
+The web-only scenario (`src-tauri/src/smoke_web.js`) covers the capability flags in `hello`, xterm under the Content-Security-Policy, the reload guard for unsaved text, the keys the browser owns, the path chooser, upload and download through it, a reload that keeps connections, socket loss and recovery with the editor text kept, a second tab and the blocking dialog that Escape does not dismiss, and a server stop with the settings flush. The suites run on macOS only (the scenarios use the local macOS device) and in Chrome only.
+
 ## Interface language checks
 
 Run these commands from the repository root after `npm ci`:
@@ -117,4 +141,4 @@ No model SDK, API key, paid agent run, or agent-specific configuration is added 
 
 ## Terminal input ordering
 
-`npm run test:terminal` runs deterministic bridge tests with adversarial native-worker scheduling. It checks per-device FIFO input, independent generations, failure cancellation, and that admitted input keeps the session it was typed for even when reconnect completes first; it also drives real device terminal windows on a stub DOM. `npm test` includes these checks. Native device tests also verify editor reload completion and cancelled-action status recovery.
+`npm run test:terminal` runs deterministic bridge tests with adversarial native-worker scheduling. It checks per-device FIFO input, independent generations, failure cancellation, and that admitted input keeps the session it was typed for even when reconnect completes first; it also drives real device terminal windows on a stub DOM. `npm test` includes these checks, `scripts/check-frontend-commands.cjs` (every command the renderer can send is handled by `crates/service` or appears in both the Tauri router and the web router; the event topics match; the web transport's own commands exist in the web router) and `scripts/test-web-transport.cjs` (the browser transport under the real bridge, on a stub DOM with a fake socket and clock). Native device tests also verify editor reload completion and cancelled-action status recovery.

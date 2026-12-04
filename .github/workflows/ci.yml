@@ -14,7 +14,7 @@ jobs:
   macos:
     name: macOS desktop and MCP
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -35,6 +35,9 @@ jobs:
         run: npm test
       - name: Native desktop and preference restoration
         run: npm run test:ui
+      - name: Web front end in headless Chrome
+        # Uses the Google Chrome installed on the runner image; set SP_CHROME if a future image drops it.
+        run: npm run test:web
       - name: Standalone MCP protocol and file operations
         run: npm run test:mcp
       - name: Retain desktop test report
@@ -42,7 +45,9 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: macos-test-reports
-          path: artifacts/*.json
+          path: |
+            artifacts/*.json
+            artifacts/*chrome.log
           if-no-files-found: ignore
           retention-days: 14
 
@@ -64,11 +69,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
           npm ci
           rustup show
+      - name: Build the web UI that the web server embeds
+        # crates/web embeds dist-web when it compiles; without it the server answers 503 and the tests skip the UI.
+        run: npm run build:frontend
       - name: Check headless packages without Tauri
         run: |
           cargo fmt --all -- --check
-          cargo clippy --locked -p shell-projection-core -p shell-projection-mcp --all-targets -- -D warnings
-          cargo test --locked -p shell-projection-core -p shell-projection-mcp
+          cargo clippy --locked -p shell-projection-core -p shell-projection-mcp -p shell-projection-service -p shell-projection-web --all-targets -- -D warnings
+          cargo test --locked -p shell-projection-core -p shell-projection-mcp -p shell-projection-service -p shell-projection-web
           cargo build --locked --release -p shell-projection-mcp
       - name: Real OpenSSH and BusyBox driver
         run: npm run test:ssh

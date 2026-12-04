@@ -161,6 +161,17 @@ Desktop IPC rejects with a JSON object:
 
 Stable codes currently include `UNSUPPORTED_OPERATION`, `STALE_SESSION`, `INVALID_REQUEST`, `CANCELLED`, `CONFLICT`, `LIMIT_EXCEEDED`, and the fallback `OPERATION_FAILED`. Clients must branch on `code`, not localized messages. Some legacy driver errors still use the fallback code. A missing capability is always reported explicitly by the v1 adapter.
 
+## Transports of the desktop UI
+
+The Device API v1 requests above reach the backend (`crates/service`) the same way through either UI front end. The renderer sends every command through `src/renderer/bridge.js`, which uses one of two transports:
+
+| Transport | Used by | How a request travels |
+| --- | --- | --- |
+| Tauri IPC | The desktop app | The `request` command of the native app, `{command, payload}`; the answer is the result or an error object. Events (`device-job`, `devices-changed`, `device-terminal`, `notice`, `webapps-changed`, `custom-changed`, `flush-settings`) are Tauri events. |
+| WebSocket | The browser front end (`npm run web`) | One authenticated WebSocket to `ws://127.0.0.1:PORT/ws`. Each request is `{"type":"request","id","command","payload"}` and is answered by a `response` message with the same `id`; events and server questions arrive as `event` and `prompt` messages. Only the controlling tab may send requests. |
+
+The command names, payloads, results, event topics and error objects (`code`, `message`, `recovery`) are the same on both; the Device API envelope is the payload of `device-request`. Native pickers and web-app windows are the exception: the desktop answers them with native dialogs and windows, the browser with an in-page path chooser on the server's PC and with browser tabs. MCP does not use either transport. The WebSocket protocol is internal to the web front end, is versioned only by its `hello` message, and is not a public API: only the page the server itself serves is meant to speak it. Its access control and limits are described in [web front end](web.md).
+
 ## MCP adapter
 
 See [MCP](mcp.md). MCP uses the same versioned envelope for `device_read` and `device_write`, separates those sources, and includes the same capability descriptors and error codes. The MCP process owns its own sessions and does not reuse desktop credentials.

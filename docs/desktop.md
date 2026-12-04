@@ -1,6 +1,8 @@
 # Desktop guide
 
-Usage details for the desktop application. The overview is in the [README](../README.md); file history is in [history.md](history.md), the serial console log in [console-log.md](console-log.md), custom apps in [custom-apps.md](custom-apps.md), and HTML apps in [html-apps.md](html-apps.md).
+Usage details for the desktop application. The overview is in the [README](../README.md); file history is in [history.md](history.md), the serial console log in [console-log.md](console-log.md), custom apps in [custom-apps.md](custom-apps.md), and HTML apps in [html-apps.md](html-apps.md). The same UI is also available in a browser tab through a local web server; see [web.md](web.md) for how it differs.
+
+The desktop app is a front end over the shared backend crate `crates/service`, which the web server uses too. The desktop adds the native parts: IPC, dialogs, the menu, web-app windows and the exit confirmation. Both front ends share one data directory (see [Configuration and migration](#configuration-and-migration)), so they cannot run at the same time.
 
 ## Devices and windows
 
@@ -82,7 +84,7 @@ Settings are stored on the computer in Tauri's application-data directory. On ma
 | `html-apps.json` | HTML App catalog |
 | `front-end.lock` | Held while a Shell Projection front end uses this directory; records which one (and its process ID) |
 
-Only one front end uses a data directory at a time. While one runs, starting another on the same directory shows a message naming the one that is running, and the second one exits without reading or writing the profile. The lock is released when the application exits, including after a crash. The MCP server does not take this lock; it shares only the history store, which it locks per device.
+Only one front end uses a data directory at a time. The desktop app takes the lock when it starts; the web server (`npm run web`, see [web.md](web.md)) takes the same lock on the same directory. While one runs, starting the other on that directory shows a message naming the one that is running (the desktop app or the web server, with its process ID), and the second one exits without reading or writing the profile. Quit the desktop app before starting the web server, and the other way round. The lock is released when the application exits, including after a crash. The MCP server does not take this lock; it shares only the history store, which it locks per device.
 
 To migrate custom apps together with their preferences, close the application and copy `custom-apps.json`, `app-state.json`, and `connections.json` together. Copy `web-apps.json` to move website entries and `desktop-settings.json` to move window geometry and file associations as well. These files may contain private paths and form values; keep backups private.
 

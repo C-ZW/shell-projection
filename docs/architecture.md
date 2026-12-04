@@ -1,6 +1,6 @@
 # 架構
 
-Shell Projection 讓只有命令列的嵌入式 Linux 裝置，由 PC 提供它自己做不到的操作：檔案管理、文字編輯、搜尋、PC 端的檔案歷史與快照（含 diff 與還原）、序列埠主控台紀錄。連線方式可以是 SSH、本機 shell，或單純的序列埠主控台。入口有兩個：桌面應用程式與 MCP 伺服器。
+Shell Projection 讓只有命令列的嵌入式 Linux 裝置，由 PC 提供它自己做不到的操作：檔案管理、文字編輯、搜尋、PC 端的檔案歷史與快照（含 diff 與還原）、序列埠主控台紀錄。連線方式可以是 SSH、本機 shell，或單純的序列埠主控台。入口有三個：桌面應用程式、供一般瀏覽器使用的本機網頁伺服器，以及 MCP 伺服器。
 
 Target 不需要安裝任何東西。裝置缺少某個工具（`stat`、`base64`、`find`、`grep`、雜湊工具等）時，由 PC 以基本命令補上，而不是回報不支援。各文件的範圍見 [README](../README.md)；驗證範圍見 [testing.md](testing.md)。
 
@@ -12,14 +12,15 @@ Target 不需要安裝任何東西。裝置缺少某個工具（`stat`、`base64
 | --- | --- |
 | `crates/core` | Rust 核心：操作、source、target、transport、檔案傳輸、歷史、自訂 App 與 HTML App 的儲存。不依賴 Tauri 或桌面 UI |
 | `crates/mcp` | 獨立的 stdio MCP 伺服器，使用同一個核心 |
-| `crates/service` | 與前端無關的桌面後端：狀態、裝置 session 登錄、命令分派、檔案工作、歷史、主控台紀錄、設定、自訂／HTML／網頁 App。經 `Host` trait（送出事件、詢問是否）與前端溝通。不依賴 Tauri |
+| `crates/service` | 與前端無關的後端，桌面與網頁伺服器共用：狀態、裝置 session 登錄、命令分派（`Service::dispatch`）、檔案工作、歷史、主控台紀錄、設定、自訂／HTML／網頁 App，以及同一個設定資料夾只允許一個前端的鎖（`front-end.lock`）。經 `Host` trait（送出事件、詢問是否）與前端溝通。不依賴 Tauri |
+| `crates/web` | 本機網頁伺服器 `shell-projection-web`：只綁 `127.0.0.1` 的 HTTP 與一條經驗證的 WebSocket、存取 token、單一控制分頁、結束流程。內嵌建置好的 UI（`dist-web`）。使用方式與安全模型見 [web.md](web.md)（英文） |
 | `src-tauri` | Tauri 桌面應用程式：IPC、原生對話框與選單、網頁 App 視窗、結束確認；其餘命令交給 `crates/service` |
-| `src/renderer` | 桌面 UI（原生 JavaScript） |
+| `src/renderer` | UI（原生 JavaScript），兩個前端共用；`transport-web.js` 只供網頁伺服器 |
 
 ## 操作層
 
 ```text
-桌面 UI（Tauri IPC）或 MCP 工具
+桌面 UI（Tauri IPC）、瀏覽器 UI（WebSocket）或 MCP 工具
   ├─ ReadSource  ── implementation.read[operation]  ── target
   └─ WriteSource ── implementation.write[operation] ── target
                                                         │
@@ -48,6 +49,22 @@ Target 不需要安裝任何東西。裝置缺少某個工具（`stat`、`base64
 Serial 需要使用者已登入 shell。桌面在使用者按下「Logged In — Enable Serial GUI」後探測裝置；MCP 不處理登入，只接管已登入的 shell。GUI 模式與互動終端互斥。細節（獨占開啟、失敗分級、重新開機處理、已知限制）見 [drivers.md](drivers.md) 的「Serial 細節」。
 
 連線中斷或逾時而無法確認結果時，回報結果未知。修改操作不會在重連後自動重送。
+
+## 前端與傳輸層
+
+三個入口共用同一組操作；UI 的兩個前端共用 `crates/service`：
+
+```text
+renderer ── bridge.js ── transport ──┬─ Tauri IPC ───── src-tauri/src/main.rs（原生命令）──┐
+                                     └─ WebSocket ───── crates/web/src/rpc.rs（網頁命令）──┴─ Service::dispatch
+```
+
+- `src/renderer/bridge.js` 是 renderer 唯一送出命令的地方。傳輸層是它使用的物件：預設是 Tauri IPC；網頁伺服器提供的 `index.html` 會在 `bridge.js` 之前載入 `transport-web.js`，由它定義 `window.projectionTransport`（一條經驗證的 WebSocket 傳送請求、事件與詢問，並以頁面內的對話框取代原生選擇器）。桌面的套件不含 `transport-web.js`。命令的准入、語言切換暫停、終端機寫入順序與錯誤對應都留在 `bridge.js`，兩個前端相同。
+- 每個前端各有一個路由：`src-tauri/src/main.rs` 與 `crates/web/src/rpc.rs`。與前端有關的命令（`language-set`、`finish-exit`、`choose-key`、`device-pick-files`、`device-pick-folder`、`custom-import`、`custom-export`、`webapps-*`）在各自的路由處理（網頁版以頁面內的選擇器、`window.open` 取代，或明確拒絕）；其餘交給 `Service::dispatch`。網頁版另有只存在於該傳輸層的命令（`pc-list`、`web-htmlapp-url`）。
+- `scripts/check-frontend-commands.cjs`（`npm test` 的一部分）確認 renderer 能送出的每個命令，都由 `crates/service` 處理，或同時出現在兩個路由；事件主題與 `Event::topic` 一致；`transport-web.js` 自己送出的命令存在於網頁路由。新增命令時，兩個前端都必須能路由它。
+- 兩個前端共用設定資料夾，以 `crates/service` 內的 `front-end.lock` 保證同時只有一個執行；MCP 不取這個鎖。
+
+網頁伺服器的細節（安全模型、單一控制分頁、斷線行為、與桌面的差異）見 [web.md](web.md)。
 
 ## 桌面
 
