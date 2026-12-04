@@ -15,6 +15,23 @@ const EXISTS: &str = "CONFLICT: 目的項目已存在";
 const DESTINATION_CHANGED: &str = "CONFLICT: 目的項目已變更或不是一般檔案";
 /// Marks the content digest inside a strong native signature.
 const NATIVE_DIGEST: &str = "|sha256:";
+/// Shell test that the quoted path `p` is a regular file, not a symbolic link.
+pub(crate) fn regular_file(p: &str) -> String {
+    format!("[ -f {p} ] && [ ! -L {p} ]")
+}
+/// Shell test that the content of the quoted path `p` has digest `hex`
+/// under `tool` (`sha256sum`, `md5sum`).
+pub(crate) fn digest_test(tool: &str, p: &str, hex: &str) -> String {
+    format!("d=$({tool} < {p}) && [ \"${{d%% *}}\" = {} ]", quote(hex))
+}
+/// Command prefix that runs `test` and, when it fails, ends the whole
+/// command with `message` on stderr.
+pub(crate) fn fail_unless(test: &str, message: &str) -> String {
+    format!(
+        "{test} || {{ printf '%s' {} >&2; exit 1; }}; ",
+        quote(message)
+    )
+}
 /// `stat` format behind a native signature.
 fn native_format(method: &str) -> Option<&'static str> {
     match method {
@@ -180,13 +197,7 @@ impl ShellTarget {
         let signature = expected.as_str().ok_or(FILE_CHANGED)?;
         let changed = || FILE_CHANGED.to_string();
         let p = quote(path);
-        let mut test = format!("[ -f {p} ] && [ ! -L {p} ]");
-        let digest = |tool: &str, hex: &str| {
-            format!(
-                " && d=$({tool} < {p}) && [ \"${{d%% *}}\" = {} ]",
-                quote(hex)
-            )
-        };
+        let mut test = regular_file(&p);
         let file = signature.strip_prefix("file:").ok_or_else(changed)?;
         if let Some(format) = native_format(&self.plan("files.stat")?.method) {
             let (line, hex) = match file.split_once(NATIVE_DIGEST) {
@@ -195,7 +206,7 @@ impl ShellTarget {
             };
             test += &format!(" && x=$({format} {p}) && [ \"$x\" = {} ]", quote(line));
             if let Some(hex) = hex {
-                test += &digest("sha256sum", hex);
+                test += &format!(" && {}", digest_test("sha256sum", &p, hex));
             }
         } else {
             // file:ls {inode} {mode} {links} {uid} {gid} {size} {mtime}|{digest}
@@ -233,14 +244,11 @@ impl ShellTarget {
             }
             for tool in ["sha256sum", "md5sum"] {
                 if let Some(hex) = content.strip_prefix(&format!("{tool}:")) {
-                    test += &digest(tool, hex);
+                    test += &format!(" && {}", digest_test(tool, &p, hex));
                 }
             }
         }
-        Ok(format!(
-            "{test} || {{ printf '%s' {} >&2; exit 1; }}; ",
-            quote(FILE_CHANGED)
-        ))
+        Ok(fail_unless(&test, FILE_CHANGED))
     }
     pub(crate) fn create_file(&self, input: Value) -> Result<Value> {
         let path = absolute_path(string_input(&input["path"])?)?;
@@ -294,7 +302,16 @@ impl ShellTarget {
             return self.chunk_tail_head(&path, index);
         }
         let path = quote(&path);
-        self.checked(&format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; dd if={path} bs={CHUNK} skip={index} count=1 2>/dev/null"), ExecOptions { max_bytes: CHUNK + 1024, ..Default::default() })
+        self.checked(
+            &format!(
+                "{} || exit 1; dd if={path} bs={CHUNK} skip={index} count=1 2>/dev/null",
+                regular_file(&path)
+            ),
+            ExecOptions {
+                max_bytes: CHUNK + 1024,
+                ..Default::default()
+            },
+        )
     }
     pub(crate) fn append_chunk(&self, input: Value) -> Result<Value> {
         let path = quote(&absolute_path(string_input(&input["path"])?)?);
@@ -307,7 +324,7 @@ impl ShellTarget {
         if bytes.len() > CHUNK {
             return Err("分段過大".into());
         }
-        self.checked(&format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; n=$(wc -c < {path}) || exit; [ \"$n\" -eq {offset} ] || exit 1; cat >> {path}"), ExecOptions { input: bytes, ..Default::default() })?;
+        self.checked(&format!("{} || exit 1; n=$(wc -c < {path}) || exit; [ \"$n\" -eq {offset} ] || exit 1; cat >> {path}", regular_file(&path)), ExecOptions { input: bytes, ..Default::default() })?;
         Ok(Value::Null)
     }
     pub(crate) fn install_file(&self, input: Value) -> Result<Value> {
@@ -355,15 +372,22 @@ impl ShellTarget {
             // are unavailable (directories, filesystems without them, no `ln`)
             // the absence test and `mv` remain.
             format!(
-                "[ ! -e {t} ] && [ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || {{ printf '%s' {e} >&2; exit 1; }}; if ln {f} {t} 2>/dev/null; then rm -f {f}; elif [ -e {t} ] || [ -L {t} ]; then printf '%s' {e} >&2; exit 1; else mv -f {f} {t}; fi",
-                e = quote(EXISTS)
+                "{}if ln {f} {t} 2>/dev/null; then rm -f {f}; elif [ -e {t} ] || [ -L {t} ]; then printf '%s' {} >&2; exit 1; else mv -f {f} {t}; fi",
+                fail_unless(
+                    &format!("[ ! -e {t} ] && [ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ]"),
+                    EXISTS
+                ),
+                quote(EXISTS)
             )
         } else {
             // `expected` is re-tested in the moving command itself.
             format!(
-                "{}[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || {{ printf '%s' {} >&2; exit 1; }}; mv -f {f} {t}",
+                "{}{}mv -f {f} {t}",
                 self.retest(&to, &input["expected"])?,
-                quote(DESTINATION_CHANGED)
+                fail_unless(
+                    &format!("[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ]"),
+                    DESTINATION_CHANGED
+                )
             )
         };
         self.checked(&command, ExecOptions::default())?;
@@ -485,9 +509,7 @@ impl ShellTarget {
         };
         // Relative output avoids shell newline trimming of the root. No global index is used.
         let guard = crate::substitute::root_guard(r);
-        Ok(format!(
-            "{guard}; cd {r} || exit; find . {depth} {predicate}"
-        ))
+        Ok(format!("{guard}cd {r} || exit; find . {depth} {predicate}"))
     }
     fn search_result(
         &self,
