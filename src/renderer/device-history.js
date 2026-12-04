@@ -52,7 +52,8 @@ function historySkippedList(skipped) {
 // Minimal line diff for comparing a version with unsaved editor text (the core only
 // compares recorded content and the device's current content).
 function historyLineDiff(oldText, newText, labels, context = 3) {
-  const split = text => { const lines = text.split('\n'); if (lines.length && lines[lines.length - 1] === '') lines.pop(); return lines; };
+  // A last line without its newline gets a trailing '\n' in its key, so it differs from the same line with one.
+  const split = text => { const lines = text.split('\n'); if (lines[lines.length - 1] === '') lines.pop(); else lines[lines.length - 1] += '\n'; return lines; };
   const a = split(oldText), b = split(newText), n = a.length, m = b.length, w = m + 1;
   if (n * m > 4000000) throw new Error(t("檔案太大，無法在此與編輯內容比較","Too large to compare with the editor text here"));
   const table = new Uint32Array((n + 1) * w);
@@ -79,7 +80,7 @@ function historyLineDiff(oldText, newText, labels, context = 3) {
   for (const [from, to] of hunks) {
     const slice = ops.slice(from, to), oldLen = slice.filter(op => op[0] !== '+').length, newLen = slice.filter(op => op[0] !== '-').length;
     out.push(`@@ -${oldLen ? oldPos[from] + 1 : oldPos[from]},${oldLen} +${newLen ? newPos[from] + 1 : newPos[from]},${newLen} @@`);
-    for (const [kind, line] of slice) out.push(`${kind}${line}`);
+    for (const [kind, line] of slice) { if (line.endsWith('\n')) out.push(`${kind}${line.slice(0, -1)}`, t("\\ 檔案結尾沒有換行字元","\\ No newline at end of file")); else out.push(`${kind}${line}`); }
   }
   return `${out.join('\n')}\n`;
 }
@@ -255,7 +256,7 @@ DeviceApp.prototype.historyShowVersionDiff = async function() {
         const stored = await this.hist('read', 'history.get', { version: version.id });
         if (stored.encoding !== 'utf8' && stored.content !== null) throw new Error(t("此版本不是文字檔，無法與編輯器比較。","This version is not text and cannot be compared with the editor."));
         const text = this.historyEditorDirtyText(version.path); if (text === null) throw new Error(t("編輯器沒有未儲存的變更。","The editor has no unsaved changes."));
-        const diff = historyLineDiff(stored.content || '', text, [`${version.path}@${version.id}`, `${version.path}@editor`]);
+        const diff = historyLineDiff((stored.content || '').replace(/\r\n?/g, '\n'), text, [`${version.path}@${version.id}`, `${version.path}@editor`]);
         if (seq === ui.seq) historyShowText(ui.diffView, diff || t("沒有差異：內容相同。","No differences: the content is identical."));
       } else {
         const index = ui.versions.findIndex(item => item.id === version.id), older = ui.versions[index + 1];
@@ -324,7 +325,7 @@ DeviceApp.prototype.historyReloadDocument = async function(path, outcome, genera
     }
     this.renderTabs(); this.updateEditor(); return;
   }
-  const file = await this.rpc('read', path, generation);
+  const file = editorFile(await this.rpc('read', path, generation));
   if (generation !== this.entry.generation || !this.documents.has(path)) return;
   this.documents.set(path, editorDocument(file));
   // Decide after the read which tab is visible: the content only ever goes to its own tab.
