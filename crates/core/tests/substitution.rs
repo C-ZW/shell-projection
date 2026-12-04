@@ -1364,6 +1364,8 @@ type Strategy = (
     Profile,
     &'static [(&'static str, &'static str)],
 );
+/// Two items of one batch would land on one destination entry.
+const SAME_DESTINATION: &str = "INVALID_REQUEST: 多個來源會貼到同一個目的項目；請改用重新命名";
 const STRATEGIES: &[Strategy] = &[
     ("native", Profile::Full, &[]),
     ("native without hash tools", Profile::Full, HASHLESS),
@@ -1532,44 +1534,46 @@ fn finishing_a_cut_removes_only_sources_that_match_their_copy() {
 
 #[test]
 fn finishing_a_cut_distinguishes_case_variant_source_and_copy() {
-    let d = device(Profile::Full, "local");
-    let first_parent = d.dir.join("original");
-    let alias_parent = d.dir.join("Original");
-    fs::create_dir_all(&first_parent).unwrap();
-    fs::create_dir_all(&alias_parent).unwrap();
-    let first = first_parent.join("log");
-    let alias = alias_parent.join("log");
-    // These names identify one copy on a case-insensitive destination. On
-    // a case-sensitive test host they are two files with matching content.
-    fs::write(&first, "keep this content").unwrap();
-    fs::write(&alias, "keep this content").unwrap();
-    let same = fs::metadata(&first).unwrap().ino() == fs::metadata(&alias).unwrap().ino();
-    let result = transfer_with_pending(
-        &d.driver,
-        &d.driver,
-        &TransferOptions {
-            paths: vec![],
-            directory: s(&alias_parent),
-            conflict: "rename".into(),
-            cut: true,
-        },
-        &[PendingRemoval {
-            path: s(&first),
-            target: s(&alias),
-        }],
-        true,
-        &|| Ok(()),
-        &|_| {},
-    );
-    if same {
-        let error = result.unwrap_err();
-        assert!(error.starts_with("INVALID_REQUEST:"), "{error}");
-        assert_eq!(fs::read_to_string(&first).unwrap(), "keep this content");
-    } else {
-        result.unwrap();
-        assert!(!first.exists());
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let first_parent = d.dir.join("original");
+        let alias_parent = d.dir.join("Original");
+        fs::create_dir_all(&first_parent).unwrap();
+        fs::create_dir_all(&alias_parent).unwrap();
+        let first = first_parent.join("log");
+        let alias = alias_parent.join("log");
+        // These names identify one copy on a case-insensitive destination. On
+        // a case-sensitive test host they are two files with matching content.
+        fs::write(&first, "keep this content").unwrap();
+        fs::write(&alias, "keep this content").unwrap();
+        let same = fs::metadata(&first).unwrap().ino() == fs::metadata(&alias).unwrap().ino();
+        let result = transfer_with_pending(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![],
+                directory: s(&alias_parent),
+                conflict: "rename".into(),
+                cut: true,
+            },
+            &[PendingRemoval {
+                path: s(&first),
+                target: s(&alias),
+            }],
+            true,
+            &|| Ok(()),
+            &|_| {},
+        );
+        if same {
+            let error = result.unwrap_err();
+            assert!(error.starts_with("INVALID_REQUEST:"), "{name}: {error}");
+            assert_eq!(fs::read_to_string(&first).unwrap(), "keep this content");
+        } else {
+            result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!first.exists(), "{name}");
+        }
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "keep this content");
     }
-    assert_eq!(fs::read_to_string(&alias).unwrap(), "keep this content");
 }
 
 #[test]
@@ -1615,66 +1619,86 @@ fn cut_retry_distinguishes_equal_inode_less_stat_tokens() {
 
 #[test]
 fn finishing_a_cut_requires_the_installed_copy_even_if_source_is_absent() {
-    let d = device(Profile::Full, "local");
-    let dest = d.dir.join("dest");
-    fs::create_dir(&dest).unwrap();
-    let source = d.dir.join("already removed");
-    let target = dest.join("already removed");
-    let finish = || {
-        transfer_with_pending(
-            &d.driver,
-            &d.driver,
-            &TransferOptions {
-                paths: vec![],
-                directory: s(&dest),
-                conflict: "error".into(),
-                cut: true,
-            },
-            &[PendingRemoval {
-                path: s(&source),
-                target: s(&target),
-            }],
-            true,
-            &|| Ok(()),
-            &|_| {},
-        )
-    };
-    let error = finish().unwrap_err();
-    assert!(error.starts_with("CONFLICT:"), "{error}");
-    fs::write(&target, "copy remains").unwrap();
-    finish().unwrap();
-    assert_eq!(fs::read_to_string(&target).unwrap(), "copy remains");
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let dest = d.dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let source = d.dir.join("already removed");
+        let target = dest.join("already removed");
+        let finish = || {
+            transfer_with_pending(
+                &d.driver,
+                &d.driver,
+                &TransferOptions {
+                    paths: vec![],
+                    directory: s(&dest),
+                    conflict: "error".into(),
+                    cut: true,
+                },
+                &[PendingRemoval {
+                    path: s(&source),
+                    target: s(&target),
+                }],
+                true,
+                &|| Ok(()),
+                &|_| {},
+            )
+        };
+        let error = finish().unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "CONFLICT: 先前寫入的副本已不存在，或已不是檔案或資料夾：{}",
+                s(&target)
+            ),
+            "{name}"
+        );
+        fs::write(&target, "copy remains").unwrap();
+        finish().unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "copy remains");
+    }
 }
 
 #[test]
 fn cut_refuses_a_tree_containing_the_protected_home_before_any_write() {
-    let d = device(Profile::Full, "local");
-    let home = Path::new(d.info["home"].as_str().unwrap());
-    let settings = home.join("settings");
-    fs::write(&settings, "keep home intact").unwrap();
-    let dest = d.dir.join("dest");
-    fs::create_dir(&dest).unwrap();
-    let alias_parent = d.dir.join("differently named parent");
-    std::os::unix::fs::symlink(home.parent().unwrap(), &alias_parent).unwrap();
-    let alias = alias_parent.join(home.file_name().unwrap());
-    for root in [home, home.parent().unwrap(), alias.as_path()] {
-        let error = transfer(
-            &d.driver,
-            &d.driver,
-            &TransferOptions {
-                paths: vec![s(root)],
-                directory: s(&dest),
-                conflict: "error".into(),
-                cut: true,
-            },
-            true,
-            &|| Ok(()),
-            &|_| {},
-        )
-        .unwrap_err();
-        assert!(error.starts_with("INVALID_REQUEST:"), "{error}");
-        assert_eq!(fs::read_to_string(&settings).unwrap(), "keep home intact");
-        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let home = Path::new(d.info["home"].as_str().unwrap());
+        let settings = home.join("settings");
+        fs::write(&settings, "keep home intact").unwrap();
+        let dest = d.dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let alias_parent = d.dir.join("differently named parent");
+        std::os::unix::fs::symlink(home.parent().unwrap(), &alias_parent).unwrap();
+        let alias = alias_parent.join(home.file_name().unwrap());
+        let other = d.dir.join("other");
+        fs::write(&other, "an ordinary root").unwrap();
+        for root in [home, home.parent().unwrap(), alias.as_path()] {
+            // Also as one root among others: all roots are checked at once.
+            for paths in [vec![s(root)], vec![s(&other), s(root)]] {
+                let error = transfer(
+                    &d.driver,
+                    &d.driver,
+                    &TransferOptions {
+                        paths,
+                        directory: s(&dest),
+                        conflict: "error".into(),
+                        cut: true,
+                    },
+                    true,
+                    &|| Ok(()),
+                    &|_| {},
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error, "INVALID_REQUEST: 不能刪除根目錄或家目錄",
+                    "{name}: {root:?}"
+                );
+                assert_eq!(fs::read_to_string(&settings).unwrap(), "keep home intact");
+                assert_eq!(fs::read_to_string(&other).unwrap(), "an ordinary root");
+                assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "{name}");
+            }
+        }
     }
 }
 
@@ -1716,27 +1740,42 @@ fn cut_keeps_installed_directory_and_source_if_final_mode_is_not_verified() {
         )
         .expect_err(name);
         let progress = progress.into_inner().unwrap();
+        let copied: Vec<_> = progress.iter().filter_map(|p| p.get("copied")).collect();
         if rejected {
             assert!(
-                error.contains("final permissions are not verified"),
+                error.starts_with("副本已寫入，但無法確認最終權限；來源未刪除。"),
                 "{name}: {error}"
             );
-            assert!(error.contains(&s(&target)), "{name}: {error}");
+            assert!(
+                error.contains(&format!(
+                    "目的：{}；來源：{}；原因：",
+                    s(&target),
+                    s(&source)
+                )),
+                "{name}: {error}"
+            );
+            assert_eq!(progress.last().unwrap()["phase"], "finalizing");
+            // Not reported as installed: Retry copies it again.
+            assert!(copied.is_empty(), "{name}: {progress:?}");
         } else {
-            assert!(error.starts_with("CONFLICT:"), "{name}: {error}");
+            assert_eq!(
+                error, "CONFLICT: 複製成功，但複本權限未完全套用；保留來源",
+                "{name}"
+            );
             assert!(
                 progress.iter().any(|patch| patch["warning"]
                     .as_str()
                     .is_some_and(|warning| warning.contains("755") && warning.contains("700"))),
                 "{name}: {progress:?}"
             );
+            // Reported as installed: Retry only finishes the removal.
+            assert_eq!(copied, [&json!(s(&source))], "{name}");
         }
-        assert_eq!(progress.last().unwrap()["phase"], "finalizing");
-        assert_eq!(progress.last().unwrap()["retryBlocked"], true);
         assert!(
             progress
                 .iter()
-                .all(|p| p.get("copied").is_none() && p.get("completed").is_none())
+                .all(|p| p.get("completed").is_none() && p.get("retryBlocked").is_none()),
+            "{name}: {progress:?}"
         );
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
@@ -1749,11 +1788,53 @@ fn cut_keeps_installed_directory_and_source_if_final_mode_is_not_verified() {
             );
         }
         assert!(staging_left(&dest).is_empty());
+        // Retry, as the renderer builds it, keeps the data in every copy.
+        let pending: Vec<_> = copied
+            .iter()
+            .map(|path| PendingRemoval {
+                path: path.as_str().unwrap().into(),
+                target: s(&target),
+            })
+            .collect();
+        transfer_with_pending(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: if pending.is_empty() {
+                    vec![s(&source)]
+                } else {
+                    Vec::new()
+                },
+                directory: s(&dest),
+                conflict: "rename".into(),
+                cut: true,
+            },
+            &pending,
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: Retry failed: {e}"));
+        assert!(!source.exists(), "{name}");
+        let copies: &[&str] = if rejected {
+            &["source", "source (copy 1)"]
+        } else {
+            &["source"]
+        };
+        assert_eq!(entries(&dest), copies, "{name}");
+        for copy in copies {
+            assert_eq!(
+                fs::read_to_string(dest.join(copy).join("file")).unwrap(),
+                "keep both copies"
+            );
+        }
     }
 }
 
+/// A cut whose install failed keeps its source; whether or not the install
+/// happened, Retry keeps every copy.
 #[test]
-fn cut_does_not_replay_an_uncertain_install_but_can_retry_a_definite_conflict() {
+fn cut_keeps_the_source_after_an_uncertain_install_and_retry_keeps_every_copy() {
     for (&(name, profile, scripts), commit_before_error) in STRATEGIES
         .iter()
         .flat_map(|strategy| [true, false].map(|commit| (strategy, commit)))
@@ -1790,38 +1871,56 @@ fn cut_does_not_replay_an_uncertain_install_but_can_retry_a_definite_conflict() 
         .expect_err(name);
         let progress = progress.into_inner().unwrap();
         let last = progress.last().unwrap();
-        assert_eq!(last["retryBlocked"], commit_before_error, "{name}: {last}");
         if commit_before_error {
             assert_eq!(last["phase"], "install-unknown");
             assert_eq!(last["target"], s(&target));
-            assert!(error.contains("Could not confirm installation"), "{error}");
+            assert_eq!(
+                error,
+                format!(
+                    "無法確認副本是否已寫入；來源未刪除，請先檢查兩個路徑再重試。目的：{}；來源：{}；原因：fixture did not receive the acknowledgement",
+                    s(&target),
+                    s(&source)
+                ),
+                "{name}"
+            );
             assert_eq!(fs::read_to_string(&target).unwrap(), "original content");
         } else {
             assert!(error.starts_with("CONFLICT:"), "{error}");
             assert!(!target.exists());
         }
         assert!(
-            progress
-                .iter()
-                .all(|p| p.get("copied").is_none() && p.get("completed").is_none())
+            progress.iter().all(|p| p.get("copied").is_none()
+                && p.get("completed").is_none()
+                && p.get("retryBlocked").is_none()),
+            "{name}: {progress:?}"
         );
         assert_eq!(fs::read_to_string(&source).unwrap(), "original content");
         assert!(staging_left(&dest).is_empty());
-        if !commit_before_error {
-            d.driver.write.set_interceptor(None);
-            transfer(&d.driver, &d.driver, &options, true, &|| Ok(()), &|_| {})
-                .unwrap_or_else(|error| panic!("{name}: retry failed: {error}"));
-            assert!(!source.exists());
-            assert_eq!(fs::read_to_string(&target).unwrap(), "original content");
-            assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        // Retry sends the root again (it was not reported as installed).
+        d.driver.write.set_interceptor(None);
+        transfer(&d.driver, &d.driver, &options, true, &|| Ok(()), &|_| {})
+            .unwrap_or_else(|error| panic!("{name}: retry failed: {error}"));
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original content");
+        if commit_before_error {
+            // The copy the uncertain install made stays; Retry made another.
+            assert_eq!(entries(&dest), ["file", "file (copy 1)"], "{name}");
+            assert_eq!(
+                fs::read_to_string(dest.join("file (copy 1)")).unwrap(),
+                "original content"
+            );
+        } else {
+            assert_eq!(entries(&dest), ["file"], "{name}");
         }
     }
 }
 
 #[test]
 fn overwrite_cut_keeps_sources_only_if_destination_names_actually_alias() {
-    for (left, right) in [("Log", "log"), ("\u{c9}.log", "e\u{301}.LOG")] {
-        let d = device(Profile::Full, "local");
+    for ((name, profile, scripts), (left, right)) in STRATEGIES.iter().flat_map(|strategy| {
+        [("Log", "log"), ("\u{c9}.log", "e\u{301}.LOG")].map(|names| (strategy, names))
+    }) {
+        let d = device_with(*profile, "local", scripts);
         for parent in ["a", "b", "dest", "probe"] {
             fs::create_dir(d.dir.join(parent)).unwrap();
         }
@@ -1832,35 +1931,37 @@ fn overwrite_cut_keeps_sources_only_if_destination_names_actually_alias() {
         fs::write(&second, "second").unwrap();
         fs::write(d.dir.join("probe").join(left), "probe inside test fixture").unwrap();
         let aliases = d.dir.join("probe").join(right).exists();
+        let options = TransferOptions {
+            paths: vec![s(&first), s(&second)],
+            directory: s(&dest),
+            conflict: "overwrite".into(),
+            cut: true,
+        };
         let patches = Mutex::new(Vec::new());
-        let result = transfer(
-            &d.driver,
-            &d.driver,
-            &TransferOptions {
-                paths: vec![s(&first), s(&second)],
-                directory: s(&dest),
-                conflict: "overwrite".into(),
-                cut: true,
-            },
-            true,
-            &|| Ok(()),
-            &|patch| patches.lock().unwrap().push(patch),
-        );
+        let result = transfer(&d.driver, &d.driver, &options, true, &|| Ok(()), &|patch| {
+            patches.lock().unwrap().push(patch)
+        });
         if aliases {
             let error = result.unwrap_err();
-            assert!(
-                error.starts_with("INVALID_REQUEST:") && error.contains("同一個目的項目"),
-                "{error}"
-            );
+            assert_eq!(error, SAME_DESTINATION, "{name}");
             assert_eq!(fs::read_to_string(&first).unwrap(), "first");
             assert_eq!(fs::read_to_string(&second).unwrap(), "second");
-            assert_eq!(
-                patches.lock().unwrap().last().unwrap()["retryBlocked"],
-                true
+            // Neither root completed or was reported as installed, so Retry
+            // sends both again: refused again, both sources kept.
+            assert!(
+                patches
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p.get("copied").is_none() && p.get("completed").is_none())
             );
+            let retried = transfer(&d.driver, &d.driver, &options, true, &|| Ok(()), &|_| {});
+            assert_eq!(retried.expect_err(name), SAME_DESTINATION);
+            assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+            assert_eq!(fs::read_to_string(&second).unwrap(), "second");
         } else {
-            result.unwrap();
-            assert!(!first.exists() && !second.exists());
+            result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!first.exists() && !second.exists(), "{name}");
             assert_eq!(fs::read_to_string(dest.join(right)).unwrap(), "second");
         }
         assert_eq!(fs::read_to_string(dest.join(left)).unwrap(), "first");
@@ -1869,99 +1970,103 @@ fn overwrite_cut_keeps_sources_only_if_destination_names_actually_alias() {
 
 #[test]
 fn overwrite_cut_checks_newly_visible_target_alias_before_removing_a_source() {
-    let d = device(Profile::Full, "local");
-    let first = d.dir.join("first");
-    let second = d.dir.join("second");
-    let dest = d.dir.join("dest");
-    fs::create_dir(&dest).unwrap();
-    fs::write(&first, "first original").unwrap();
-    fs::write(&second, "second original").unwrap();
-    let installed = dest.join("first");
-    let future = dest.join("second");
-    // Model a second spelling becoming live only when the first name is
-    // installed, using a temp hard link so this also runs on Linux.
-    d.driver
-        .write
-        .set_interceptor(Some(Arc::new(move |op, input, proceed| {
-            let result = proceed(input)?;
-            if op == W::Install {
-                fs::hard_link(&installed, &future).unwrap();
-            }
-            Ok(result)
-        })));
-    let patches = Mutex::new(Vec::new());
-    let error = transfer(
-        &d.driver,
-        &d.driver,
-        &TransferOptions {
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let first = d.dir.join("first");
+        let second = d.dir.join("second");
+        let dest = d.dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        fs::write(&first, "first original").unwrap();
+        fs::write(&second, "second original").unwrap();
+        let installed = dest.join("first");
+        let future = dest.join("second");
+        // Model a second spelling becoming live only when the first name is
+        // installed, using a temp hard link so this also runs on Linux.
+        d.driver
+            .write
+            .set_interceptor(Some(Arc::new(move |op, input, proceed| {
+                let result = proceed(input)?;
+                if op == W::Install {
+                    fs::hard_link(&installed, &future).unwrap();
+                }
+                Ok(result)
+            })));
+        let options = TransferOptions {
             paths: vec![s(&first), s(&second)],
             directory: s(&dest),
             conflict: "overwrite".into(),
             cut: true,
-        },
-        true,
-        &|| Ok(()),
-        &|patch| patches.lock().unwrap().push(patch),
-    )
-    .unwrap_err();
-    assert!(
-        error.starts_with("INVALID_REQUEST:") && error.contains("同一個目的項目"),
-        "{error}"
-    );
-    let patches = patches.into_inner().unwrap();
-    assert_eq!(patches.last().unwrap()["retryBlocked"], true);
-    assert!(
-        patches
-            .iter()
-            .all(|p| p.get("copied").is_none() && p.get("completed").is_none())
-    );
-    assert_eq!(fs::read_to_string(&first).unwrap(), "first original");
-    assert_eq!(fs::read_to_string(&second).unwrap(), "second original");
-    assert_eq!(
-        fs::read_to_string(dest.join("first")).unwrap(),
-        "first original"
-    );
+        };
+        let patches = Mutex::new(Vec::new());
+        let error = transfer(&d.driver, &d.driver, &options, true, &|| Ok(()), &|patch| {
+            patches.lock().unwrap().push(patch)
+        })
+        .unwrap_err();
+        assert_eq!(error, SAME_DESTINATION, "{name}");
+        let patches = patches.into_inner().unwrap();
+        assert!(
+            patches
+                .iter()
+                .all(|p| p.get("copied").is_none() && p.get("completed").is_none()),
+            "{name}: {patches:?}"
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first original");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "second original");
+        assert_eq!(
+            fs::read_to_string(dest.join("first")).unwrap(),
+            "first original"
+        );
+        // Retry sends both roots again and is refused before any write.
+        d.driver.write.set_interceptor(None);
+        let retried = transfer(&d.driver, &d.driver, &options, true, &|| Ok(()), &|_| {});
+        assert_eq!(retried.expect_err(name), SAME_DESTINATION);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first original");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "second original");
+        assert_eq!(
+            fs::read_to_string(dest.join("second")).unwrap(),
+            "first original"
+        );
+    }
 }
 
 #[test]
 fn overwrite_cut_does_not_replace_a_pending_removals_copy() {
-    let d = device(Profile::Full, "local");
-    for parent in ["a", "b", "dest"] {
-        fs::create_dir(d.dir.join(parent)).unwrap();
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        for parent in ["a", "b", "dest"] {
+            fs::create_dir(d.dir.join(parent)).unwrap();
+        }
+        let first = d.dir.join("a/log");
+        let second = d.dir.join("b/later");
+        let dest = d.dir.join("dest");
+        let copy = dest.join("log");
+        fs::write(&first, "first").unwrap();
+        fs::write(&copy, "first").unwrap();
+        fs::hard_link(&copy, dest.join("later")).unwrap();
+        fs::write(&second, "second").unwrap();
+        let error = transfer_with_pending(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![s(&second)],
+                directory: s(&dest),
+                conflict: "overwrite".into(),
+                cut: true,
+            },
+            &[PendingRemoval {
+                path: s(&first),
+                target: s(&copy),
+            }],
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error, SAME_DESTINATION, "{name}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "second");
     }
-    let first = d.dir.join("a/log");
-    let second = d.dir.join("b/later");
-    let dest = d.dir.join("dest");
-    let copy = dest.join("log");
-    fs::write(&first, "first").unwrap();
-    fs::write(&copy, "first").unwrap();
-    fs::hard_link(&copy, dest.join("later")).unwrap();
-    fs::write(&second, "second").unwrap();
-    let error = transfer_with_pending(
-        &d.driver,
-        &d.driver,
-        &TransferOptions {
-            paths: vec![s(&second)],
-            directory: s(&dest),
-            conflict: "overwrite".into(),
-            cut: true,
-        },
-        &[PendingRemoval {
-            path: s(&first),
-            target: s(&copy),
-        }],
-        true,
-        &|| Ok(()),
-        &|_| {},
-    )
-    .unwrap_err();
-    assert!(
-        error.starts_with("INVALID_REQUEST:") && error.contains("同一個目的項目"),
-        "{error}"
-    );
-    assert_eq!(fs::read_to_string(&first).unwrap(), "first");
-    assert_eq!(fs::read_to_string(&copy).unwrap(), "first");
-    assert_eq!(fs::read_to_string(&second).unwrap(), "second");
 }
 
 /// A file whose stat size is 0 although it has content (procfs files such as
@@ -2865,31 +2970,15 @@ fn cut_keeps_the_source_when_the_copy_did_not_get_its_mode() {
             warnings.len() == 1 && warnings[0].contains("4755") && warnings[0].contains("755"),
             "{name}: {warnings:?}"
         );
-        // A copy with the wrong mode cannot become a finish receipt even
-        // when a caller explicitly requests removal of the source later.
+        // The copy is reported as installed and Retry is offered: Retry is
+        // the user accepting the warning, so it only finishes the removal.
+        let all = events.all();
+        let copied: Vec<_> = all.iter().filter_map(|e| e.get("copied")).collect();
+        assert_eq!(copied, [&json!(s(&tool))], "{name}");
         assert!(
-            events
-                .all()
-                .iter()
-                .all(|patch| patch.get("copied").is_none())
+            all.iter().all(|e| e.get("retryBlocked").is_none()),
+            "{name}: {all:?}"
         );
-        let retried = transfer_with_pending(
-            &d.driver,
-            &d.driver,
-            &TransferOptions {
-                paths: Vec::new(),
-                ..options(true)
-            },
-            &[PendingRemoval {
-                path: s(&tool),
-                target: s(&dest.join("tool")),
-            }],
-            true,
-            &|| Ok(()),
-            &|_| {},
-        );
-        assert!(retried.expect_err(name).starts_with("CONFLICT:"));
-        assert!(tool.exists(), "{name}: Retry removed the source");
         // The copy stays, as for every failed cut; a copy only warns.
         assert_eq!(entries(&dest), ["tool"], "{name}");
         let events = Events::default();
@@ -2904,6 +2993,93 @@ fn cut_keeps_the_source_when_the_copy_did_not_get_its_mode() {
         .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(events.warnings().len(), 1, "{name}");
         assert_eq!(entries(&dest), ["tool", "tool (copy 1)"], "{name}");
+        // Retry finishes the removal without comparing modes again.
+        transfer_with_pending(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: Vec::new(),
+                ..options(true)
+            },
+            &[PendingRemoval {
+                path: s(&tool),
+                target: s(&dest.join("tool")),
+            }],
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: Retry did not finish the cut: {e}"));
+        assert!(!tool.exists(), "{name}: Retry kept the source");
+        assert_eq!(entries(&dest), ["tool", "tool (copy 1)"], "{name}");
+        assert_eq!(
+            fs::read_to_string(dest.join("tool")).unwrap(),
+            "#!/bin/sh\n"
+        );
+    }
+}
+
+/// An overwrite cut proves its destination names are distinct entries with
+/// one device command per check (the identity script reads the whole list),
+/// not one per pair of names: on a serial device every command costs a
+/// round trip and an upload of the script.
+#[test]
+fn overwrite_cut_compares_destination_identities_in_one_command_per_check() {
+    const ITEMS: usize = 50;
+    for (name, profile, scripts) in STRATEGIES {
+        for existing in [false, true] {
+            let d = device_with(*profile, "local", scripts);
+            let src = d.dir.join("src");
+            let dest = d.dir.join("dest");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dest).unwrap();
+            let item = |i: usize| format!("item{i:02}");
+            let paths: Vec<_> = (0..ITEMS)
+                .map(|i| {
+                    fs::write(src.join(item(i)), format!("new {i}")).unwrap();
+                    if existing {
+                        fs::write(dest.join(item(i)), format!("old {i}")).unwrap();
+                    }
+                    s(&src.join(item(i)))
+                })
+                .collect();
+            d.log.lock().unwrap().clear();
+            transfer(
+                &d.driver,
+                &d.driver,
+                &TransferOptions {
+                    paths,
+                    directory: s(&dest),
+                    conflict: "overwrite".into(),
+                    cut: true,
+                },
+                true,
+                &|| Ok(()),
+                &|_| {},
+            )
+            .unwrap_or_else(|e| panic!("{name} existing={existing}: {e}"));
+            let probes = d
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.contains("path_state() ("))
+                .count();
+            // The home check, the existing names, and one per installed item
+            // against the names after it.
+            assert!(
+                probes <= ITEMS + 1,
+                "{name} existing={existing}: {probes} identity commands for {ITEMS} items"
+            );
+            for i in 0..ITEMS {
+                assert_eq!(
+                    fs::read_to_string(dest.join(item(i))).unwrap(),
+                    format!("new {i}"),
+                    "{name}"
+                );
+            }
+            assert_eq!(fs::read_dir(&src).unwrap().count(), 0, "{name}");
+        }
     }
 }
 
@@ -3187,7 +3363,22 @@ fn batch_items_colliding_on_a_case_insensitive_destination_are_refused() {
                 let retained_before_retry = cut && conflict == "overwrite";
                 if retained_before_retry {
                     assert!(completed.is_empty(), "{name} {conflict} {cut}");
-                    assert_eq!(all.last().unwrap()["retryBlocked"], true);
+                    assert!(events.pending().is_empty(), "{name} {conflict} {cut}");
+                    // Retry sends both roots again: refused before any write.
+                    let retried = transfer(
+                        &d.driver,
+                        &d.driver,
+                        &TransferOptions {
+                            paths: vec![s(&one.join("Config")), s(&two.join("config"))],
+                            directory: s(&dest),
+                            conflict: conflict.into(),
+                            cut,
+                        },
+                        true,
+                        &|| Ok(()),
+                        &|_| {},
+                    );
+                    assert_eq!(retried.expect_err(name), SAME_DESTINATION, "{name}");
                 } else {
                     assert_eq!(
                         completed,

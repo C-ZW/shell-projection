@@ -3,7 +3,7 @@ use crate::{
     Result,
     file_ops::CHUNK,
     operations::{ReadOperation as R, WriteOperation as W},
-    path_identity::{PathRelation, relations},
+    path_identity::{Identity, PathRelation, identities, relation, relations},
     target::{Driver, absolute_path, parent, quote},
     transport::ExecOptions,
 };
@@ -61,7 +61,8 @@ fn mode_of(item: &Item) -> Result<String> {
             }
         })
 }
-/// Apply the same ownership policy when a retry checks an existing copy.
+/// The mode [`apply_mode`] gives the copy `copy` of `item`, and the special
+/// bits it drops (see there).
 fn intended_mode(item: &Item, copy: &Value) -> Result<(String, u32)> {
     let mode = u32::from_str_radix(&mode_of(item)?, 8).map_err(|_| "檔案權限無效")?;
     let same = |key: &str| copy[key].is_string() && copy[key] == item.metadata[key];
@@ -138,6 +139,8 @@ pub(crate) fn potential_path_key(path: &str) -> String {
     nfd.normalize(&nfd.normalize(path).to_lowercase().to_uppercase())
         .into_owned()
 }
+/// `target` (just installed) is proven a separate entry from each of
+/// `other`, or `other` is absent: one device command.
 fn check_cut_target(driver: &Driver, target: &str, other: &[&str]) -> Result<()> {
     if relations(driver, target, other)?
         .iter()
@@ -147,29 +150,26 @@ fn check_cut_target(driver: &Driver, target: &str, other: &[&str]) -> Result<()>
     }
     Ok(())
 }
-fn check_existing_cut_targets(
-    driver: &Driver,
-    directory: &str,
-    targets: &[&str],
-    check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
+/// The existing ones of `targets` are proven to be separate entries: one
+/// device command for the whole list, compared on the PC.
+fn check_existing_cut_targets(driver: &Driver, targets: &[&str]) -> Result<()> {
     if targets.len() < 2 {
         return Ok(());
     }
-    let mut existing = Vec::new();
-    for (target, state) in targets.iter().zip(relations(driver, directory, targets)?) {
-        match state {
-            PathRelation::Same | PathRelation::Separate => existing.push(*target),
-            PathRelation::RightMissing => {}
+    let mut seen = std::collections::HashSet::new();
+    for identity in identities(driver, targets)? {
+        match identity {
+            Identity::Missing => {}
+            Identity::Known(token) if !seen.contains(&token) => {
+                seen.insert(token);
+            }
             _ => return Err(SAME_DESTINATION.into()),
         }
     }
-    for (i, target) in existing.iter().enumerate() {
-        check()?;
-        check_cut_target(driver, target, &existing[i + 1..])?;
-    }
     Ok(())
 }
+/// No cut root is the source's home directory or one of its ancestors, also
+/// through another spelling or a link: one device command for all roots.
 fn protect_cut_home(
     source: &Driver,
     roots: &[&String],
@@ -180,26 +180,32 @@ fn protect_cut_home(
     let info = source.read.invoke(R::Info, Value::Null)?.json()?;
     let home = info["home"]
         .as_str()
-        .ok_or("INVALID_REQUEST: the source home directory could not be determined")?;
+        .ok_or("INVALID_REQUEST: 無法判定來源裝置的家目錄")?;
     let home = absolute_path(home)?;
     let mut ancestors = vec![home.as_str()];
     while let Some(path) = ancestors.last().copied().filter(|path| *path != "/") {
         ancestors.push(parent(path));
     }
     for root in roots {
-        check()?;
         if **root == home || home.starts_with(&format!("{root}/")) {
             return Err(PROTECTED.into());
         }
+    }
+    check()?;
+    let paths: Vec<&str> = ancestors
+        .iter()
+        .copied()
+        .chain(roots.iter().map(|root| root.as_str()))
+        .collect();
+    let found = identities(source, &paths)?;
+    let (above, found_roots) = found.split_at(ancestors.len());
+    for (root, root_identity) in roots.iter().zip(found_roots) {
         let key = potential_path_key(root);
-        if ancestors
-            .iter()
-            .zip(relations(source, root, &ancestors)?)
-            .any(|(path, state)| {
-                state == PathRelation::Same
-                    || (state == PathRelation::Unknown && potential_path_key(path) == key)
-            })
-        {
+        if ancestors.iter().zip(above).any(|(path, identity)| {
+            let state = relation(root_identity, identity);
+            state == PathRelation::Same
+                || (state == PathRelation::Unknown && potential_path_key(path) == key)
+        }) {
             return Err(PROTECTED.into());
         }
     }
@@ -442,7 +448,7 @@ fn finish_removal(
     let copy = stat(destination, target)?;
     if !matches!(copy["type"].as_str(), Some("file" | "directory")) {
         return Err(format!(
-            "CONFLICT: the installed copy at {target} is missing or no longer a file or directory"
+            "CONFLICT: 先前寫入的副本已不存在，或已不是檔案或資料夾：{target}"
         ));
     }
     if stat(source, root)?["exists"] != true {
@@ -478,9 +484,6 @@ fn remove_matching(
         let installed = stat(destination, &copy)?;
         if installed["exists"] != true || installed["type"] != item.metadata["type"] {
             return Err(CUT_CHANGED.into());
-        }
-        if !mode_applied(&installed, &intended_mode(item, &installed)?.0) {
-            return Err(MODE_NOT_APPLIED.into());
         }
         if item.metadata["type"] != "file" {
             continue;
@@ -703,12 +706,8 @@ pub fn transfer_with_pending(
             .map(String::as_str)
             .chain(names.iter().map(|(_, target)| target.as_str()))
             .collect();
-        if let Err(error) = check_existing_cut_targets(destination, &directory, &targets, check) {
-            if !error.starts_with("CANCELLED:") {
-                progress(json!({"phase":"verifying","retryBlocked":true}));
-            }
-            return Err(error);
-        }
+        check()?;
+        check_existing_cut_targets(destination, &targets)?;
     }
     for (root, target) in pending {
         check()?;
@@ -733,6 +732,11 @@ pub fn transfer_with_pending(
                 Ok(None) => {}
                 result => {
                     if protect_overwrite {
+                        // The earlier roots of this batch completed, their
+                        // sources removed. Retry omits completed roots, so
+                        // their installed copies would no longer be
+                        // protected and this overwrite could replace the
+                        // only copy: Retry is not offered.
                         progress(json!({"phase":"verifying","target":target,"retryBlocked":true}));
                     }
                     return Err(result.err().unwrap_or_else(|| SAME_DESTINATION.into()));
@@ -902,26 +906,22 @@ pub fn transfer_with_pending(
                 let path = path_join(&stage, &item.relative);
                 mode_differs |= apply_mode(destination, &path, item, progress)?;
             }
-            progress(json!({"phase":"installing","target":target,"retryBlocked":true}));
-            if let Err(error) = check() {
-                progress(json!({"phase":"verifying","target":target,"retryBlocked":false}));
-                return Err(error);
-            }
+            check()?;
+            progress(json!({"phase":"installing","target":target}));
             if let Err(error) = destination.write.invoke(
                 W::Install,
                 json!({"from":stage,"to":target,"expected":existing["signature"]}),
             ) {
                 if error.starts_with("CONFLICT:") {
                     // The install guard refused before moving the staging item.
-                    progress(json!({"phase":"verifying","target":target,"retryBlocked":false}));
                     return Err(error);
                 }
-                progress(json!({"phase":"install-unknown","target":target,"retryBlocked":true}));
+                progress(json!({"phase":"install-unknown","target":target}));
                 if stat(destination, &stage).is_ok_and(|state| state["exists"] == false) {
                     cleanup.clear();
                 }
                 return Err(format!(
-                    "Could not confirm installation at {target}. The source at {root} was not removed. Inspect both paths before trying again: {error}"
+                    "無法確認副本是否已寫入；來源未刪除，請先檢查兩個路徑再重試。目的：{target}；來源：{root}；原因：{error}"
                 ));
             }
             cleanup.clear();
@@ -929,18 +929,11 @@ pub fn transfer_with_pending(
             if items[0].metadata["type"] == "directory" {
                 // Do not cancel between installation and restoring the root mode.
                 // If chmod fails, retain both the installed copy and the source.
-                progress(json!({"phase":"finalizing","target":target,"retryBlocked":true}));
+                progress(json!({"phase":"finalizing","target":target}));
                 mode_differs |= apply_mode(destination, &target, &items[0], progress)
-                    .map_err(|error| format!("The copy was installed at {target}, but its final permissions are not verified. The source at {root} was not removed: {error}"))?;
-            }
-            if options.cut && mode_differs {
-                // Retry must not treat a copy with unverified permissions as
-                // one whose source can be safely removed.
-                progress(json!({"phase":"finalizing","target":target,"retryBlocked":true}));
-                return Err(MODE_NOT_APPLIED.into());
+                    .map_err(|error| format!("副本已寫入，但無法確認最終權限；來源未刪除。目的：{target}；來源：{root}；原因：{error}"))?;
             }
             if protect_overwrite && index + 1 < names.len() {
-                progress(json!({"phase":"finalizing","target":target,"retryBlocked":true}));
                 let later: Vec<_> = names[index + 1..]
                     .iter()
                     .map(|(_, path)| path.as_str())
@@ -953,15 +946,18 @@ pub fn transfer_with_pending(
                         error
                     } else {
                         format!(
-                            "Could not confirm separate destinations for {target}. The source at {root} was not removed. Inspect both paths before trying again: {error}"
+                            "無法確認此目的項目與其他目的項目是不同項目；來源未刪除，請先檢查兩個路徑再重試。目的：{target}；來源：{root}；原因：{error}"
                         )
                     });
                 }
             }
-            progress(
-                json!({"copied":root,"target":target,"phase":"committed","retryBlocked":false}),
-            );
+            progress(json!({"copied":root,"target":target,"phase":"committed"}));
             if options.cut {
+                // The copy is installed: Retry finishes the removal without
+                // comparing modes (the user accepts the warning).
+                if mode_differs {
+                    return Err(MODE_NOT_APPLIED.into());
+                }
                 if same_session {
                     // Checked before copying; checked again before deleting,
                     // as the installed copy must not be the source itself.

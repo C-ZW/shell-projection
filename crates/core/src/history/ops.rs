@@ -1896,7 +1896,8 @@ fn install_bytes(
 mod tests {
     use super::*;
     use crate::{
-        target::Platform,
+        path_identity::PROBE_MARKER,
+        target::{Platform, quote},
         transport::{CommandOutput, ExecOptions, LocalTransport, Transport, silent_events},
     };
     use std::{
@@ -1906,19 +1907,103 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    fn local_driver() -> Driver {
-        initialize_driver(Arc::new(LocalTransport::new(silent_events())))
+    /// Tool sets these tests run on, as in `tests/history.rs`: the reference
+    /// device is BusyBox/OpenWrt without `stat` (signatures from `ls`, path
+    /// identities from `test -ef`), sometimes without any hash tool.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Tools {
+        Native,
+        OpenWrt,
+        OpenWrtHashless,
     }
-
-    fn initialize_driver(transport: Arc<dyn Transport>) -> Driver {
+    const PROFILES: [Tools; 3] = [Tools::Native, Tools::OpenWrt, Tools::OpenWrtHashless];
+    impl Tools {
+        fn keeps(self, tool: &str) -> bool {
+            const OPENWRT_MISSING: &[&str] =
+                &["stat", "base64", "od", "cksum", "stty", "diff", "hostname"];
+            match self {
+                Tools::Native => true,
+                Tools::OpenWrt => !OPENWRT_MISSING.contains(&tool),
+                Tools::OpenWrtHashless => {
+                    !OPENWRT_MISSING.contains(&tool) && tool != "sha256sum" && tool != "md5sum"
+                }
+            }
+        }
+    }
+    /// The local shell seeing only a profile's tools (a PATH of symlinks).
+    /// While `unavailable` is set, the path identity script answers
+    /// `unknown` for every path; `checks` counts identity commands.
+    struct Profiled {
+        local: LocalTransport,
+        path: String,
+        unavailable: AtomicBool,
+        checks: AtomicUsize,
+        _bin: tempfile::TempDir,
+    }
+    impl Transport for Profiled {
+        fn exec(&self, command: &str, options: ExecOptions) -> Result<CommandOutput> {
+            if let Some(rest) = command.strip_prefix(PROBE_MARKER) {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+                if self.unavailable.load(Ordering::Relaxed) {
+                    let count: usize = rest.lines().next().unwrap().trim().parse().unwrap();
+                    return Ok(CommandOutput {
+                        stdout: "unknown\n".repeat(count).into_bytes(),
+                        stderr: Vec::new(),
+                        code: 0,
+                    });
+                }
+            }
+            self.local.exec(
+                &format!("PATH={}; export PATH\n{command}", quote(&self.path)),
+                options,
+            )
+        }
+        fn connected(&self) -> bool {
+            self.local.connected()
+        }
+        fn disconnect(&self) {
+            self.local.disconnect();
+        }
+    }
+    fn profiled(tools: Tools) -> (Driver, Arc<Profiled>) {
+        let bin = tempfile::tempdir().unwrap();
+        for source in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            for entry in fs::read_dir(source).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if tools.keeps(&name) && !bin.path().join(&name).exists() {
+                    let _ = symlink(entry.path(), bin.path().join(&name));
+                }
+            }
+        }
+        let transport = Arc::new(Profiled {
+            local: LocalTransport::new(silent_events()),
+            path: bin.path().to_str().unwrap().to_owned(),
+            unavailable: AtomicBool::new(false),
+            checks: AtomicUsize::new(0),
+            _bin: bin,
+        });
         let platform = if cfg!(target_os = "macos") {
             Platform::Mac
         } else {
             Platform::Linux
         };
-        let driver = Driver::new(transport, platform, "local").unwrap();
-        driver.read.invoke(R::Info, Value::Null).unwrap();
-        driver
+        let driver = Driver::new(transport.clone(), platform, "local").unwrap();
+        let info = driver
+            .read
+            .invoke(R::Info, Value::Null)
+            .unwrap()
+            .json()
+            .unwrap();
+        let expected = match tools {
+            Tools::Native => "native",
+            Tools::OpenWrt => "shellFallback",
+            Tools::OpenWrtHashless => "hostEmulated",
+        };
+        assert_eq!(
+            info["strategies"]["files.stat"]["strategy"], expected,
+            "{tools:?}"
+        );
+        (driver, transport)
     }
 
     fn snapshot(history: &History, driver: &Driver, folder: &Path) -> Value {
@@ -1968,6 +2053,11 @@ mod tests {
 
     #[test]
     fn overlapping_snapshot_roots_only_count_each_file_once() {
+        for tools in PROFILES {
+            overlapping_snapshot_roots_only_count_each_file_once_on(tools);
+        }
+    }
+    fn overlapping_snapshot_roots_only_count_each_file_once_on(tools: Tools) {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let folder = root.join("files");
@@ -1976,7 +2066,7 @@ mod tests {
         fs::write(folder.join("b"), b"bbbb").unwrap();
         let path = |name| folder.join(name).to_str().unwrap().to_owned();
         let roots = vec![path("a"), folder.to_str().unwrap().to_owned(), path(".")];
-        let driver = local_driver();
+        let (driver, _) = profiled(tools);
 
         let history = History::open(&root.join("store")).unwrap();
         let snapshot =
@@ -2007,33 +2097,11 @@ mod tests {
 
     #[test]
     fn snapshot_diff_and_restore_verify_live_case_only_renames() {
-        struct IdentityProbe {
-            local: LocalTransport,
-            unavailable: AtomicBool,
-            checks: AtomicUsize,
+        for tools in PROFILES {
+            snapshot_diff_and_restore_verify_live_case_only_renames_on(tools);
         }
-        impl Transport for IdentityProbe {
-            fn exec(&self, command: &str, options: ExecOptions) -> Result<CommandOutput> {
-                if command.contains("compare_paths() {") {
-                    self.checks.fetch_add(1, Ordering::Relaxed);
-                    if self.unavailable.load(Ordering::Relaxed) {
-                        return Ok(CommandOutput {
-                            stdout: b"unknown\n".to_vec(),
-                            stderr: Vec::new(),
-                            code: 0,
-                        });
-                    }
-                }
-                self.local.exec(command, options)
-            }
-            fn connected(&self) -> bool {
-                self.local.connected()
-            }
-            fn disconnect(&self) {
-                self.local.disconnect();
-            }
-        }
-
+    }
+    fn snapshot_diff_and_restore_verify_live_case_only_renames_on(tools: Tools) {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let folder = root.join("files");
@@ -2042,12 +2110,7 @@ mod tests {
         let alias = folder.join("Report.txt");
         let contents = b"the captured file\n";
         fs::write(&captured, contents).unwrap();
-        let probe = Arc::new(IdentityProbe {
-            local: LocalTransport::new(silent_events()),
-            unavailable: AtomicBool::new(false),
-            checks: AtomicUsize::new(0),
-        });
-        let driver = initialize_driver(probe.clone());
+        let (driver, probe) = profiled(tools);
         let history = Arc::new(History::open(&root.join("store")).unwrap());
         super::super::attach(&driver, history.clone(), "local", &json!({})).unwrap();
         let before = snapshot(&history, &driver, &folder);
@@ -2104,6 +2167,11 @@ mod tests {
 
     #[test]
     fn snapshot_checks_every_possible_match_but_allows_distinct_entries() {
+        for tools in PROFILES {
+            snapshot_checks_every_possible_match_but_allows_distinct_entries_on(tools);
+        }
+    }
+    fn snapshot_checks_every_possible_match_but_allows_distinct_entries_on(tools: Tools) {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let folder = root.join("files");
@@ -2119,7 +2187,7 @@ mod tests {
             return;
         }
         fs::write(&last, contents).unwrap();
-        let driver = local_driver();
+        let (driver, _) = profiled(tools);
         let history = Arc::new(History::open(&root.join("store")).unwrap());
         super::super::attach(&driver, history.clone(), "local", &json!({})).unwrap();
         let before = snapshot(&history, &driver, &folder);
@@ -2144,6 +2212,11 @@ mod tests {
 
     #[test]
     fn snapshot_never_deletes_a_live_canonical_spelling_alias() {
+        for tools in PROFILES {
+            snapshot_never_deletes_a_live_canonical_spelling_alias_on(tools);
+        }
+    }
+    fn snapshot_never_deletes_a_live_canonical_spelling_alias_on(tools: Tools) {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let folder = root.join("files");
@@ -2152,7 +2225,7 @@ mod tests {
         let decomposed = folder.join("cafe\u{301}.txt");
         let contents = b"captured under one spelling\n";
         fs::write(&composed, contents).unwrap();
-        let driver = local_driver();
+        let (driver, _) = profiled(tools);
         let history = Arc::new(History::open(&root.join("store")).unwrap());
         super::super::attach(&driver, history.clone(), "local", &json!({})).unwrap();
         let before = snapshot(&history, &driver, &folder);
@@ -2187,6 +2260,11 @@ mod tests {
 
     #[test]
     fn snapshot_checks_skipped_ancestors_under_alternate_spellings() {
+        for tools in PROFILES {
+            snapshot_checks_skipped_ancestors_under_alternate_spellings_on(tools);
+        }
+    }
+    fn snapshot_checks_skipped_ancestors_under_alternate_spellings_on(tools: Tools) {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let folder = root.join("files");
@@ -2196,7 +2274,7 @@ mod tests {
         let skipped = folder.join("ignored");
         let alternate = folder.join("Ignored");
         symlink(&other, &skipped).unwrap();
-        let driver = local_driver();
+        let (driver, _) = profiled(tools);
         let history = Arc::new(History::open(&root.join("store")).unwrap());
         super::super::attach(&driver, history.clone(), "local", &json!({})).unwrap();
         let before = snapshot(&history, &driver, &folder);
@@ -2227,13 +2305,18 @@ mod tests {
 
     #[test]
     fn snapshot_diff_does_not_mark_a_directory_as_absent() {
+        for tools in PROFILES {
+            snapshot_diff_does_not_mark_a_directory_as_absent_on(tools);
+        }
+    }
+    fn snapshot_diff_does_not_mark_a_directory_as_absent_on(tools: Tools) {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let folder = root.join("files");
         fs::create_dir(&folder).unwrap();
         let file = folder.join("config");
         fs::write(&file, "old config").unwrap();
-        let driver = local_driver();
+        let (driver, _) = profiled(tools);
         let history = History::open(&root.join("store")).unwrap();
         let snapshot = create_snapshot(
             &history,

@@ -113,28 +113,45 @@ locale = 'en-US';
 assert.equal(translate('找不到工作'), 'The job was not found.');
 locale = 'zh-TW';
 assert.equal(translate(copyFailure, 'CONFLICT'), copyFailure, 'locale switching must not reuse English output');
-// Uncertain transfer outcomes preserve their paths and any native diagnostics.
+// Unfinished cuts name both paths (crates/core file_jobs.rs), and the path
+// identity probe (path_identity.rs) can fail: in English every part of the
+// message is English, embedded core details included; the paths stay verbatim.
+locale = 'en';
 const transferDestination = '/裝置/檔案:一\n附註';
 const transferSource = '/本機/來源：二';
-const transferDiagnostic = 'I/O error: /裝置/診斷 (5)';
-const identityError = 'Could not compare path identities on the device';
-const localizedIdentity = '無法在裝置上判定這些路徑是否指向同一個項目。';
-const transferErrors = [
-  ['INVALID_REQUEST: the source home directory could not be determined', 'INVALID_REQUEST: 無法判定來源裝置的家目錄。'],
-  [identityError, localizedIdentity],
-  ['Invalid path identity response', '裝置回傳的路徑比對結果無效。'],
-  ['Incomplete path identity response', '裝置回傳的路徑比對結果不完整。'],
-  [`CONFLICT: the installed copy at ${transferDestination} is missing or no longer a file or directory`, `CONFLICT: 找不到先前寫入的副本，或該路徑已不是檔案或資料夾：\n${transferDestination}`],
-  [`Could not confirm installation at ${transferDestination}. The source at ${transferSource} was not removed. Inspect both paths before trying again: ${transferDiagnostic}`, `無法確認副本是否已寫入目的地。來源未刪除。請先檢查下列兩個路徑，再決定是否重試。\n目的地：${transferDestination}\n來源：${transferSource}\n詳細資訊：${transferDiagnostic}`],
-  [`The copy was installed at ${transferDestination}, but its final permissions are not verified. The source at ${transferSource} was not removed: ${transferDiagnostic}`, `副本已寫入，但無法確認最終權限。來源未刪除。\n目的地：${transferDestination}\n來源：${transferSource}\n詳細資訊：${transferDiagnostic}`],
-  [`Could not confirm separate destinations for ${transferDestination}. The source at ${transferSource} was not removed. Inspect both paths before trying again: ${identityError}`, `無法確認此目的地與其他傳輸目的地是不同位置。來源未刪除。請先檢查下列兩個路徑，再決定是否重試。\n目的地：${transferDestination}\n來源：${transferSource}\n詳細資訊：${localizedIdentity}`],
+const identityFailure = '無法在裝置上比對路徑是否為同一項目';
+const identityEnglish = 'Could not compare on the device whether the paths are the same entry.';
+assert.equal(translate(identityFailure), identityEnglish);
+assert.equal(translate('裝置回傳的路徑比對結果無效'), 'The device returned an invalid path comparison result.');
+assert.equal(translate('裝置回傳的路徑比對結果不完整'), 'The device returned an incomplete path comparison result.');
+assert.equal(translate('INVALID_REQUEST: 無法判定來源裝置的家目錄'), 'INVALID_REQUEST: The home directory of the source device could not be determined.');
+const missingCopy = translate(`CONFLICT: 先前寫入的副本已不存在，或已不是檔案或資料夾：${transferDestination}`);
+assert.equal(missingCopy, `CONFLICT: The installed copy no longer exists or is no longer a file or folder: ${transferDestination}`);
+assert.equal(translate(missingCopy), missingCopy, 'missing-copy error is idempotent');
+const where = `目的：${transferDestination}；來源：${transferSource}；原因：`;
+const located = `\nDestination: ${transferDestination}\nSource: ${transferSource}\nReason: `;
+const notInstalled = 'Could not confirm that the copy was installed. The source was not removed; inspect both paths before trying again.';
+const notFinal = 'The copy was installed, but its final permissions could not be verified. The source was not removed.';
+const notSeparate = 'Could not confirm that this destination is separate from the other destinations. The source was not removed; inspect both paths before trying again.';
+const nativeDiagnostic = 'I/O error: /裝置/診斷 (5)';
+const unfinished = [
+  [`無法確認副本是否已寫入；來源未刪除，請先檢查兩個路徑再重試。${where}Serial 已中斷`, `${notInstalled}${located}The serial connection is closed.`],
+  [`無法確認副本是否已寫入；來源未刪除，請先檢查兩個路徑再重試。${where}Broken pipe (os error 32)`, `${notInstalled}${located}Broken pipe (os error 32)`],
+  // An unknown diagnostic stays verbatim after an English explanation, as anywhere else.
+  [`無法確認副本是否已寫入；來源未刪除，請先檢查兩個路徑再重試。${where}${nativeDiagnostic}`, `${notInstalled}${located}The operation could not be completed.\nOriginal diagnostic: ${nativeDiagnostic}`],
+  [`無法確認副本是否已寫入；來源未刪除，請先檢查兩個路徑再重試。${where}Serial 已中斷；暫存項目未能清除：/d/.shell-projection-transfer-1`, `${notInstalled}${located}The serial connection is closed.\nTemporary items could not be removed: /d/.shell-projection-transfer-1`],
+  [`副本已寫入，但無法確認最終權限；來源未刪除。${where}命令失敗 (1)`, `${notFinal}${located}The command failed (exit status 1).`],
+  [`副本已寫入，但無法確認最終權限；來源未刪除。${where}CONFLICT: 複製成功，但複本權限未完全套用；保留來源`, `${notFinal}${located}CONFLICT: Copying succeeded, but the copy did not get all of its permissions. The source was kept.`],
+  [`無法確認此目的項目與其他目的項目是不同項目；來源未刪除，請先檢查兩個路徑再重試。${where}${identityFailure}`, `${notSeparate}${located}${identityEnglish}`],
 ];
-for (const [raw, localized] of transferErrors) {
-  assert.equal(translate(raw), localized);
-  assert.equal(translate(localized), localized, 'already localized transfer errors are unchanged');
+for (const [raw, english] of unfinished) {
+  assert.equal(translate(raw), english);
+  assert.equal(translate(english), english, 'unfinished-cut error is idempotent');
+  const rest = english.split(transferDestination).join('').split(transferSource).join('').split(nativeDiagnostic).join('');
+  assert.ok(!/[\u3400-\u9fff]/u.test(rest), `only the paths may stay in Chinese: ${english}`);
 }
-assert.equal(translate(transferDiagnostic), transferDiagnostic, 'unknown diagnostics stay unchanged in Chinese');
-locale = 'en';
-for (const [raw] of transferErrors) assert.equal(translate(raw), raw, 'English transfer diagnostics are preserved even with a Chinese path');
+locale = 'zh-TW';
+for (const [raw] of unfinished) assert.equal(translate(raw), raw, 'Traditional Chinese stays byte-for-byte unchanged');
+assert.equal(translate(identityFailure), identityFailure);
 // No DOM, successful response traversal, Error mutation, or translation service is required.
 console.log('Error i18n passed: locale switching, stable codes, anchored templates, preserved paths/details, idempotence, and native diagnostic fallback');
