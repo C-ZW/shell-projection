@@ -1366,6 +1366,9 @@ type Strategy = (
 );
 /// Two items of one batch would land on one destination entry.
 const SAME_DESTINATION: &str = "INVALID_REQUEST: 多個來源會貼到同一個目的項目；請改用重新命名";
+/// The device could not tell whether the destination entries differ.
+const UNKNOWN_DESTINATION: &str =
+    "INVALID_REQUEST: 無法確認各目的項目是否為不同項目；請改用重新命名";
 const STRATEGIES: &[Strategy] = &[
     ("native", Profile::Full, &[]),
     ("native without hash tools", Profile::Full, HASHLESS),
@@ -2025,6 +2028,59 @@ fn overwrite_cut_checks_newly_visible_target_alias_before_removing_a_source() {
         assert_eq!(
             fs::read_to_string(dest.join("second")).unwrap(),
             "first original"
+        );
+    }
+}
+
+/// When the device cannot tell whether two destination entries are one, the
+/// batch is still refused, but the message does not claim they are the same.
+#[test]
+fn overwrite_cut_refuses_with_an_unconfirmed_message_when_identity_is_unknown() {
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let first = d.dir.join("first");
+        let second = d.dir.join("second");
+        let dest = d.dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        fs::write(dest.join("first"), "old first").unwrap();
+        fs::write(dest.join("second"), "old second").unwrap();
+        // The identity probe can name no entry: every present path is unknown.
+        d.set_rewrite(|command| {
+            if command.contains("shell-projection path identities:") {
+                command
+                    .replace("elif [ / -ef / ] 2>/dev/null; then", "elif false; then")
+                    .replace(
+                        "file_key() {",
+                        "file_key() { return 1; }\nunused_file_key() {",
+                    )
+            } else {
+                command.to_owned()
+            }
+        });
+        let error = transfer(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![s(&first), s(&second)],
+                directory: s(&dest),
+                conflict: "overwrite".into(),
+                cut: true,
+            },
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert_ne!(error, SAME_DESTINATION, "{name}");
+        assert_eq!(error, UNKNOWN_DESTINATION, "{name}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "second");
+        assert_eq!(fs::read_to_string(dest.join("first")).unwrap(), "old first");
+        assert_eq!(
+            fs::read_to_string(dest.join("second")).unwrap(),
+            "old second"
         );
     }
 }

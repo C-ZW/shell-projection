@@ -15,6 +15,7 @@ assert.equal(translate('SSH 驗證失敗'), 'SSH authentication failed.');
 assert.equal(translate('STALE_SESSION: 裝置未連線'), 'STALE_SESSION: The device is not connected.');
 assert.equal(translate('INVALID_REQUEST: 需要有效的絕對路徑'), 'INVALID_REQUEST: A valid absolute path is required.');
 assert.equal(translate('INVALID_REQUEST: 多個來源會貼到同一個目的項目；請改用重新命名'), 'INVALID_REQUEST: Several sources would be pasted to the same destination item. Choose Rename instead.');
+assert.equal(translate('INVALID_REQUEST: 無法確認各目的項目是否為不同項目；請改用重新命名'), 'INVALID_REQUEST: Could not confirm that the destination items are different entries. Choose Rename instead.');
 assert.equal(translate('無法確認目的位置與來源在裝置上是否為同一位置'), 'Could not confirm on the device whether the destination and the source are the same location.');
 assert.equal(translate('LIMIT_EXCEEDED: 最多同時執行 4 個檔案工作'), 'LIMIT_EXCEEDED: At most 4 file jobs can run at once.');
 assert.equal(translate('LIMIT_EXCEEDED: 單檔上限 64 GiB'), 'LIMIT_EXCEEDED: Each file may be at most 64 GiB.');

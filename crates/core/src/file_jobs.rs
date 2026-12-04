@@ -142,11 +142,16 @@ pub(crate) fn potential_path_key(path: &str) -> String {
 /// `target` (just installed) is proven a separate entry from each of
 /// `other`, or `other` is absent: one device command.
 fn check_cut_target(driver: &Driver, target: &str, other: &[&str]) -> Result<()> {
-    if relations(driver, target, other)?
-        .iter()
-        .any(|state| !matches!(state, PathRelation::Separate | PathRelation::RightMissing))
-    {
-        return Err(SAME_DESTINATION.into());
+    let mut unknown = false;
+    for state in relations(driver, target, other)? {
+        match state {
+            PathRelation::Separate | PathRelation::RightMissing => {}
+            PathRelation::Unknown => unknown = true,
+            _ => return Err(SAME_DESTINATION.into()),
+        }
+    }
+    if unknown {
+        return Err(UNKNOWN_DESTINATION.into());
     }
     Ok(())
 }
@@ -157,14 +162,19 @@ fn check_existing_cut_targets(driver: &Driver, targets: &[&str]) -> Result<()> {
         return Ok(());
     }
     let mut seen = std::collections::HashSet::new();
+    let mut unknown = false;
     for identity in identities(driver, targets)? {
         match identity {
             Identity::Missing => {}
             Identity::Known(token) if !seen.contains(&token) => {
                 seen.insert(token);
             }
-            _ => return Err(SAME_DESTINATION.into()),
+            Identity::Known(_) => return Err(SAME_DESTINATION.into()),
+            Identity::Unknown => unknown = true,
         }
+    }
+    if unknown {
+        return Err(UNKNOWN_DESTINATION.into());
     }
     Ok(())
 }
@@ -256,6 +266,9 @@ const CUT_CHANGED: &str = "CONFLICT: 複製成功，但來源已變更；未完�
 const INTO_SOURCE: &str = "INVALID_REQUEST: 不能貼到原位置或來源的子資料夾";
 /// Two items of one batch would land on one destination entry.
 const SAME_DESTINATION: &str = "INVALID_REQUEST: 多個來源會貼到同一個目的項目；請改用重新命名";
+/// The device could not tell whether the destination entries differ.
+const UNKNOWN_DESTINATION: &str =
+    "INVALID_REQUEST: 無法確認各目的項目是否為不同項目；請改用重新命名";
 /// The device could not answer [`inside`].
 const PLACE_UNKNOWN: &str = "無法確認目的位置與來源在裝置上是否為同一位置";
 /// A cut between two sessions found its copy to be (possibly) the source
