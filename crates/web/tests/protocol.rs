@@ -1211,6 +1211,38 @@ fn custom_apps_import_and_export_through_pc_paths() {
 }
 
 #[test]
+fn an_imported_html_app_arrives_unbound_and_the_user_binds_it_afterwards() {
+    let server = TestServer::start("htmlbind");
+    let mut ws = server.controller();
+    let definition = json!({"name":"T","html":"<p>x</p>","targets":{"far":"Far"}});
+    // The import path (`app_install` from the page) installs the file's source
+    // only: bindings in the file are the file author's choice of machine.
+    let imported = ws.ok(
+        1,
+        "html-catalog",
+        json!({"operation":"app_install","input":{"definition":definition,
+            "bindings":{"far":{"type":"local"}}}}),
+    );
+    assert_eq!(imported["bindings"], json!({}));
+    let id = imported["id"].as_str().unwrap().to_owned();
+    let stored = ws.ok(
+        2,
+        "html-catalog",
+        json!({"operation":"app_get","input":{"id":id}}),
+    );
+    assert_eq!(stored["bindings"], json!({}));
+    // Binding is the user's own step (`app_update` from the source toolbar).
+    let bound = ws.ok(
+        3,
+        "html-catalog",
+        json!({"operation":"app_update","input":{"id":id,"revision":1,"definition":definition,
+            "bindings":{"far":{"type":"local"}}}}),
+    );
+    assert_eq!(bound["bindings"]["far"]["type"], "local");
+    assert_eq!(bound["revision"], 2);
+}
+
+#[test]
 fn html_app_documents_are_single_use_with_the_document_headers() {
     let server = TestServer::start("htmlapp");
     let mut ws = server.controller();

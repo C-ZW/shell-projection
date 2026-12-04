@@ -27,7 +27,7 @@ The desktop and MCP share `html-apps.json` in the desktop application-data direc
 }
 ```
 
-`html` contains body markup; `css` and `javascript` are source strings. JavaScript runs after the body is parsed. Inline assets can use data URLs. External scripts, relative asset files and network access are not provided in this first version. Maximum combined source size is 512 KiB, with up to 16 target aliases and 64 installed Apps. Exported JSON with the shape above can also be imported using **Custom Apps → Import HTML App JSON**. Source is trusted personal code; review code obtained from elsewhere before opening it.
+`html` contains body markup; `css` and `javascript` are source strings. JavaScript runs after the body is parsed. Inline assets can use data URLs. External scripts, relative asset files and network access are not provided in this first version. Maximum combined source size is 512 KiB, with up to 16 target aliases and 64 installed Apps. Exported JSON with the shape above can also be imported using **Custom Apps → Import HTML App JSON**. Import installs the source only: any `bindings` in the file are ignored, so a file cannot choose which machines the App may operate. After importing, select a device for each target in the App's toolbar; that binds it. Source is trusted personal code; review code obtained from elsewhere before opening it.
 
 ## Explicit device bindings
 
