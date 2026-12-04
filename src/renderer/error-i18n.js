@@ -68,6 +68,7 @@ const errorI18nExact = new Map([
   ['Target shell 已登出或被取代，已返回主控台模式；請重新登入後再啟用 Serial GUI', 'The device shell was logged out or replaced. Returned to console mode; log in again, then enable serial GUI mode.'],
   ['Target 已重新開機或回到登入提示，已返回主控台模式；請重新登入後再啟用 Serial GUI', 'The device rebooted or returned to a login prompt. Returned to console mode; log in again, then enable serial GUI mode.'],
   ['Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用', 'The device staging directory could not record the run ID, so the command did not run. The connection is still usable.'],
+  ['Serial 命令的執行紀錄在 Target 上遺失，結果未知，未重新執行；已返回主控台模式，請先查證再重試', 'The record of whether the serial command ran was lost on the device. The result is unknown and the command was not sent again. Returned to console mode; check the device before retrying.'],
   ['Target 正在開機，未送出任何輸入；請等開機完成並登入 shell 後再啟用 Serial GUI', 'The device is still booting, so nothing was sent to it. Wait for the boot to finish and log in to the shell, then enable serial GUI mode.'],
   ['Serial 連接埠正由另一個 Shell Projection 程序使用','The serial port is in use by another Shell Projection process.'],
   ['本機 driver 請使用執行命令；互動 PTY 尚未提供', 'Use Run Command for the local driver. An interactive terminal is not available.'],

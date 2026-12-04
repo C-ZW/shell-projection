@@ -133,6 +133,8 @@ struct Faults {
     mangle_count: AtomicU32,
     /// Resync probe lines and interrupts (Ctrl-C, Ctrl-U) written by the host.
     probes: AtomicU32,
+    /// Every byte the host wrote (pings, console input and protocol lines).
+    tx_bytes: AtomicU64,
     /// One-shot hook: runs before the first host write that `matches`.
     on_write: Mutex<Option<WriteHook>>,
     injected: AtomicU64,
@@ -1040,6 +1042,7 @@ impl SerialLink for TestLink {
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let f = self.faults.clone();
+        f.tx_bytes.fetch_add(data.len() as u64, Ordering::SeqCst);
         let start = self.line.len();
         self.line.extend_from_slice(data);
         let line = &self.line[self.line.iter().take_while(|b| **b < 0x20).count()..];
@@ -1204,6 +1207,10 @@ enum Profile {
     Bare,
     /// OpenWrt-like, and `head` exists but rejects `-c` (some BusyBox builds).
     HeadWithoutC,
+    /// Bare, and no `cat` either (`dd` is there): the transport accepts it.
+    NoCat,
+    /// Bare, and no `wc` either: stream lengths are unknown to the host.
+    NoWc,
 }
 impl Profile {
     fn hidden(self) -> &'static [&'static str] {
@@ -1218,6 +1225,24 @@ impl Profile {
                 "sha256sum",
                 "hexdump",
                 "shasum",
+            ],
+            Profile::NoCat => &[
+                "base64",
+                "cksum",
+                "md5sum",
+                "sha256sum",
+                "hexdump",
+                "shasum",
+                "cat",
+            ],
+            Profile::NoWc => &[
+                "base64",
+                "cksum",
+                "md5sum",
+                "sha256sum",
+                "hexdump",
+                "shasum",
+                "wc",
             ],
         }
     }
@@ -3206,4 +3231,407 @@ fn serial_stale_staging_cleanup_never_removes_other_directories() {
     assert_eq!(names.len(), keep.len() + 2, "{names:?}");
     let out = r.transport.exec("echo ok", ExecOptions::default()).unwrap();
     assert_eq!(out.stdout, b"ok\n");
+}
+
+// ---- review findings: run evidence, staging ownership, boot, trace, UTF-8 --
+
+const E_EVIDENCE_LOST: &str =
+    "Serial 命令的執行紀錄在 Target 上遺失，結果未知，未重新執行；已返回主控台模式，請先查證再重試";
+
+/// The one staging directory with an owner marker: the active session's.
+fn active_staging(dir: &Path) -> PathBuf {
+    let active: Vec<PathBuf> = staging_dirs(dir)
+        .into_iter()
+        .map(|n| dir.join(n))
+        .filter(|d| d.join("o").is_file())
+        .collect();
+    assert_eq!(active.len(), 1, "{active:?}");
+    active[0].clone()
+}
+
+/// Deletes every regular file in a staging directory (a cleaner on the
+/// target that does not know the files are in use).
+fn wipe_staging(spd: &Path) {
+    for entry in fs::read_dir(spd).unwrap().flatten() {
+        if entry.file_type().unwrap().is_file() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A status query typed by the host (never inside an encoded upload).
+fn status_query(line: &[u8]) -> bool {
+    line.starts_with(b"x=${_spd:?}/") && line.windows(15).any(|w| w == b";if [ -f $x.r ]")
+}
+
+/// The evidence that a run started (its start mark, status file and the
+/// high-water mark) is lost on the target while the staging directory and
+/// the shell survive. "Not started" can then no longer be told from "ran
+/// and its files were deleted": the outcome is unknown and the command must
+/// never be sent again.
+fn lost_evidence(profile: Profile) {
+    let faults = Faults::new();
+    let r = rig_with(profile, 0, Duration::from_millis(700), faults.clone());
+    let spd = active_staging(&r.dir);
+    // 1. The run finished, but both of its replies (started, status) were
+    // lost, and then its files were deleted.
+    let counter = r.dir.join("counter");
+    faults.drop_b.store(1, Ordering::SeqCst);
+    faults.drop_s.store(1, Ordering::SeqCst);
+    let wiped = spd.clone();
+    *faults.on_write.lock().unwrap() = Some((
+        status_query,
+        Box::new(move || {
+            // Once the run has finished (its status file exists).
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end
+                && !fs::read_dir(&wiped)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".r"))
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            wipe_staging(&wiped);
+        }),
+    ));
+    let result = r.transport.exec(
+        &format!("echo x >> {}; echo hi", counter.display()),
+        ExecOptions::default(),
+    );
+    assert!(
+        faults.on_write.lock().unwrap().is_none(),
+        "{profile:?}: no status query was typed"
+    );
+    assert_eq!(
+        fs::read_to_string(&counter).unwrap(),
+        "x\n",
+        "{profile:?}: ran again after its evidence was lost: {result:?}"
+    );
+    assert_eq!(result.unwrap_err(), E_EVIDENCE_LOST, "{profile:?}");
+    assert!(r.transport.connected() && !r.transport.gui_active());
+    assert!(r.notices().iter().any(|n| n == E_EVIDENCE_LOST));
+
+    // 2. The run was acknowledged as started and timed out; its files are
+    // gone when the host asks after the interrupt.
+    r.transport.gui_mode(true).unwrap();
+    let spd = active_staging(&r.dir);
+    let counter = r.dir.join("counter2");
+    *faults.on_write.lock().unwrap() = Some((status_query, Box::new(move || wipe_staging(&spd))));
+    let result = r.transport.exec(
+        &format!("echo x >> {}; sleep 30", counter.display()),
+        ExecOptions {
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    assert!(
+        faults.on_write.lock().unwrap().is_none(),
+        "{profile:?}: no status query was typed"
+    );
+    assert_eq!(
+        fs::read_to_string(&counter).unwrap(),
+        "x\n",
+        "{profile:?}: ran again after a start acknowledgement: {result:?}"
+    );
+    assert_eq!(result.unwrap_err(), E_EVIDENCE_LOST, "{profile:?}");
+    assert!(r.transport.connected() && !r.transport.gui_active());
+    // A fresh session works.
+    r.transport.gui_mode(true).unwrap();
+    let out = r
+        .transport
+        .exec("echo again", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"again\n");
+}
+#[test]
+fn serial_lost_run_evidence_is_never_rerun_full_toolset() {
+    lost_evidence(Profile::Full);
+}
+#[test]
+fn serial_lost_run_evidence_is_never_rerun_bare_toolset() {
+    lost_evidence(Profile::Bare);
+}
+
+/// `dd` without `cat` is a supported toolset. A short script embedded in the
+/// run request must still reach the target and run; it must never pass for
+/// a command that ran (exit 0, no output) when it was not stored.
+#[test]
+fn serial_dd_without_cat_runs_the_real_command() {
+    let r = build(Opts {
+        profile: Profile::NoCat,
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    r.transport.gui_mode(true).unwrap();
+    let ran = r.dir.join("ran");
+    let result = r.transport.exec(
+        &format!("echo x >> {}; echo hi", ran.display()),
+        ExecOptions::default(),
+    );
+    assert_eq!(
+        fs::read_to_string(&ran).unwrap_or_default(),
+        "x\n",
+        "the command did not run: {result:?}"
+    );
+    let out = result.unwrap();
+    assert_eq!((out.stdout.as_slice(), out.code), (&b"hi\n"[..], 0));
+    let out = r
+        .transport
+        .exec(
+            "read a; echo got-$a",
+            ExecOptions {
+                input: b"value\n".to_vec(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(out.stdout, b"got-value\n");
+}
+
+/// Without `wc` and without a checksum tool, output blocks are verified by
+/// reading them twice. A read of the staged output that fails on the target
+/// (here: the file becomes unreadable after the first block) gives the same
+/// short answer twice; it must not pass for the end of the output.
+#[test]
+fn serial_output_read_error_is_not_end_of_file() {
+    let r = build(Opts {
+        profile: Profile::NoWc,
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    r.transport.gui_mode(true).unwrap();
+    let spd = active_staging(&r.dir);
+    *r.faults.on_write.lock().unwrap() = Some((
+        |line| {
+            line.starts_with(b"o=")
+                && !line.starts_with(b"o=0;")
+                && line.windows(8).any(|w| w == b".o bs=64")
+        },
+        Box::new(move || {
+            for entry in fs::read_dir(&spd).unwrap().flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".o") {
+                    fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o000)).unwrap();
+                }
+            }
+        }),
+    ));
+    let ran = r.dir.join("ran");
+    // About 13 KB: more than one read (at most 64 blocks of 64 bytes).
+    let lines = 400;
+    let result = r.transport.exec(
+        &format!(
+            "echo x >> {}; i=0; while [ $i -lt {lines} ]; do echo line-$i-0123456789abcdefghij; i=$((i+1)); done",
+            ran.display()
+        ),
+        ExecOptions::default(),
+    );
+    assert!(
+        r.faults.on_write.lock().unwrap().is_none(),
+        "the output was read in one block"
+    );
+    assert_eq!(fs::read_to_string(&ran).unwrap(), "x\n");
+    match result {
+        Ok(out) => panic!(
+            "{} bytes of output returned as complete (exit {}): {:?}",
+            out.stdout.len(),
+            out.code,
+            String::from_utf8_lossy(&out.stdout[out.stdout.len().saturating_sub(40)..])
+        ),
+        Err(error) => assert_eq!(error, E_OUTPUT_LOST),
+    }
+    assert!(r.transport.connected() && r.transport.gui_active());
+    let out = r
+        .transport
+        .exec("echo next", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"next\n");
+}
+
+/// Back to the console removes only what this tool created in its active
+/// staging directory (staging files, by name, regular files only), then the
+/// directory if it is empty. Anything else stays, and so does the directory.
+#[test]
+fn serial_release_removes_only_staging_files() {
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let spd = active_staging(&r.dir);
+    let out = r.transport.exec("echo hi", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"hi\n");
+    let staged: Vec<String> = fs::read_dir(&spd)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(staged.iter().any(|n| n == "h"), "{staged:?}");
+    fs::write(spd.join("notes.txt"), "mine\n").unwrap();
+    fs::create_dir(spd.join("keep")).unwrap();
+    fs::write(spd.join("keep").join("file"), "mine\n").unwrap();
+    let outside = r.dir.join("outside.txt");
+    fs::write(&outside, "outside\n").unwrap();
+    std::os::unix::fs::symlink(&outside, spd.join("9.o")).unwrap();
+    r.transport.gui_mode(false).unwrap();
+    assert!(
+        spd.is_dir(),
+        "the directory with foreign content was removed"
+    );
+    assert_eq!(fs::read_to_string(spd.join("notes.txt")).unwrap(), "mine\n");
+    assert_eq!(
+        fs::read_to_string(spd.join("keep").join("file")).unwrap(),
+        "mine\n"
+    );
+    assert!(fs::symlink_metadata(spd.join("9.o")).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+    for name in &staged {
+        assert!(!spd.join(name).exists(), "staging file {name} left behind");
+    }
+    // A session whose directory holds only staging files leaves nothing.
+    r.transport.gui_mode(true).unwrap();
+    let out = r.transport.exec("echo hi", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"hi\n");
+    r.transport.gui_mode(false).unwrap();
+    assert_eq!(
+        staging_dirs(&r.dir),
+        vec![spd.file_name().unwrap().to_string_lossy().into_owned()]
+    );
+}
+
+/// A takeover never adopts a directory it did not create, even one with the
+/// name an earlier session of the same connection used.
+#[test]
+fn serial_takeover_never_adopts_an_existing_directory() {
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let first = active_staging(&r.dir);
+    r.transport.gui_mode(false).unwrap();
+    fs::create_dir_all(&first).unwrap();
+    fs::write(first.join("mine.txt"), "mine\n").unwrap();
+    r.transport.gui_mode(true).unwrap();
+    let names = staging_dirs(&r.dir);
+    assert_eq!(names.len(), 2, "adopted {first:?}: {names:?}");
+    let out = r.transport.exec("echo hi", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"hi\n");
+    r.transport.gui_mode(false).unwrap();
+    assert_eq!(
+        fs::read_to_string(first.join("mine.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(
+        staging_dirs(&r.dir),
+        vec![first.file_name().unwrap().to_string_lossy().into_owned()]
+    );
+}
+
+/// A bootloader that printed its countdown and now waits silently for a key
+/// must not get one: the takeover goes by what the console showed before,
+/// not only by the last 100 ms, and types nothing.
+#[test]
+fn serial_takeover_waits_for_a_silent_bootloader() {
+    let r = build(Opts {
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    // Built at run time, so the echoed command line does not contain it.
+    r.transport
+        .terminal_write(
+            "b=U-Bo; printf \"${b}ot 2024.01\\r\\n\\r\\nHit any key to stop auto%s:  3 \" boot; sleep 4; echo; echo boot-done-$((3+4))\r",
+        )
+        .unwrap();
+    assert!(r.wait_terminal("stop autoboot", Duration::from_secs(5)));
+    let sent = r.faults.tx_bytes.load(Ordering::SeqCst);
+    let result = r.transport.gui_mode(true);
+    assert_eq!(
+        r.faults.tx_bytes.load(Ordering::SeqCst),
+        sent,
+        "typed into a waiting bootloader: {result:?}"
+    );
+    assert_eq!(result.unwrap_err(), E_BOOTING);
+    assert!(!r.transport.gui_active() && r.transport.connected());
+    // The shell prompt after it shows that the boot is over.
+    assert!(r.wait_terminal("boot-done-7", Duration::from_secs(10)));
+    r.transport.gui_mode(true).unwrap();
+    let out = r.transport.exec("echo up", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"up\n");
+}
+
+/// Child-process side of `serial_trace_logs_no_payload` (a no-op in a
+/// normal run).
+#[test]
+fn serial_trace_helper() {
+    if std::env::var_os("SP_TRACE_HELPER").is_none() {
+        return;
+    }
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let out = r
+        .transport
+        .exec("printf %s SP-TRACE-SECRET-$((6*7))", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"SP-TRACE-SECRET-42");
+    println!("TRACE-STAGING:{}", active_staging(&r.dir).display());
+}
+
+/// The opt-in protocol trace names frame kinds and lengths only: no command
+/// text, no output, no staging path.
+#[test]
+fn serial_trace_logs_no_payload() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "serial_trace_helper",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("SP_TRACE_HELPER", "1")
+        .env("SHELL_PROJECTION_SERIAL_TRACE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "helper failed: {stdout}\n{stderr}");
+    let staging = stdout
+        .lines()
+        .find_map(|l| l.split("TRACE-STAGING:").nth(1))
+        .expect("helper printed no staging path")
+        .trim()
+        .to_string();
+    let id = &staging[staging.len() - 8..];
+    let secret = STANDARD.encode(b"SP-TRACE-SECRET-42");
+    let traced: Vec<&str> = stderr.lines().filter(|l| l.starts_with("serial")).collect();
+    assert!(traced.len() > 10, "no trace: {stderr}");
+    for line in &traced {
+        for bad in ["SP-TRACE-SECRET", &secret[..12], "_spd", "printf", id] {
+            assert!(!line.contains(bad), "trace shows {bad:?}: {line}");
+        }
+    }
+}
+
+/// A multibyte character split across two reads of the console reaches the
+/// console stream whole, as over SSH.
+#[test]
+fn serial_console_keeps_characters_split_across_reads() {
+    let r = build(Opts {
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    r.transport
+        .terminal_write("printf 'A\\344\\270'; sleep 0.5; printf '\\255B-%s\\n' $((5*5))\r")
+        .unwrap();
+    assert!(r.wait_terminal("B-25", Duration::from_secs(5)));
+    let text = r.terminal_text();
+    assert!(text.contains("A中B-25"), "{text:?}");
 }

@@ -88,6 +88,12 @@ pub(super) const E_COPY_FULL: &str =
     "Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出";
 /// The run id could not be recorded in the high-water file: nothing ran.
 pub(super) const E_ID_WRITE: &str = "Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用";
+/// The files that tell whether a run started (start mark, status, the
+/// high-water mark) are gone from the staging directory after the run
+/// request may have reached the target: whether it ran cannot be known, and
+/// it is never sent again. The staging session is retired (GUI mode left).
+pub(super) const E_EVIDENCE_LOST: &str =
+    "Serial 命令的執行紀錄在 Target 上遺失，結果未知，未重新執行；已返回主控台模式，請先查證再重試";
 
 pub(super) enum Fail {
     /// The byte link failed: disconnect.
@@ -127,15 +133,19 @@ const LOGIN_PROMPTS: [&str; 3] = [
 ];
 /// Printed while the device is restarting (bootloader or kernel), before any
 /// shell or login prompt exists. Input then lands in a bootloader ("Hit any
-/// key to stop autoboot") or an early boot prompt, so the transport must not
-/// type probes into it.
-const BOOT_IN_PROGRESS: [&str; 6] = [
+/// key to stop autoboot") or an early boot prompt (OpenWrt's failsafe
+/// prompt), so the transport must not type probes into it. Every pattern
+/// holds a space, which never appears literally in an echoed protocol line.
+const BOOT_IN_PROGRESS: [&str; 9] = [
     "Booting Linux",
     "Linux version ",
     "U-Boot ",
     "[    0.000000]",
     "reboot: Restarting system",
     "Restarting system.",
+    "Hit any key to stop autoboot",
+    "Press any key to stop autoboot",
+    "to enter failsafe mode",
 ];
 const SEEN_MAX: usize = 16 * 1024;
 /// Kernel log lines stamped earlier than this after power-on mean the device
@@ -147,6 +157,11 @@ const EARLY_UPTIME_S: u64 = 30;
 /// ...`) stamped earlier than [`EARLY_UPTIME_S`]. Two, so that one line
 /// altered by line noise cannot pass for a boot.
 fn early_kernel_lines(text: &str) -> bool {
+    early_stamps(text).len() >= 2
+}
+
+/// Where kernel log stamps earlier than [`EARLY_UPTIME_S`] start in `text`.
+fn early_stamps(text: &str) -> Vec<usize> {
     let early = text.match_indices('[').filter(|(at, _)| {
         let rest = &text[at + 1..];
         let Some(end) = rest.find(']') else {
@@ -163,8 +178,101 @@ fn early_kernel_lines(text: &str) -> bool {
             && frac.bytes().all(|b| b.is_ascii_digit())
             && secs.parse::<u64>().is_ok_and(|s| s < EARLY_UPTIME_S)
     });
-    early.count() >= 2
+    early.map(|(at, _)| at).collect()
 }
+
+/// True if `text` (what the console showed, oldest first) shows a boot that
+/// has not visibly finished: after the last bootloader or kernel start
+/// message ([`BOOT_IN_PROGRESS`]; failing that, after the first of at least
+/// two early kernel log lines, see [`early_kernel_lines`]) there is neither
+/// a login prompt ([`LOGIN_PROMPTS`]) nor a line that starts with a shell
+/// prompt (see [`shell_prompt_line`]). A bootloader that printed its
+/// countdown and now waits silently for a key is such a boot.
+fn boot_unfinished(text: &str) -> bool {
+    let strong = BOOT_IN_PROGRESS
+        .iter()
+        .filter_map(|p| text.rfind(p).map(|at| at + p.len()))
+        .max();
+    let early = early_stamps(text);
+    let start = match strong {
+        Some(at) => at,
+        None if early.len() >= 2 => early[0] + 1,
+        None => return false,
+    };
+    let rest = &text[start..];
+    if LOGIN_PROMPTS.iter().any(|p| rest.contains(p)) {
+        return false;
+    }
+    // The line the boot message is on is not a prompt.
+    !rest
+        .split(['\n', '\r'])
+        .skip(1)
+        .any(|line| shell_prompt_line(&strip_csi(line)))
+}
+
+/// A line that starts with a shell prompt: one word of at most 64
+/// characters, with a letter, digit, `/` or `~` in it, followed by `# `,
+/// `$ ` or `% ` (`root@OpenWrt:~# `, `/ # `, `sh-5.2$ `). Not a kernel log
+/// line (`[...`), and not U-Boot's `## Booting kernel` or a bootloader
+/// prompt ending in `> `.
+fn shell_prompt_line(line: &str) -> bool {
+    ["# ", "$ ", "% "].iter().any(|end| {
+        line.find(end).is_some_and(|at| {
+            let head = line[..at].trim_end_matches(' ');
+            head.len() <= 64
+                && !head.starts_with('[')
+                && head.bytes().all(|b| b.is_ascii_graphic())
+                && head
+                    .bytes()
+                    .any(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'~')
+        })
+    })
+}
+
+/// `line` without terminal control sequences (`ESC [ ... letter`) and other
+/// control characters, so a coloured prompt still reads as a prompt.
+fn strip_csi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A random session id: eight lowercase letters. Every takeover gets a new
+/// one, so its staging directory name was never used before.
+fn new_sid() -> String {
+    uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .bytes()
+        .take(8)
+        .map(|b| (b'a' + b % 26) as char)
+        .collect()
+}
+
+/// Shell text (for a guarded script, never a typed line: it holds quotes
+/// and `[!`) that clears `k` unless the file name `$n` is one the staging
+/// directory uses: the session's bookkeeping, a guarded script and its
+/// pieces, and a run's files (`<id>.<s|i|o|e|r|b|t|p|q>`, upload pieces
+/// `<id>.<s|i>.<n>`).
+const STAGING_NAME: &str = r"case $n in
+o|y|h|h.n|q|g|t|p) ;;
+g.*) case ${n#g.} in ''|*[!0-9]*) k=;; esac;;
+*) case ${n%%.*} in ''|*[!0-9]*) k=;; esac
+case ${n#*.} in [sioerbtpq]) ;; [si].*) case ${n#*.?.} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
+esac";
 /// Largest piece written before the transport checks that the target took
 /// the previous one; each request starts with a smaller piece.
 const PIECE: usize = 128;
@@ -191,6 +299,10 @@ struct Ready {
     dir: String,
     tty: Tty,
     prev: Option<u64>,
+    /// A value the high-water mark `h` is known to have reached (it starts
+    /// at 0 at takeover and only grows). A status reply showing `h` below
+    /// it, or no `h` at all, means the run evidence was lost.
+    floor: u64,
 }
 
 /// How `restore` puts the tty settings back.
@@ -228,17 +340,22 @@ struct Status {
 enum RunState {
     Done(Status),
     Started,
+    /// Never started: the high-water mark is intact and below the run id.
     None,
     NoSpace,
     /// The script ran, but copying its output for transfer failed.
     CopyFailed,
+    /// No start mark and no status, and the high-water mark is missing or
+    /// went back: whether the run started cannot be known.
+    Lost,
 }
 
 /// Status query. The reply content is
-/// `done:code:out_len:out_digest:err_len:err_digest`, `started` or `none`; it
-/// is checksummed when a tool exists (else the host confirms it by asking
-/// twice). Without `wc`, a length is `0` for an empty stream and `-` otherwise,
-/// so an empty stderr never costs a pull.
+/// `done:code:out_len:out_digest:err_len:err_digest`, `started` or
+/// `none:<high-water mark, or - if unreadable>`; it is checksummed when a
+/// tool exists (else the host confirms it by asking twice). Without `wc`, a
+/// length is `0` for an empty stream and `-` otherwise, so an empty stderr
+/// never costs a pull.
 fn status_line(caps: &Caps, tag: &str, xid: u64) -> String {
     let lens = if caps.wc {
         "lo=$(wc -c<$x.o);le=$(wc -c<$x.e);"
@@ -255,7 +372,7 @@ fn status_line(caps: &Caps, tag: &str, xid: u64) -> String {
     };
     let dig_q = caps.digest_of("${_spd}/q");
     format!(
-        r"x=${{_spd:?}}/{xid};if [ -f $x.r ];then c=;read c<$x.r;{lens}{digs}printf done:%s:%s:%s:%s:%s ${{c:-e}} ${{lo:-x}} ${{po:-x}} ${{le:-x}} ${{pe:-x}};elif [ -f $x.b ];then printf started;else printf none;fi>${{_spd}}/q;{dig_q}v=;read v<${{_spd}}/q;printf \\036S%s:%s:%s:%s\\037 {tag} {xid} $1 $v;"
+        r"x=${{_spd:?}}/{xid};if [ -f $x.r ];then c=;read c<$x.r;{lens}{digs}printf done:%s:%s:%s:%s:%s ${{c:-e}} ${{lo:-x}} ${{po:-x}} ${{le:-x}} ${{pe:-x}};elif [ -f $x.b ];then printf started;else m=-;read m 2>/dev/null <${{_spd}}/h;printf none:%s ${{m:--}};fi>${{_spd}}/q;{dig_q}v=;read v<${{_spd}}/q;printf \\036S%s:%s:%s:%s\\037 {tag} {xid} $1 $v;"
     )
 }
 
@@ -272,7 +389,18 @@ fn parse_stream(caps: &Caps, len: &str, digest: &str) -> Option<Stream> {
     Some(Stream { len, digest })
 }
 
-fn parse_status(sid: &str, caps: &Caps, xid: u64, f: &Frame) -> Option<Result<RunState, ()>> {
+/// Parses a status reply for run `xid`. `floor` is a value the high-water
+/// mark is known to have reached: `none` counts as "never started" only if
+/// the mark is still readable, at least `floor` and below `xid` (the run id
+/// is recorded in it before anything starts); otherwise the evidence is
+/// lost.
+fn parse_status(
+    sid: &str,
+    caps: &Caps,
+    xid: u64,
+    floor: u64,
+    f: &Frame,
+) -> Option<Result<RunState, ()>> {
     if f.kind != b'S' || !f.tag.starts_with(sid) || f.fields.first()? != &xid.to_string() {
         return None;
     }
@@ -285,8 +413,17 @@ fn parse_status(sid: &str, caps: &Caps, xid: u64, f: &Frame) -> Option<Result<Ru
     {
         return Some(Err(()));
     }
+    if let Some(mark) = content.strip_prefix("none:") {
+        return Some(match mark {
+            "-" => Ok(RunState::Lost),
+            m if !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()) => match m.parse::<u64>() {
+                Ok(h) if (floor..xid).contains(&h) => Ok(RunState::None),
+                _ => Ok(RunState::Lost),
+            },
+            _ => Err(()),
+        });
+    }
     Some(match content.as_str() {
-        "none" => Ok(RunState::None),
         "started" => Ok(RunState::Started),
         _ => {
             let parts: Vec<&str> = f.fields[2..].iter().map(String::as_str).collect();
@@ -394,7 +531,21 @@ fn run_inner(
         }
         // No tool: staged files were read back by the host; the embedded
         // ones are part of this inner, which the host verified as a whole.
-        None => "[ -f $x.s ]".to_string(),
+        // Writing them can still fail on the target: each must exist and
+        // have its exact length (`wc`), or at least not be empty.
+        None => {
+            let sized = |f: &str, n: usize| match (caps.wc, n) {
+                (true, n) => format!("[ $(wc -c 2>/dev/null <{f}) -eq {n} ] 2>/dev/null"),
+                (false, 0) => format!("[ -f {f} ]"),
+                (false, _) => format!("[ -s {f} ]"),
+            };
+            let script_len = script.len() + usize::from(embed_script);
+            let mut check = sized("$x.s", script_len);
+            if !input.is_empty() {
+                check += &format!(" && {}", sized("$x.i", input.len()));
+            }
+            check
+        }
     };
     let stdin = if input.is_empty() {
         "/dev/null"
@@ -461,7 +612,8 @@ fn run_inner(
 /// owner marker, and nothing in it but regular files with the names
 /// staging uses. Anything else stays, however old (a user's
 /// `$HOME/.shell-projection-serial-notes`, say). The current directory
-/// (`sid`) is never touched.
+/// (`sid`) is never touched. The high-water mark starts at 0: from now on a
+/// missing `h` means the run evidence was lost (see `parse_status`).
 fn setup_script(stty: bool, sid: &str, tag: &str) -> String {
     let stty = if stty {
         "stty -echo -ixon 2>/dev/null\nfor a in eof quit susp dsusp discard lnext; do stty $a undef 2>/dev/null; done\n"
@@ -471,6 +623,7 @@ fn setup_script(stty: bool, sid: &str, tag: &str) -> String {
     format!(
         r#"{stty}b=;read b 2>/dev/null </proc/sys/kernel/random/boot_id
 echo $$ ${{b:--}} >$_spd/o
+echo 0 >$_spd/h
 for d in {CANDIDATES}; do for f in $d/{STAGING_PREFIX}*; do
 case $f in *-{sid}) continue;; esac
 n=${{f##*/}}; n=${{n#{STAGING_PREFIX}}}
@@ -484,12 +637,7 @@ for e in "$f"/* "$f"/.[!.]* "$f"/..?*; do
 [ -e "$e" ] || [ -L "$e" ] || continue
 [ -f "$e" ] && [ ! -L "$e" ] || k=
 n=${{e##*/}}
-case $n in
-o|y|h|h.n|q|g|t|p) ;;
-g.*) case ${{n#g.}} in ''|*[!0-9]*) k=;; esac;;
-*) case ${{n%%.*}} in ''|*[!0-9]*) k=;; esac
-case ${{n#*.}} in [sioerbtpq]) ;; [si].*) case ${{n#*.?.}} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
-esac
+{STAGING_NAME}
 done
 [ -n "$k" ] || continue
 z=
@@ -521,11 +669,14 @@ pub(super) struct Proto {
     pub(super) retries: u64,
     /// Damaged frames seen so far (see `take_frame`).
     broken: u64,
-    /// Recent raw bytes from the target, for reboot / login detection.
+    /// Recent raw bytes from the target, for reboot / login detection. In
+    /// console mode it is the console tail the raw reader saw, which the
+    /// next takeover checks for a boot that has not finished.
     seen: Vec<u8>,
     /// Cleared by the transport on disconnect, so long waits stop at once.
     live: Arc<AtomicBool>,
-    /// `SHELL_PROJECTION_SERIAL_TRACE=1` prints protocol traffic to stderr.
+    /// `SHELL_PROJECTION_SERIAL_TRACE=1` prints protocol events to stderr:
+    /// frame kinds and lengths, never their content.
     trace: bool,
     /// When the target last sent a byte.
     last_rx: Option<Instant>,
@@ -587,13 +738,7 @@ impl Proto {
         latency: Duration,
         live: Arc<AtomicBool>,
     ) -> Self {
-        let sid: String = uuid::Uuid::new_v4()
-            .simple()
-            .to_string()
-            .bytes()
-            .take(8)
-            .map(|b| (b'a' + b % 26) as char)
-            .collect();
+        let sid = new_sid();
         let max_pull_blocks = if baud <= 19200 { 16 } else { 64 };
         Self {
             link,
@@ -631,9 +776,10 @@ impl Proto {
     /// Forgets GUI state without talking to the target (the shell is gone).
     /// Protocol input the target has not taken yet is discarded: it would
     /// reach whatever reads the console next (a bootloader, early boot).
+    /// What the console showed (`seen`, a reboot banner say) is kept: the
+    /// next takeover waits until a prompt follows it.
     fn abandon(&mut self) {
         self.ready = None;
-        self.seen.clear();
         let _ = self.link.discard_output();
     }
 
@@ -651,12 +797,14 @@ impl Proto {
 
     // ---- raw I/O -------------------------------------------------------
 
-    /// Terminal-mode passthrough read.
+    /// Terminal-mode passthrough read. What arrives is also kept in the
+    /// console tail (`seen`) for the next takeover.
     pub(super) fn read_raw(&mut self, timeout: Duration) -> std::io::Result<Vec<u8>> {
         let mut buf = [0u8; 4096];
         let n = self.link.read(&mut buf, timeout)?;
         if n > 0 {
             self.heard();
+            self.remember(&buf[..n]);
         }
         Ok(buf[..n].to_vec())
     }
@@ -677,6 +825,12 @@ impl Proto {
             self.heard();
         }
         self.rx.extend_from_slice(bytes);
+        self.remember(bytes);
+    }
+
+    /// Keeps `bytes` in `seen`, of which the last `SEEN_MAX / 2` to
+    /// `SEEN_MAX` bytes are kept.
+    fn remember(&mut self, bytes: &[u8]) {
         self.seen.extend_from_slice(bytes);
         if self.seen.len() > SEEN_MAX {
             let cut = self.seen.len() - SEEN_MAX / 2;
@@ -751,7 +905,7 @@ impl Proto {
             self.ping()?;
         }
         if self.trace {
-            eprintln!("serial> {:?}", text.chars().take(240).collect::<String>());
+            eprintln!("serial> line of {} bytes", text.len());
         }
         // Write in small pieces and collect whatever the target echoed in
         // between. Otherwise, with echo still on, the target can block on a
@@ -787,7 +941,7 @@ impl Proto {
     /// (before a prompt is known) any byte.
     fn pinged(&mut self, wait: Duration) -> Result<bool, Fail> {
         if self.trace {
-            eprintln!("serial> {:?} (ping)", String::from_utf8_lossy(PING));
+            eprintln!("serial> ping");
         }
         self.link.write_all(PING)?;
         let end = Instant::now() + wait;
@@ -798,10 +952,7 @@ impl Proto {
             let now = Instant::now();
             if now >= end {
                 if self.trace {
-                    eprintln!(
-                        "serial: no answer to ping: {:?}",
-                        String::from_utf8_lossy(&answer)
-                    );
+                    eprintln!("serial: no answer to ping ({} bytes heard)", answer.len());
                 }
                 return Ok(false);
             }
@@ -876,9 +1027,9 @@ impl Proto {
         let end = (line.len() >= 2).then(|| line[line.len().saturating_sub(4)..].to_vec());
         if self.trace {
             eprintln!(
-                "serial: ping answer {:?}, prompt end {:?}",
-                String::from_utf8_lossy(&answer),
-                end.as_deref().map(String::from_utf8_lossy)
+                "serial: ping answer of {} bytes, prompt end of {} bytes",
+                answer.len(),
+                end.as_ref().map_or(0, Vec::len)
             );
         }
         self.prompt = end.map_or(Prompt::Silent, Prompt::Ends);
@@ -945,10 +1096,14 @@ impl Proto {
         loop {
             if let Some(frame) = take_frame(&mut self.rx, &mut self.broken) {
                 if self.trace {
-                    eprintln!(
-                        "serial< {:?}",
-                        String::from_utf8_lossy(&frame[..frame.len().min(160)])
-                    );
+                    // The kind byte only: tags hold the session id.
+                    let kind = frame.first().copied().unwrap_or(b'?');
+                    let kind = if kind.is_ascii_uppercase() {
+                        kind
+                    } else {
+                        b'?'
+                    };
+                    eprintln!("serial< frame {} of {} bytes", kind as char, frame.len());
                 }
                 return Ok(Some(frame));
             }
@@ -1231,15 +1386,23 @@ impl Proto {
     pub(super) fn takeover(&mut self) -> Result<(), Fail> {
         self.ready = None;
         self.prompt = Prompt::Unknown;
-        self.seen.clear();
+        // What the console showed before (the raw reader's tail), then
+        // 100 ms of listening.
+        let tail = std::mem::take(&mut self.seen);
         self.drain(Duration::from_millis(100))?;
         // Kernel or bootloader output still arriving: typing now could stop
         // autoboot or land in an early boot prompt.
         let booting = self.booting();
-        self.seen.clear();
-        if booting {
+        let window = std::mem::replace(&mut self.seen, tail);
+        self.remember(&window);
+        // Or a boot the console showed earlier and no prompt since: a
+        // bootloader waiting silently for a key, say.
+        if booting || boot_unfinished(&String::from_utf8_lossy(&self.seen)) {
             return Err(Fail::Soft(E_BOOTING.into()));
         }
+        self.seen.clear();
+        // A staging directory name never used before (see `make_staging`).
+        self.sid = new_sid();
         // The console must be read before anything longer than `PING` is
         // typed (see `send`); any answer counts (no prompt is known yet).
         if self.mute.is_some_and(|t| t.elapsed() < MUTE) {
@@ -1261,6 +1424,7 @@ impl Proto {
             dir,
             tty: if has("stty") { Tty::Sane } else { Tty::NoStty },
             prev: None,
+            floor: 0,
         });
         if has("stty") {
             // `ready` is set already because the request needs its caps.
@@ -1382,9 +1546,13 @@ impl Proto {
         Ok(tools)
     }
 
-    /// Finds or creates the staging directory and sets `$_spd` to it. The
-    /// owner marker (`o`: shell PID) is written together with the
-    /// directory, so another session's cleanup can tell it is alive.
+    /// Creates the staging directory and sets `$_spd` to it. The owner
+    /// marker (`o`: shell PID) is written together with the directory, so
+    /// another session's cleanup can tell it is alive. The name is new for
+    /// every takeover, and a directory that already exists is used only if
+    /// this request created it (a retry after a lost reply): not a symlink,
+    /// and its owner marker names this shell. Anything else that happens to
+    /// have the name is left alone and the next candidate is tried.
     fn make_staging(&mut self) -> Result<String, Fail> {
         let sid = self.sid.clone();
         let mut base = String::new();
@@ -1393,7 +1561,7 @@ impl Proto {
                 120,
                 |tag| {
                     format!(
-                        r"w=;for d in {CANDIDATES};do if [ -d $d ]&&[ -w $d ]&&{{ [ -d $d/{STAGING_PREFIX}{sid} ]||(umask 077;mkdir $d/{STAGING_PREFIX}{sid}&&echo $$ >$d/{STAGING_PREFIX}{sid}/o) 2>/dev/null;}};then w=$d;break;fi;done;printf \\036W%s:%s\\037 {tag} $w;",
+                        r"w=;s={STAGING_PREFIX}{sid};for d in {CANDIDATES};do if [ -d $d ]&&[ -w $d ]&&{{ {{ [ -d $d/$s ]&&[ ! -L $d/$s ]&&p=&&read p q <$d/$s/o&&[ x$p = x$$ ];}}||(umask 077;mkdir $d/$s&&echo $$ >$d/$s/o);}} 2>/dev/null;then w=$d;break;fi;done;printf \\036W%s:%s\\037 {tag} $w;",
                     )
                 },
                 |tag, f| {
@@ -1425,7 +1593,7 @@ impl Proto {
             dir.len() + 40,
             |tag| {
                 format!(
-                    r"_spd={dir};[ -d $_spd ]&&[ -w $_spd ]&&printf \\036V%s:%s\\037 {tag} $_spd;",
+                    r"_spd={dir};[ -d $_spd ]&&[ ! -L $_spd ]&&[ -w $_spd ]&&printf \\036V%s:%s\\037 {tag} $_spd;",
                 )
             },
             |tag, f| {
@@ -1475,7 +1643,11 @@ impl Proto {
         )
     }
 
-    /// Best effort: remove the staging directory and restore tty settings.
+    /// Best effort: remove the staging files, then the staging directory if
+    /// nothing else is left in it, and restore tty settings. Only regular
+    /// files with the names staging uses are removed (the same rule as the
+    /// stale cleanup at takeover): anything else found in the directory
+    /// stays, and so does the directory.
     pub(super) fn restore(&mut self) {
         let Some(ready) = self.ready.as_ref() else {
             return;
@@ -1486,7 +1658,9 @@ impl Proto {
             Tty::NoStty => String::new(),
         };
         let inner = move |tag: &str| {
-            format!("rm -rf ${{_spd:?}}\n{stty}printf '\\036Z%s\\037' {tag}\nunset _spd\n")
+            format!(
+                "for e in ${{_spd:?}}/* $_spd/.[!.]* $_spd/..?*; do\n[ -f \"$e\" ] && [ ! -L \"$e\" ] || continue\nn=${{e##*/}}; k=1\n{STAGING_NAME}\n[ -n \"$k\" ] && rm -f \"$e\"\ndone\nrmdir $_spd 2>/dev/null\n{stty}printf '\\036Z%s\\037' {tag}\nunset _spd\n"
+            )
         };
         let _ = self.guarded_simple_tries(b'Z', inner, 2);
         self.ready = None;
@@ -1562,12 +1736,14 @@ impl Proto {
             .as_ref()
             .map(|r| r.dir.clone())
             .unwrap_or_default();
-        // Remove everything staged except the session's own bookkeeping.
+        // Remove what was staged, except the session's own bookkeeping:
+        // regular files with staging names only (positive patterns: this is
+        // a typed line, where `[!` could start a history expansion).
         let _ = self.request(
             40,
             |tag| {
                 format!(
-                    r"for f in ${{_spd:?}}/*;do case ${{f##*/}} in h|o|y|q) ;; *) rm -f $f;; esac;done;printf \\036C%s\\037 {tag};",
+                    r"for f in ${{_spd:?}}/[0-9]*.[sioerbtpq] $_spd/[0-9]*.[si].[0-9]* $_spd/g $_spd/g.[0-9]* $_spd/t $_spd/p $_spd/h.n;do [ -f $f ]&&[ ! -L $f ]&&rm -f $f;done;printf \\036C%s\\037 {tag};",
                 )
             },
             |tag, f| (f.kind == b'C' && f.tag == tag).then_some(Ok(())),
@@ -1709,6 +1885,9 @@ impl Proto {
 
     /// Fetches `count` BLOCK-byte blocks of staging file `name` from block
     /// `offset`. Returns the decoded bytes and whether a checksum verified them.
+    /// The reply ends with the exit status of the read on the target (the
+    /// sum of `dd`'s and the encoder's): a read that failed part way is a
+    /// failed fetch, never a short block (which would mean end of file).
     fn fetch(
         &mut self,
         name: &str,
@@ -1722,7 +1901,7 @@ impl Proto {
         let line = if caps.dd {
             let report = caps.digest_of("$x/p");
             format!(
-                r"o={offset};n={count};x=${{_spd:?}};rm -f $x/p;dd if=$x/{name} bs={BLOCK} skip=$o count=$n 2>/dev/null >$x/p&&{report}printf \\036D%s:%s:%s: {tag} $o $1;{};printf \\037;{}",
+                r"o={offset};n={count};x=${{_spd:?}};rm -f $x/p;dd if=$x/{name} bs={BLOCK} skip=$o count=$n 2>/dev/null >$x/p;r=$?;{report}printf \\036D%s:%s:%s: {tag} $o $1;{};printf :%s\\037 $((r+$?));{}",
                 caps.enc("$x/p"),
                 "\r"
             )
@@ -1742,7 +1921,7 @@ impl Proto {
                 Down::Base64 => format!("base64<$x/{name}"),
             };
             format!(
-                r"x=${{_spd:?}};printf \\036D%s:%s:-: {tag} {offset};{range};printf \\037;{}",
+                r"x=${{_spd:?}};printf \\036D%s:%s:-: {tag} {offset};{range};printf :%s\\037 $?;{}",
                 "\r"
             )
         };
@@ -1752,12 +1931,18 @@ impl Proto {
             if f.kind != b'D' || f.tag != tag {
                 return None;
             }
-            if f.fields.len() != 3 || f.fields[0] != off {
+            if f.fields.len() != 4 || f.fields[0] != off {
                 return Some(None);
             }
             let Some(data) = caps.decode(&f.fields[2]) else {
                 return Some(None);
             };
+            // Without `dd`, `od -j`/`hexdump -s` may fail when asked to skip
+            // to the very end of the file: nothing read there is the end.
+            let skipped_to_end = !caps.dd && offset > 0 && data.is_empty();
+            if f.fields[3] != "0" && !skipped_to_end {
+                return Some(None);
+            }
             if data.len() > count * BLOCK || exact.is_some_and(|n| n != data.len()) {
                 return Some(None);
             }
@@ -1987,11 +2172,26 @@ impl Proto {
     fn query(&mut self, xid: u64) -> Result<RunState, Fail> {
         let sid = self.sid.clone();
         let caps = self.caps();
+        let floor = self.floor();
         self.confirmed(
             140,
             |tag| status_line(&caps, tag, xid),
-            |_, f| parse_status(&sid, &caps, xid, f),
+            |_, f| parse_status(&sid, &caps, xid, floor, f),
         )
+    }
+
+    /// See `Ready::floor`.
+    fn floor(&self) -> u64 {
+        self.ready.as_ref().map_or(0, |r| r.floor)
+    }
+
+    /// The run evidence is gone (see `RunState::Lost`): the outcome is
+    /// unknown and the command is not sent again. The staging session is
+    /// retired: its files are removed and the tty restored (best effort),
+    /// GUI mode is left, and a new takeover starts a fresh one.
+    fn evidence_lost(&mut self) -> Fail {
+        self.restore();
+        Fail::Console(E_EVIDENCE_LOST.into())
     }
 
     /// Types a status query for run `xid` without waiting for the answer.
@@ -2060,6 +2260,7 @@ impl Proto {
             RunState::None => Err(Fail::Soft(E_NOT_RUN.into())),
             RunState::NoSpace => Err(self.staging_or(E_NOT_RUN)?),
             RunState::CopyFailed => Err(self.copy_failed()?),
+            RunState::Lost => Err(self.evidence_lost()),
         }
     }
 
@@ -2073,7 +2274,10 @@ impl Proto {
     ) -> Result<CommandOutput, Fail> {
         let caps = self.caps();
         let delimiter = format!("SP_EOF_{}", self.sid);
-        let embed_script = script.len() <= 1500
+        // An embedded script is stored with `cat`; without it, it is
+        // uploaded like a long one (`dd` assembles the pieces).
+        let embed_script = caps.cat
+            && script.len() <= 1500
             && !script.contains(&0)
             && std::str::from_utf8(script).is_ok()
             && !String::from_utf8_lossy(script).contains(&delimiter);
@@ -2185,7 +2389,7 @@ impl Proto {
                         _ => {}
                     }
                 }
-                match parse_status(&self.sid, &caps, xid, &f) {
+                match parse_status(&self.sid, &caps, xid, self.floor(), &f) {
                     Some(Ok(state)) => {
                         // Without a checksum tool, act only on a status seen twice.
                         if caps.tool.is_none() && seen.as_ref() != Some(&state) {
@@ -2193,15 +2397,10 @@ impl Proto {
                             self.send_query(&caps, xid, true)?;
                             continue;
                         }
-                        match state {
-                            RunState::None if !started => {
+                        match settled(state, started) {
+                            RunState::None => {
                                 self.retries += 1;
                                 continue 'run;
-                            }
-                            RunState::None => {
-                                // The run's files vanished: is it still our shell?
-                                self.recover()?;
-                                return Err(Fail::Soft(E_RETRY_UNKNOWN.into()));
                             }
                             state => break 'run self.outcome(state, E_NO_STATUS)?,
                         }
@@ -2224,7 +2423,8 @@ impl Proto {
                 Err(Fail::Fatal(_)) => return Err(Fail::Fatal(E_UNKNOWN.into())),
                 Err(fail) => return Err(fail),
             }
-            match self.ask(xid)? {
+            let state = self.ask(xid)?;
+            match settled(state, started) {
                 RunState::None if attempts < RUN_ATTEMPTS => {
                     self.retries += 1;
                     continue 'run;
@@ -2232,6 +2432,10 @@ impl Proto {
                 state => break 'run self.outcome(state, E_TIMEOUT)?,
             }
         };
+        // The run id was recorded in `h` before the run started.
+        if let Some(r) = self.ready.as_mut() {
+            r.floor = r.floor.max(xid);
+        }
         self.collect(&caps, xid, status, max_bytes)
     }
 
@@ -2270,8 +2474,9 @@ impl Proto {
                     )
                     .map_err(ran)?,
             };
+            // An unknown length (no `wc`) means a stream that is not empty.
             let exact = |stream: &Stream, data: &[u8]| {
-                stream.len.is_none_or(|l| l == data.len())
+                stream.len.map_or(!data.is_empty(), |l| l == data.len())
                     && match (&stream.digest, caps.tool) {
                         (Some(d), Some(t)) => *d == t.digest(data),
                         _ => true,
@@ -2297,6 +2502,15 @@ impl Proto {
             }
         }
         Err(ran(self.exhausted()))
+    }
+}
+
+/// A status for a run whose start was acknowledged (`started`, a `B`
+/// frame) cannot be "never started": that is lost evidence too.
+fn settled(state: RunState, started: bool) -> RunState {
+    match state {
+        RunState::None if started => RunState::Lost,
+        state => state,
     }
 }
 
@@ -2396,6 +2610,96 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+
+    #[test]
+    fn console_tail_shows_an_unfinished_boot() {
+        // A countdown, then silence.
+        assert!(boot_unfinished(
+            "root@x:~# reboot\r\nU-Boot 2024.01\r\nHit any key to stop autoboot:  3 "
+        ));
+        // U-Boot's own `## ` lines and prompt are not a shell prompt.
+        assert!(boot_unfinished(
+            "U-Boot 2024.01\r\n## Booting kernel from Legacy Image\r\n=> "
+        ));
+        // A login prompt or a shell prompt after it: finished.
+        assert!(!boot_unfinished(
+            "[    0.000000] Booting Linux\r\nPlease press Enter to activate this console.\r\n[   12.100000] br-lan: up\r\n[   12.200000] br-lan: up\r\n"
+        ));
+        assert!(!boot_unfinished(
+            "U-Boot 2024.01\r\n[    0.000000] Linux version 6\r\nmy-host login: "
+        ));
+        assert!(!boot_unfinished(
+            "Linux version 6\r\n\x1b[01;32mroot@OpenWrt\x1b[00m:~# ls\r\n"
+        ));
+        assert!(!boot_unfinished("Linux version 6\r\n/ # "));
+        // Early kernel lines alone (the banner scrolled away): unfinished
+        // until a prompt follows.
+        assert!(boot_unfinished("[    3.100000] a\r\n[    3.200000] b\r\n"));
+        assert!(!boot_unfinished(
+            "[    3.100000] a\r\n[    3.200000] b\r\nsh-5.2$ "
+        ));
+        // Nothing boot-like at all.
+        assert!(!boot_unfinished("test$ echo hi\r\nhi\r\n"));
+        assert!(!boot_unfinished(""));
+    }
+
+    /// Typed lines stay short, hold no quotes and no `!` that could start a
+    /// history expansion.
+    #[test]
+    fn typed_lines_are_short_and_inert() {
+        for tool in [None, Some(DigestTool::Cksum), Some(DigestTool::Md5)] {
+            for wc in [false, true] {
+                let caps = Caps {
+                    up: Up::Printf,
+                    down: Down::Od,
+                    tool,
+                    dd: true,
+                    cat: true,
+                    head: true,
+                    wc,
+                };
+                let line = status_line(&caps, "abcdefgh123", 123456);
+                assert!(line.len() < 500, "{}", line.len());
+                assert!(!line.contains(['\'', '"']), "{line}");
+                assert!(!line.contains("[!"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn none_needs_an_intact_high_water_mark() {
+        let caps = Caps {
+            up: Up::Base64,
+            down: Down::Base64,
+            tool: None,
+            dd: true,
+            cat: true,
+            head: true,
+            wc: true,
+        };
+        let frame = |content: &str| Frame {
+            kind: b'S',
+            tag: "abcdefgh9".into(),
+            fields: ["7", "-"]
+                .into_iter()
+                .map(String::from)
+                .chain(content.split(':').map(String::from))
+                .collect(),
+        };
+        let state = |content: &str, floor| {
+            parse_status("abcdefgh", &caps, 7, floor, &frame(content))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(state("none:5", 3), RunState::None);
+        assert_eq!(state("none:0", 0), RunState::None);
+        // Missing, gone back below what it reached, or already at the run.
+        assert_eq!(state("none:-", 0), RunState::Lost);
+        assert_eq!(state("none:2", 3), RunState::Lost);
+        assert_eq!(state("none:7", 3), RunState::Lost);
+        assert_eq!(settled(RunState::None, true), RunState::Lost);
+        assert_eq!(state("started", 3), RunState::Started);
     }
 
     #[test]
