@@ -201,10 +201,7 @@ impl Recorder {
         let mode = stat["mode"].as_str().map(str::to_owned);
         if size > self.history.config.max_file_bytes {
             return Capture::Skipped {
-                reason: format!(
-                    "larger than maxFileBytes ({} bytes)",
-                    self.history.config.max_file_bytes
-                ),
+                reason: super::too_large(self.history.config.max_file_bytes),
                 size: Some(size),
                 mode,
             };
@@ -214,17 +211,8 @@ impl Recorder {
             .invoke(R::Download, json!(path))
             .and_then(ReadOutput::bytes)
         {
-            Ok(bytes) => Capture::Present {
-                sha: sha256(&bytes),
-                size: bytes.len() as u64,
-                mode,
-                bytes: Some(Arc::new(bytes)),
-            },
-            Err(error) => Capture::Skipped {
-                reason: format!("capture failed: {error}"),
-                size: Some(size),
-                mode,
-            },
+            Ok(bytes) => Capture::present(sha256(&bytes), Arc::new(bytes), mode),
+            Err(error) => Capture::failed(&error, Some(size), mode),
         }
     }
     /// Current state of a path for recording; `None` for non-regular files.
@@ -233,42 +221,30 @@ impl Recorder {
             Ok(stat) if stat["exists"] != true => Some(Capture::Absent),
             Ok(stat) if stat["type"] == "file" => Some(self.capture_regular(path, &stat)),
             Ok(_) => None,
-            Err(error) => Some(Capture::Skipped {
-                reason: format!("capture failed: {error}"),
-                size: None,
-                mode: None,
-            }),
+            Err(error) => Some(Capture::failed(&error, None, None)),
         }
     }
     fn from_content(content: &str) -> Capture {
-        Capture::Present {
-            sha: sha256(content.as_bytes()),
-            size: content.len() as u64,
-            mode: None,
-            bytes: Some(Arc::new(content.as_bytes().to_vec())),
-        }
+        let bytes = content.as_bytes();
+        Capture::present(sha256(bytes), Arc::new(bytes.to_vec()), None)
+    }
+    /// The content a restore declared for `path` with [`with_known`], if any.
+    fn known(path: &str) -> Option<Capture> {
+        KNOWN
+            .with(|k| k.borrow().clone())
+            .filter(|(known, _)| known == path)
+            .map(|(_, bytes)| Capture::present(sha256(&bytes), bytes, None))
     }
     /// "Before" for files.write: reuse content already in hand where possible.
     fn capture_for_save(&self, path: &str, version: &str) -> Capture {
         if let Some(bytes) = self.cache.lock().ok().and_then(|c| c.get(version)) {
-            return Capture::Present {
-                sha: version.into(),
-                size: bytes.len() as u64,
-                mode: None,
-                bytes: Some(bytes),
-            };
+            return Capture::present(version.into(), bytes, None);
         }
         // Keep the bytes: the blob may be pruned by another process before
-        // the "before" manifest is written.
-        if self.history.has_blob(&self.device, version)
-            && let Ok(bytes) = self.history.blob(&self.device, version)
-        {
-            return Capture::Present {
-                sha: version.into(),
-                size: bytes.len() as u64,
-                mode: None,
-                bytes: Some(Arc::new(bytes)),
-            };
+        // the "before" manifest is written. A blob that is not stored (or
+        // an invalid `version`) is an error here.
+        if let Ok(bytes) = self.history.blob(&self.device, version) {
+            return Capture::present(version.into(), Arc::new(bytes), None);
         }
         match self
             .reader
@@ -276,11 +252,7 @@ impl Recorder {
             .and_then(ReadOutput::json)
         {
             Ok(value) => Self::from_content(value["content"].as_str().unwrap_or("")),
-            Err(error) => Capture::Skipped {
-                reason: format!("capture failed: {error}"),
-                size: None,
-                mode: None,
-            },
+            Err(error) => Capture::failed(&error, None, None),
         }
     }
 
@@ -344,20 +316,11 @@ impl Recorder {
                         self.capture_path(&to)
                     };
                     if let Some(before) = before {
-                        let known = KNOWN.with(|k| k.borrow().clone());
-                        let after = match known {
-                            Some((path, bytes)) if path == to => Capture::Present {
-                                sha: sha256(&bytes),
-                                size: bytes.len() as u64,
-                                mode: None,
-                                bytes: Some(bytes),
-                            },
-                            _ => Capture::Skipped {
-                                reason: "content installed by a transfer is not captured".into(),
-                                size: None,
-                                mode: None,
-                            },
-                        };
+                        let after = Self::known(&to).unwrap_or_else(|| Capture::Skipped {
+                            reason: "content installed by a transfer is not captured".into(),
+                            size: None,
+                            mode: None,
+                        });
                         plan.push((to, before, Some(after), false, inferred));
                     }
                 }
@@ -367,15 +330,8 @@ impl Recorder {
                 // (`with_known`) records the change, so it can be undone.
                 // The restore fills in the modes before and after.
                 if let Some(path) = path_of(&input["path"])
-                    && let Some((known, bytes)) = KNOWN.with(|k| k.borrow().clone())
-                    && known == path
+                    && let Some(content) = Self::known(&path)
                 {
-                    let content = Capture::Present {
-                        sha: sha256(&bytes),
-                        size: bytes.len() as u64,
-                        mode: None,
-                        bytes: Some(bytes),
-                    };
                     plan.push((path, content.clone(), Some(content), false, false));
                 }
             }
@@ -393,10 +349,7 @@ impl Recorder {
                 let reason = match before {
                     Capture::Skipped { reason, .. } => Some(reason.clone()),
                     Capture::Present { size, .. } if *size > self.history.config.max_file_bytes => {
-                        Some(format!(
-                            "larger than maxFileBytes ({} bytes)",
-                            self.history.config.max_file_bytes
-                        ))
+                        Some(super::too_large(self.history.config.max_file_bytes))
                     }
                     _ => None,
                 };
@@ -411,7 +364,7 @@ impl Recorder {
         let mut pending = Vec::new();
         for (path, before, after, ..) in &plan {
             if let Capture::Skipped { reason, .. } = before
-                && reason.starts_with("capture failed")
+                && reason.starts_with(super::CAPTURE_FAILED)
             {
                 warnings.push(format!(
                     "history: previous content of {path} not stored ({reason})"

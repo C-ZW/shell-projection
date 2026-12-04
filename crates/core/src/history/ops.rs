@@ -672,11 +672,7 @@ fn walk(
                     continue;
                 }
                 if size > max_file_bytes {
-                    skip(
-                        &mut walked,
-                        &path,
-                        &format!("larger than maxFileBytes ({max_file_bytes} bytes)"),
-                    );
+                    skip(&mut walked, &path, &super::too_large(max_file_bytes));
                     continue;
                 }
                 if total + size > max_bytes {
