@@ -80,10 +80,10 @@ fn unobserved(op: W, input: &Value, plan: &[Plan]) -> Option<String> {
     match (observed, stored) {
         (Some(observed), Some(stored)) if observed == *stored => None,
         (None, Some(_)) => Some(format!(
-            "history: the current content of {path} could not be hashed to compare it with the copy stored on the PC, so this change could not be undone; nothing was written"
+            "歷史：無法計算 {path} 目前內容的雜湊值來與存到 PC 的副本比對，這次變更將無法復原；未寫入任何內容"
         )),
         _ => Some(format!(
-            "CONFLICT: history: {path} changed while its current content was being stored on the PC, so the stored copy is not what this change would replace; nothing was written"
+            "CONFLICT: 歷史：{path} 在目前內容存到 PC 期間已變更，存下的副本不是這次變更要取代的內容；未寫入任何內容"
         )),
     }
 }
