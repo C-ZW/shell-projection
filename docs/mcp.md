@@ -48,6 +48,8 @@ Tool definitions include operation-specific JSON input schemas and read-only/des
 
 ### Local example
 
+The local driver drives the Mac the server runs on, so `{"type":"local"}` is accepted on macOS only. On another system `session_connect` fails with the same message as the desktop app (本機 driver 目前支援 macOS); connect to SSH targets instead.
+
 Call `session_connect` with:
 
 ```json
@@ -104,7 +106,7 @@ The MCP server uses the same Rust operation/source/target interfaces as the desk
 
 Calls execute sequentially in this stdio process. The desktop's asynchronous progress/cancellation UI is not exposed as a separate MCP job service; `files_transfer` is a bounded synchronous tool call. Session lists identify disconnected sessions and mark their capabilities unavailable. Fatal SSH transport errors mark sessions disconnected, so `session_connect` can reconnect directly without a preceding `session_disconnect`. Reconnecting a dead session returns a new generation; disconnecting a dead session still requires its matching generation. Neither action replays device writes. Ending the process closes its connections. Completed destination items may remain after a partial transfer; inspect state before retrying. Interactive PTY rendering belongs to the desktop terminal; MCP clients should use `programs.run` for non-interactive commands and `files_transfer` for binary files.
 
-Serial use requires a shell that is already authenticated; this adapter does not perform an interactive login conversation. Serial through MCP is tested against OpenWrt in QEMU (`npm run test:serial-qemu`), not on physical hardware; see [testing](testing.md#validation-status). Local operation currently uses the macOS driver.
+Serial use requires a shell that is already authenticated; this adapter does not perform an interactive login conversation. When the device reboots or its shell logs out, the session falls back to the console and its requests fail; calling `session_connect` again takes the new shell over and returns a new generation, so references from the previous login stop working (a call while the original shell is still in use returns the same generation). Serial through MCP is tested against OpenWrt in QEMU (`npm run test:serial-qemu`), not on physical hardware; see [testing](testing.md#validation-status). Local operation currently uses the macOS driver.
 
 ## Validation
 

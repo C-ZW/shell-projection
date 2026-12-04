@@ -17,14 +17,17 @@ assert.equal(translate('INVALID_REQUEST: 需要有效的絕對路徑'), 'INVALID
 assert.equal(translate('LIMIT_EXCEEDED: 最多同時執行 4 個檔案工作'), 'LIMIT_EXCEEDED: At most 4 file jobs can run at once.');
 assert.equal(translate('LIMIT_EXCEEDED: 單檔上限 64 GiB'), 'LIMIT_EXCEEDED: Each file may be at most 64 GiB.');
 assert.equal(translate('命令失敗 (137)'), 'The command failed (exit status 137).');
+assert.equal(translate('寫入不完整，未建立檔案'), 'The write was incomplete, so the file was not created.');
 assert.equal(translate('Serial 傳輸重試次數已用盡，已關閉連線'), 'Serial transfer retries were exhausted. The connection was closed.');
 assert.equal(translate('Target 缺少 base64、od 或 hexdump，無法啟用 Serial GUI 模式'), 'The device has none of base64, od or hexdump, so serial GUI mode cannot be enabled.');
 assert.equal(translate('Serial 命令逾時，已中斷命令'), 'The serial command timed out and was interrupted.');
 assert.equal(translate('Serial 逾時或中斷，結果未知；已關閉連線：serial link closed'), 'Serial communication timed out or was interrupted. The connection was closed; the result is unknown.\nOriginal diagnostic: serial link closed');
 assert.equal(translate('port 數值無效'), 'Invalid numeric value for port.');
+assert.equal(translate('INVALID_REQUEST: 請輸入三位八進位權限（含 setuid/setgid/sticky 時為四位），例如 644、755 或 4755'), 'INVALID_REQUEST: Enter three octal permission digits (four with setuid, setgid or sticky), such as 644, 755 or 4755.');
 assert.equal(translate('Serial 傳輸錯誤過多，操作未完成也未執行命令；連線仍可使用，請重試'), 'Too many serial transfer errors. The operation did not complete and no command ran. The connection is still usable; try again.');
 assert.equal(translate('Serial 傳輸錯誤過多，命令結果未知；連線仍可使用，請先查證再重試'), 'Too many serial transfer errors. The command result is unknown. The connection is still usable; check the device before retrying.');
 assert.equal(translate('Serial 命令已執行，但輸出未能完整取回；連線仍可使用'), 'The serial command ran, but its output could not be retrieved completely. The connection is still usable.');
+assert.equal(translate('Serial 命令的執行紀錄在 Target 上遺失，結果未知，未重新執行；已返回主控台模式，請先查證再重試'), 'The record of whether the serial command ran was lost on the device. The result is unknown and the command was not sent again. Returned to console mode; check the device before retrying.');
 assert.equal(translate('Target shell 已登出或被取代，已返回主控台模式；請重新登入後再啟用 Serial GUI'), 'The device shell was logged out or replaced. Returned to console mode; log in again, then enable serial GUI mode.');
 assert.equal(translate('Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用'), 'The device staging directory could not record the run ID, so the command did not run. The connection is still usable.');
 assert.equal(translate('Target 正在開機，未送出任何輸入；請等開機完成並登入 shell 後再啟用 Serial GUI'), 'The device is still booting, so nothing was sent to it. Wait for the boot to finish and log in to the shell, then enable serial GUI mode.');
@@ -37,6 +40,10 @@ const fullStaging = translate(`Target 暫存目錄無法寫入（空間不足？
 assert.equal(fullStaging, `Cannot write to the device staging folder (out of space?): ${stagingDir} (12 KiB free). The staged files were removed; the connection is still usable.`);
 assert.equal(translate(fullStaging), fullStaging, 'staging error is idempotent');
 assert.equal(translate(`Target 暫存目錄無法寫入（空間不足？）：${stagingDir}（可用空間未知）；已清除本次暫存檔，連線仍可使用`), `Cannot write to the device staging folder (out of space?): ${stagingDir} (free space unknown). The staged files were removed; the connection is still usable.`);
+const ranFull = translate(`Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：${stagingDir}（可用 12 KiB）；已清除本次暫存檔，連線仍可使用`);
+assert.equal(ranFull, `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${stagingDir} (12 KiB free). The staged files were removed; the connection is still usable.`);
+assert.equal(translate(ranFull), ranFull, 'output-copy error is idempotent');
+assert.equal(translate(`Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出：${stagingDir}（可用空間未知）；已清除本次暫存檔，連線仍可使用`), `The serial command ran, but its output could not be written to the device staging folder (out of space?) and was not retrieved: ${stagingDir} (free space unknown). The staged files were removed; the connection is still usable.`);
 assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.search。內容搜尋需要 grep'), 'UNSUPPORTED_OPERATION: This device does not support files.search. Content search requires grep on the device.');
 assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.chunk。缺少 dd，且缺少 tail 或 head'), 'UNSUPPORTED_OPERATION: This device does not support files.chunk. The device has no dd, and lacks tail or head.');
 assert.equal(translate('UNSUPPORTED_OPERATION: 此裝置不支援 files.chmod。缺少必要工具 chmod'), 'UNSUPPORTED_OPERATION: This device does not support files.chmod. The device lacks the required tool chmod.');
@@ -60,6 +67,12 @@ assert.equal(fallback, `The underlying data has changed. Read it again and resol
 assert.equal(translate(fallback, 'CONFLICT'), fallback);
 assert.equal(translate('Permission denied (os error 13)'), 'Permission denied (os error 13)');
 assert.equal(translate('UNSUPPORTED_OPERATION: Wrong read/write source'), 'UNSUPPORTED_OPERATION: Wrong read/write source');
+// Errors made by the web server (crates/web): a request from a tab without the lease, pc-list failures, native-only commands.
+assert.equal(translate('此分頁不是目前的控制分頁', 'PAGE_INACTIVE'), 'This tab is not the tab that controls Shell Projection.');
+assert.equal(translate('無法讀取資料夾：No such file or directory (os error 2)', 'OPERATION_FAILED'), 'Could not read the folder: No such file or directory (os error 2)');
+assert.equal(translate('無法讀取資料夾：Not a directory (os error 20)'), 'Could not read the folder: Not a directory (os error 20)');
+assert.equal(translate('無法讀取資料夾：HOME is not set'), 'Could not read the folder: HOME is not set');
+assert.equal(translate('UNSUPPORTED_OPERATION: 不支援的操作', 'UNSUPPORTED_OPERATION'), 'UNSUPPORTED_OPERATION: This operation is not supported.');
 const error = Object.freeze({message: original, code: 'CONFLICT'});
 translate(error.message, error.code);
 assert.equal(error.code, 'CONFLICT', 'stable error codes are never translated');

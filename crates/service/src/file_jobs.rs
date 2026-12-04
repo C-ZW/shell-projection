@@ -1,0 +1,508 @@
+use crate::{Event, Result, Service, devices, valid_session};
+use serde_json::{Value, json};
+use shell_projection_core::{
+    api::{SessionRef, require},
+    file_jobs::{PendingRemoval, TransferOptions, transfer_with_pending},
+    operations::ReadOperation as R,
+};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+pub struct Job {
+    pub cancel: AtomicBool,
+    pub status: Mutex<Value>,
+}
+#[derive(Default)]
+pub struct Jobs {
+    pub entries: Mutex<BTreeMap<u64, Arc<Job>>>,
+    next: AtomicU64,
+}
+/// The job request as submitted. Retry sends these back, so progress never changes them.
+const REQUEST: [&str; 5] = ["id", "kind", "source", "destination", "input"];
+pub(crate) fn publish(service: &Service, job: &Job, patch: Value) {
+    if let Ok(mut status) = job.status.lock() {
+        for (key, value) in patch.as_object().into_iter().flatten() {
+            if REQUEST.contains(&key.as_str()) {
+                continue;
+            }
+            if key == "completed" || key == "skipped" {
+                status[format!("{key}Paths")]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(value.clone());
+            } else if key == "copied" {
+                // Installed copies. A cut root listed here but not completed
+                // still has its source: Retry only finishes the removal.
+                if !status["copiedPaths"].is_array() {
+                    status["copiedPaths"] = json!([]);
+                }
+                status["copiedPaths"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"path":value,"target":patch["target"]}));
+            } else {
+                status[key] = value.clone();
+            }
+        }
+        status["revision"] = json!(status["revision"].as_u64().unwrap_or(0) + 1);
+        service.emit(Event::Job(status.clone()));
+    }
+}
+fn current(service: &Service, value: &Value) -> Result<Arc<crate::Session>> {
+    let reference: SessionRef = serde_json::from_value(value.clone())
+        .map_err(|_| "INVALID_REQUEST: 缺少 session id / generation")?;
+    let s = devices::session(service, &reference.id)?;
+    if s.generation != reference.generation {
+        return Err("STALE_SESSION: 裝置連線已變更".into());
+    }
+    Ok(s)
+}
+pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result<Value> {
+    let state = service;
+    match command {
+        "device-job-list" => {
+            return Ok(json!(
+                state
+                    .jobs
+                    .entries
+                    .lock()
+                    .map_err(|_| "Job 鎖錯誤")?
+                    .values()
+                    .filter_map(|j| j.status.lock().ok().map(|v| v.clone()))
+                    .collect::<Vec<_>>()
+            ));
+        }
+        "device-job-cancel" => {
+            let id = payload["id"].as_u64().ok_or("Job ID 無效")?;
+            let jobs = state.jobs.entries.lock().map_err(|_| "Job 鎖錯誤")?;
+            let job = jobs.get(&id).ok_or("找不到工作")?;
+            job.cancel.store(true, Ordering::SeqCst);
+            return Ok(Value::Null);
+        }
+        "device-job-start" => {}
+        _ => return Err("UNSUPPORTED_OPERATION: 未知檔案工作".into()),
+    }
+    if payload["apiVersion"] != 1 {
+        return Err("INVALID_REQUEST: 不支援的 API 版本".into());
+    }
+    let kind = payload["kind"].as_str().ok_or("工作類型無效")?.to_string();
+    let source = current(service, &payload["source"])?;
+    let source_caps = source
+        .driver
+        .capabilities(&*source.info.lock().map_err(|_| "裝置資訊鎖錯誤")?);
+    let destination = if kind == "transfer" {
+        Some(current(service, &payload["destination"])?)
+    } else {
+        None
+    };
+    let options = if kind == "transfer" {
+        for op in ["files.stat", "files.list", "files.chunk"] {
+            require(&source_caps, op)?;
+        }
+        let dest = destination.as_ref().unwrap();
+        let caps = dest
+            .driver
+            .capabilities(&*dest.info.lock().map_err(|_| "裝置資訊鎖錯誤")?);
+        for op in [
+            "files.stat",
+            "files.chunk",
+            "files.create",
+            "files.append",
+            "files.install",
+            "files.chmod",
+            "files.mkdir",
+            "files.remove",
+        ] {
+            require(&caps, op)?;
+        }
+        // `finish`: cut roots whose copy an earlier job installed (Retry).
+        let mut input = payload["input"].clone();
+        let finish = match input.as_object_mut().and_then(|o| o.remove("finish")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value::<Vec<PendingRemoval>>(value)
+                .map_err(|_| "INVALID_REQUEST: 傳輸參數格式無效")?,
+        };
+        let opts: TransferOptions =
+            serde_json::from_value(input).map_err(|_| "INVALID_REQUEST: 傳輸參數格式無效")?;
+        if opts.cut {
+            require(&source_caps, "files.remove")?;
+        }
+        Some((opts, finish))
+    } else if kind == "search" {
+        require(&source_caps, "files.search")?;
+        if payload["input"]["mode"] == "content" && source_caps["limits"]["searchContent"] != true {
+            return Err("UNSUPPORTED_OPERATION: 此 session 未提供內容搜尋（需要 grep）".into());
+        }
+        None
+    } else {
+        return Err("INVALID_REQUEST: 未知工作類型".into());
+    };
+    let mut jobs = state.jobs.entries.lock().map_err(|_| "Job 鎖錯誤")?;
+    let running = jobs
+        .values()
+        .filter(|j| j.status.lock().is_ok_and(|s| s["state"] == "running"))
+        .count();
+    if running >= 4 {
+        return Err("LIMIT_EXCEEDED: 最多同時執行 4 個檔案工作".into());
+    }
+    if jobs.len() >= 64 {
+        let old = jobs
+            .iter()
+            .find(|(_, j)| j.status.lock().is_ok_and(|s| s["state"] != "running"))
+            .map(|(id, _)| *id);
+        if let Some(id) = old {
+            jobs.remove(&id);
+        }
+    }
+    let id = state.jobs.next.fetch_add(1, Ordering::SeqCst) + 1;
+    let job = Arc::new(Job {
+        cancel: AtomicBool::new(false),
+        status: Mutex::new(
+            json!({"id":id,"kind":kind,"state":"running","source":payload["source"],"destination":payload["destination"],"input":payload["input"],"bytes":0,"total":0,"completedPaths":[],"skippedPaths":[],"copiedPaths":[]}),
+        ),
+    });
+    jobs.insert(id, job.clone());
+    drop(jobs);
+    let handle = service.clone();
+    let input = payload["input"].clone();
+    std::thread::spawn(move || {
+        let check = || {
+            if job.cancel.load(Ordering::SeqCst) {
+                return Err("CANCELLED: 使用者取消工作".into());
+            }
+            if !valid_session(&handle, &source)
+                || destination
+                    .as_ref()
+                    .is_some_and(|d| !valid_session(&handle, d))
+            {
+                return Err("STALE_SESSION: 連線已變更，工作停止；不會自動重播".into());
+            }
+            Ok(())
+        };
+        let result = (|| -> Result<Value> {
+            check()?;
+            if let Some((options, finish)) = options {
+                let dest = destination.as_ref().unwrap();
+                let _source = source
+                    .writes
+                    .try_lock()
+                    .map_err(|_| "來源裝置正在修改，請稍後重試")?;
+                let _dest = if source.profile_id == dest.profile_id {
+                    None
+                } else {
+                    Some(
+                        dest.writes
+                            .try_lock()
+                            .map_err(|_| "目的裝置正在修改，請稍後重試")?,
+                    )
+                };
+                transfer_with_pending(
+                    &source.driver,
+                    &dest.driver,
+                    &options,
+                    &finish,
+                    source.profile_id == dest.profile_id,
+                    &check,
+                    &|patch| publish(&handle, &job, patch),
+                )?;
+                Ok(Value::Null)
+            } else {
+                let result = source.driver.read.invoke(R::Search, input)?.json()?;
+                check()?;
+                Ok(result)
+            }
+        })();
+        match result {
+            Ok(result) => publish(&handle, &job, json!({"state":"completed","result":result})),
+            Err(error) => {
+                let code = shell_projection_core::api::ApiError::from(error.clone()).code;
+                publish(
+                    &handle,
+                    &job,
+                    json!({"state":if code=="CANCELLED"{"cancelled"}else{"failed"},"error":error,"code":code}),
+                );
+            }
+        }
+    });
+    Ok(json!({"id":id}))
+}
+pub fn active(service: &Service) -> bool {
+    service
+        .jobs
+        .entries
+        .lock()
+        .map(|jobs| {
+            jobs.values()
+                .any(|j| j.status.lock().is_ok_and(|s| s["state"] == "running"))
+        })
+        .unwrap_or(true)
+}
+pub fn cancel_all(service: &Service) {
+    if let Ok(jobs) = service.jobs.entries.lock() {
+        for job in jobs.values() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Host, Prompt, ServiceConfig};
+
+    struct QuietHost;
+    impl Host for QuietHost {
+        fn emit(&self, _: Event) -> bool {
+            true
+        }
+        fn confirm(&self, _: Prompt) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn progress_never_rewrites_the_job_request() {
+        let data = std::env::temp_dir().join(format!(
+            "sp-service-job-request-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data.clone(),
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let request = json!({"id":1,"kind":"transfer","source":{"id":"a","generation":1},"destination":{"id":"b","generation":2},"input":{"paths":["/x"],"directory":"/d","conflict":"error"}});
+        let mut status = request.clone();
+        status["completedPaths"] = json!([]);
+        status["skippedPaths"] = json!([]);
+        let job = Job {
+            cancel: AtomicBool::new(false),
+            status: Mutex::new(status),
+        };
+        publish(
+            &service,
+            &job,
+            json!({"id":9,"kind":"search","source":"/x","destination":"/d/x","input":null,"completed":"/x","phase":"committed"}),
+        );
+        let status = job.status.lock().unwrap().clone();
+        for key in REQUEST {
+            assert_eq!(status[key], request[key], "{key}");
+        }
+        assert_eq!(status["completedPaths"], json!(["/x"]));
+        assert_eq!(status["phase"], "committed");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_for_end(service: &Arc<Service>, id: u64) -> Value {
+        for _ in 0..600 {
+            let jobs = dispatch(service, "device-job-list", Value::Null).unwrap();
+            let job = jobs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|job| job["id"] == id)
+                .cloned()
+                .unwrap();
+            if job["state"] != "running" {
+                return job;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("job {id} did not finish");
+    }
+
+    /// The renderer's Retry (device-files.js) re-submits the stored job:
+    /// `{kind, source: job.source, destination: job.destination, input}` with the
+    /// completed roots removed from `input.paths`. For a cut, roots that were
+    /// copied (or were already pending) but not completed move to
+    /// `input.finish`, so only their removal is finished.
+    #[cfg(target_os = "macos")]
+    fn retry_request(job: &Value) -> Value {
+        let mut input = job["input"].clone();
+        let completed = job["completedPaths"].as_array().unwrap().clone();
+        let pending: Vec<Value> = if input["cut"] == true {
+            input["finish"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(job["copiedPaths"].as_array().into_iter().flatten())
+                .filter(|item| !completed.contains(&item["path"]))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        input["paths"] = json!(
+            input["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|path| !completed.contains(path)
+                    && !pending.iter().any(|item| item["path"] == **path))
+                .collect::<Vec<_>>()
+        );
+        if pending.is_empty() {
+            input.as_object_mut().unwrap().remove("finish");
+        } else {
+            input["finish"] = json!(pending);
+        }
+        json!({"apiVersion":1,"kind":job["kind"],"source":job["source"],"destination":job["destination"],"input":input})
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retry_after_a_committed_root_targets_the_original_destination_session() {
+        let root = std::env::temp_dir().join(format!(
+            "sp-service-job-retry-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let data = root.join("data");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        for directory in [&data, &source, &destination] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let first = source.join("first.txt");
+        let second = source.join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        // A symbolic link cannot be transferred: the job fails on the second
+        // root after the first root has been committed.
+        std::os::unix::fs::symlink(&first, &second).unwrap();
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data,
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let local = crate::connect(&service, json!({"type":"local"})).unwrap();
+        let session = json!({"id":local["profile"]["id"],"generation":local["generation"]});
+        let input = json!({
+            "paths":[first.to_str().unwrap(),second.to_str().unwrap()],
+            "directory":destination.to_str().unwrap(),
+            "conflict":"error",
+            "cut":false
+        });
+        let started = dispatch(
+            &service,
+            "device-job-start",
+            json!({"apiVersion":1,"kind":"transfer","source":session,"destination":session,"input":input}),
+        )
+        .unwrap();
+        let job = wait_for_end(&service, started["id"].as_u64().unwrap());
+        assert_eq!(job["state"], "failed", "{job}");
+        assert_eq!(job["completedPaths"], json!([first.to_str().unwrap()]));
+        // The stored request is what Retry sends back; progress must not change it.
+        assert_eq!(job["source"], session, "{job}");
+        assert_eq!(job["destination"], session, "{job}");
+        assert_eq!(job["input"], input, "{job}");
+
+        std::fs::remove_file(&second).unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+        let retried = dispatch(&service, "device-job-start", retry_request(&job))
+            .unwrap_or_else(|error| panic!("Retry was refused: {error}"));
+        let job = wait_for_end(&service, retried["id"].as_u64().unwrap());
+        assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(job["completedPaths"], json!([second.to_str().unwrap()]));
+        assert_eq!(
+            std::fs::read_to_string(destination.join("first.txt")).unwrap(),
+            "first\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("second.txt")).unwrap(),
+            "second\n"
+        );
+        let mut names = std::fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["first.txt", "second.txt"]);
+        service.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A cut whose copy was installed but whose source could not be removed:
+    /// Retry finishes the removal; it does not copy the source a second time.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retry_of_a_cut_whose_removal_failed_only_removes_the_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "sp-service-job-cut-retry-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let data = root.join("data");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        for directory in [&data, &source, &destination] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let file = source.join("moved.txt");
+        std::fs::write(&file, "moved\n").unwrap();
+        // The source folder is read-only: the copy is installed, `rm` fails.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data,
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let local = crate::connect(&service, json!({"type":"local"})).unwrap();
+        let session = json!({"id":local["profile"]["id"],"generation":local["generation"]});
+        let input = json!({
+            "paths":[file.to_str().unwrap()],
+            "directory":destination.to_str().unwrap(),
+            "conflict":"rename",
+            "cut":true
+        });
+        let started = dispatch(
+            &service,
+            "device-job-start",
+            json!({"apiVersion":1,"kind":"transfer","source":session,"destination":session,"input":input}),
+        )
+        .unwrap();
+        let job = wait_for_end(&service, started["id"].as_u64().unwrap());
+        assert_eq!(job["state"], "failed", "{job}");
+        assert_eq!(
+            std::fs::read_to_string(destination.join("moved.txt")).unwrap(),
+            "moved\n"
+        );
+        assert!(file.exists());
+
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let retried = dispatch(&service, "device-job-start", retry_request(&job))
+            .unwrap_or_else(|error| panic!("Retry was refused: {error}"));
+        let job = wait_for_end(&service, retried["id"].as_u64().unwrap());
+        let names = std::fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["moved.txt"], "Retry copied the source again: {job}");
+        assert_eq!(job["state"], "completed", "{job}");
+        assert!(!file.exists(), "{job}");
+        service.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -92,7 +92,7 @@ impl ConnectionStore {
         Ok(profile)
     }
     pub fn known_host(&self, host: &str, fingerprint: &str) -> Result<bool> {
-        match self.read()?.hosts.get(host) {
+        match self.read()?.hosts.get(&pin_key(host)) {
             Some(known) if known == fingerprint => Ok(true),
             Some(_) => Err("主機金鑰已變更，已拒絕連線。請先向裝置管理者核對身分。".into()),
             None => Ok(false),
@@ -100,14 +100,22 @@ impl ConnectionStore {
     }
     pub fn trust_host(&self, host: &str, fingerprint: &str) -> Result<()> {
         let mut saved = self.read()?;
-        if let Some(known) = saved.hosts.get(host)
+        let host = pin_key(host);
+        if let Some(known) = saved.hosts.get(&host)
             && known != fingerprint
         {
             return Err("主機金鑰已變更".into());
         }
-        saved.hosts.insert(host.into(), fingerprint.into());
+        saved.hosts.insert(host, fingerprint.into());
         self.write(&saved)
     }
+}
+
+/// The key of a host-key pin. The host is compared as `profile_id` compares it
+/// (trimmed, ASCII case-insensitive), so every spelling of one saved profile
+/// shares one pin; a changed key can never look like a first connection.
+fn pin_key(host: &str) -> String {
+    host.trim().to_ascii_lowercase()
 }
 
 /// Stable endpoint identity, independent of labels, authentication method and secrets.

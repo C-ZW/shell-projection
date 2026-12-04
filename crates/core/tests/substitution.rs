@@ -53,11 +53,15 @@ impl Profile {
     }
 }
 
+/// Runs on the PC just before a device command, to model another process
+/// changing the device between two commands.
+type Hook = Box<dyn FnMut(&str) + Send>;
 /// Local transport whose shell sees only the profile's PATH.
 struct ProfileTransport {
     local: LocalTransport,
     path: String,
     log: Arc<Mutex<Vec<String>>>,
+    hook: Arc<Mutex<Option<Hook>>>,
 }
 impl Transport for ProfileTransport {
     fn exec(
@@ -66,6 +70,9 @@ impl Transport for ProfileTransport {
         options: ExecOptions,
     ) -> shell_projection_core::Result<CommandOutput> {
         self.log.lock().unwrap().push(command.to_owned());
+        if let Some(hook) = self.hook.lock().unwrap().as_mut() {
+            hook(command);
+        }
         self.local.exec(
             &format!("PATH={}; export PATH\n{command}", quote(&self.path)),
             options,
@@ -85,6 +92,7 @@ struct Device {
     caps: Value,
     dir: PathBuf,
     log: Arc<Mutex<Vec<String>>>,
+    hook: Arc<Mutex<Option<Hook>>>,
     _tmp: tempfile::TempDir,
 }
 fn device(profile: Profile, kind: &str) -> Device {
@@ -116,6 +124,7 @@ fn device_with(profile: Profile, kind: &str, scripts: &[(&str, &str)]) -> Device
     let work = dir.join("work");
     fs::create_dir(&work).unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
+    let hook = Arc::new(Mutex::new(None));
     let platform = if cfg!(target_os = "macos") {
         Platform::Mac
     } else {
@@ -126,6 +135,7 @@ fn device_with(profile: Profile, kind: &str, scripts: &[(&str, &str)]) -> Device
             local: LocalTransport::new(silent_events()),
             path: bin.to_string_lossy().into_owned(),
             log: log.clone(),
+            hook: hook.clone(),
         }),
         platform,
         kind,
@@ -144,6 +154,7 @@ fn device_with(profile: Profile, kind: &str, scripts: &[(&str, &str)]) -> Device
         caps,
         dir: work,
         log,
+        hook,
         _tmp: tmp,
     }
 }
@@ -151,6 +162,9 @@ fn s(p: &Path) -> String {
     p.to_str().unwrap().to_owned()
 }
 impl Device {
+    fn set_hook(&self, hook: impl FnMut(&str) + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
     fn strategy(&self, op: &str) -> String {
         self.caps["operations"][op]["strategy"]
             .as_str()
@@ -450,6 +464,23 @@ fn contract(profile: Profile) {
         )
         .unwrap();
     assert_eq!(changed["mode"], "640");
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o640);
+    // An invalid mode is refused with a message naming both accepted forms.
+    for mode in ["64", "12345", "648"] {
+        let refused = d
+            .driver
+            .write
+            .invoke(
+                W::Chmod,
+                json!({"path":s(&target),"mode":mode,"signature":changed["signature"]}),
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            "INVALID_REQUEST: 請輸入三位八進位權限（含 setuid/setgid/sticky 時為四位），例如 644、755 或 4755",
+            "{profile:?} {mode}"
+        );
+    }
     assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o640);
     assert!(
         d.driver
@@ -1302,4 +1333,429 @@ fn host_content_search_bounds_per_file_record_overhead() {
     let found = found.unwrap();
     assert_eq!(found["truncated"], true, "{}", found["budget"]);
     assert!(names(&found).is_empty());
+}
+
+/// The stat strategies a file operation is tested on: native `stat` with and
+/// without a hash tool, and the `ls` fallback of OpenWrt with a device digest
+/// and hashed on the PC.
+type Strategy = (
+    &'static str,
+    Profile,
+    &'static [(&'static str, &'static str)],
+);
+const STRATEGIES: &[Strategy] = &[
+    ("native", Profile::Full, &[]),
+    ("native without hash tools", Profile::Full, HASHLESS),
+    ("openwrt", Profile::OpenWrt, &[]),
+    ("openwrt without hash tools", Profile::OpenWrt, HASHLESS),
+];
+
+fn staging_left(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".shell-projection"))
+        .collect()
+}
+
+/// Cut re-tests each verified source file in the command that removes it: a
+/// file replaced after its verification is kept, not deleted.
+#[test]
+fn cut_keeps_a_source_replaced_after_its_verification() {
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let src = d.dir.join("src");
+        let dest = d.dir.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let file = src.join("a");
+        fs::write(&file, "original a").unwrap();
+        let rm = format!("rm {}", quote(&s(&file)));
+        let replaced = file.clone();
+        let mut fired = false;
+        d.set_hook(move |command| {
+            if !fired && command.contains(&rm) {
+                fired = true;
+                // Another process replaces the file between its verification
+                // and its removal.
+                let new = replaced.with_file_name("replacement");
+                fs::write(&new, "replacement content").unwrap();
+                fs::rename(&new, &replaced).unwrap();
+            }
+        });
+        let result = transfer(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![s(&src)],
+                directory: s(&dest),
+                conflict: "error".into(),
+                cut: true,
+            },
+            true,
+            &|| Ok(()),
+            &|_| {},
+        );
+        assert_eq!(
+            fs::read_to_string(&file).ok().as_deref(),
+            Some("replacement content"),
+            "{name}: the replacement was deleted"
+        );
+        let error = result.expect_err(name);
+        assert!(error.starts_with("CONFLICT"), "{name}: {error}");
+        assert_eq!(
+            fs::read_to_string(dest.join("src/a")).unwrap(),
+            "original a",
+            "{name}"
+        );
+        // An unchanged tree is moved, its files removed through their
+        // signatures.
+        let tree = d.dir.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("b"), "bee").unwrap();
+        fs::write(tree.join("empty"), "").unwrap();
+        transfer(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![s(&tree)],
+                directory: s(&dest),
+                conflict: "error".into(),
+                cut: true,
+            },
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!tree.exists(), "{name}");
+        assert_eq!(fs::read_to_string(dest.join("tree/b")).unwrap(), "bee");
+    }
+}
+
+/// Finishing a cut (Retry after the copy was installed) removes a source only
+/// where it still matches its installed copy, and copies nothing.
+#[test]
+fn finishing_a_cut_removes_only_sources_that_match_their_copy() {
+    use shell_projection_core::file_jobs::{PendingRemoval, transfer_with_pending};
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let dest = d.dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let options = |paths: Vec<String>, cut: bool| TransferOptions {
+            paths,
+            directory: s(&dest),
+            conflict: "rename".into(),
+            cut,
+        };
+        let finish = |path: &Path, target: PathBuf| {
+            transfer_with_pending(
+                &d.driver,
+                &d.driver,
+                &options(vec![], true),
+                &[PendingRemoval {
+                    path: s(path),
+                    target: s(&target),
+                }],
+                true,
+                &|| Ok(()),
+                &|_| {},
+            )
+        };
+        let copy = |root: &Path| {
+            transfer(
+                &d.driver,
+                &d.driver,
+                &options(vec![s(root)], false),
+                true,
+                &|| Ok(()),
+                &|_| {},
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        };
+        let same = d.dir.join("same");
+        fs::create_dir_all(same.join("sub")).unwrap();
+        fs::write(same.join("a"), "a").unwrap();
+        fs::write(same.join("sub/b"), "b").unwrap();
+        let changed = d.dir.join("changed");
+        fs::create_dir(&changed).unwrap();
+        fs::write(changed.join("c"), "c").unwrap();
+        copy(&same);
+        copy(&changed);
+        fs::write(changed.join("c"), "c, edited after the copy").unwrap();
+
+        // A pending root may not be compared with itself.
+        let refused = finish(&same, same.clone()).unwrap_err();
+        assert!(refused.starts_with("INVALID_REQUEST"), "{name}: {refused}");
+        assert!(same.join("sub/b").exists(), "{name}");
+
+        let refused = finish(&changed, dest.join("changed")).unwrap_err();
+        assert!(refused.starts_with("CONFLICT"), "{name}: {refused}");
+        assert_eq!(
+            fs::read_to_string(changed.join("c")).unwrap(),
+            "c, edited after the copy"
+        );
+
+        finish(&same, dest.join("same")).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!same.exists(), "{name}");
+        // Already removed: nothing left to do.
+        finish(&same, dest.join("same")).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut names: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["changed", "same"], "{name}");
+        assert_eq!(fs::read_to_string(dest.join("same/sub/b")).unwrap(), "b");
+    }
+}
+
+/// A file whose stat size is 0 although it has content (procfs files such as
+/// /proc/version) is copied with its content, not verified as an empty file.
+#[test]
+fn transfer_copies_files_whose_stat_size_is_zero() {
+    // Report size 0 for the pseudo file, as procfs does; reads still return
+    // its content.
+    let stat = "#!/bin/sh\ncase \"$*\" in *procfs-pseudo*) /usr/bin/stat \"$@\" | /usr/bin/sed '1s/^[0-9][0-9]*/0/';; *) exec /usr/bin/stat \"$@\";; esac\n";
+    let ls = "#!/bin/sh\ncase \"$*\" in *procfs-pseudo*) /bin/ls \"$@\" | /usr/bin/awk '{ if ($1 ~ /^[0-9]+$/) $6 = 0; else $5 = 0; print }';; *) exec /bin/ls \"$@\";; esac\n";
+    for (name, profile, scripts) in STRATEGIES {
+        let wrapper = if *profile == Profile::Full {
+            ("stat", stat)
+        } else {
+            ("ls", ls)
+        };
+        let scripts: Vec<_> = scripts.iter().copied().chain([wrapper]).collect();
+        let d = device_with(*profile, "local", &scripts);
+        let src = d.dir.join("proc");
+        let dest = d.dir.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let content = "Linux version 6.6.0 (builder@host) #1 SMP\n";
+        let pseudo = src.join("procfs-pseudo-version");
+        fs::write(&pseudo, content).unwrap();
+        fs::write(src.join("empty"), "").unwrap();
+        assert_eq!(d.stat(&pseudo)["size"], 0, "{name}");
+        transfer(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![s(&src)],
+                directory: s(&dest),
+                conflict: "error".into(),
+                cut: false,
+            },
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            fs::read_to_string(dest.join("proc/procfs-pseudo-version")).unwrap(),
+            content,
+            "{name}"
+        );
+        assert_eq!(fs::read(dest.join("proc/empty")).unwrap(), b"", "{name}");
+        // A cut verifies the source by its content read to the end, too.
+        let moved = d.dir.join("moved");
+        fs::create_dir(&moved).unwrap();
+        transfer(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![s(&src)],
+                directory: s(&moved),
+                conflict: "error".into(),
+                cut: true,
+            },
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!src.exists(), "{name}");
+        assert_eq!(
+            fs::read_to_string(moved.join("proc/procfs-pseudo-version")).unwrap(),
+            content,
+            "{name}"
+        );
+    }
+}
+
+/// chmod re-tests the type and signature of the entry in the command that
+/// changes the mode: an entry replaced by a symbolic link after the check is
+/// refused instead of changing the mode of the link's target.
+#[test]
+fn chmod_refuses_an_entry_replaced_after_its_check() {
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let victim = d.dir.join("victim");
+        fs::write(&victim, "another file").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let other = d.dir.join("other dir");
+        fs::create_dir(&other).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = d.dir.join("f");
+        fs::write(&file, "mine").unwrap();
+        let dir = d.dir.join("sub");
+        fs::create_dir(&dir).unwrap();
+        // Unchanged entries accept their own signatures.
+        for path in [&dir, &file] {
+            let st = d.stat(path);
+            d.driver
+                .write
+                .invoke(
+                    W::Chmod,
+                    json!({"path":s(path),"mode":"750","signature":st["signature"]}),
+                )
+                .unwrap_or_else(|e| panic!("{name} {path:?}: {e}"));
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o750, "{name}");
+        }
+        for (path, target) in [(&file, &victim), (&dir, &other)] {
+            let st = d.stat(path);
+            let chmod = format!("chmod 755 {}", quote(&s(path)));
+            let (replaced, link) = (path.clone(), target.clone());
+            let mut fired = false;
+            d.set_hook(move |command| {
+                if !fired && command.contains(&chmod) {
+                    fired = true;
+                    if replaced.is_dir() {
+                        fs::remove_dir(&replaced).unwrap();
+                    } else {
+                        fs::remove_file(&replaced).unwrap();
+                    }
+                    std::os::unix::fs::symlink(&link, &replaced).unwrap();
+                }
+            });
+            let result = d.driver.write.invoke(
+                W::Chmod,
+                json!({"path":s(path),"mode":"755","signature":st["signature"]}),
+            );
+            assert_ne!(
+                fs::metadata(target).unwrap().mode() & 0o777,
+                0o755,
+                "{name}: chmod followed the link to {target:?}"
+            );
+            let refused = result.unwrap_err();
+            assert!(refused.starts_with("CONFLICT"), "{name}: {refused}");
+        }
+    }
+}
+
+/// files.create never opens an existing entry: with noclobber the shell
+/// still writes into an existing FIFO or device.
+#[test]
+fn create_never_writes_into_an_existing_fifo() {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let floor: &[Strategy] = &[("floor (no ln)", Profile::Floor, &[])];
+    for (name, profile, scripts) in STRATEGIES.iter().chain(floor) {
+        let d = device_with(*profile, "local", scripts);
+        let fifo = d.dir.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // A reader that does not block, so a writer would not block either.
+        let mut reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let result = d
+            .driver
+            .write
+            .invoke(W::Create, json!({"path":s(&fifo),"content":"secret\n"}));
+        let mut received = Vec::new();
+        match reader.read_to_end(&mut received) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("{name}: {e}"),
+        }
+        assert!(
+            received.is_empty(),
+            "{name}: the FIFO received {received:?}"
+        );
+        let refused = result.unwrap_err();
+        assert!(refused.starts_with("CONFLICT"), "{name}: {refused}");
+        assert!(staging_left(&d.dir).is_empty(), "{name}");
+    }
+}
+
+/// files.create publishes the content only when all of it was written: a
+/// write that fails part way (a full filesystem) leaves nothing at the name.
+#[test]
+fn failed_create_leaves_nothing_at_the_name() {
+    let floor: &[Strategy] = &[("floor (no ln)", Profile::Floor, &[])];
+    for (name, profile, scripts) in STRATEGIES.iter().chain(floor) {
+        let d = device_with(*profile, "local", scripts);
+        let bin = d.dir.parent().unwrap().join(".bin");
+        let armed = d.dir.parent().unwrap().join("cat-fails");
+        // While armed, `cat` reading standard input writes 3 bytes and fails.
+        let _ = fs::remove_file(bin.join("cat"));
+        fs::write(
+            bin.join("cat"),
+            format!(
+                "#!/bin/sh\nif [ $# -eq 0 ] && [ -e {} ]; then /usr/bin/head -c 3; exit 1; fi\nexec /bin/cat \"$@\"\n",
+                quote(&s(&armed))
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("cat"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = d.dir.join("new file");
+        fs::write(&armed, "").unwrap();
+        let failed = d.driver.write.invoke(
+            W::Create,
+            json!({"path":s(&path),"content":"complete content\n"}),
+        );
+        fs::remove_file(&armed).unwrap();
+        assert!(
+            !path.exists() && !path.is_symlink(),
+            "{name}: a partial file was left at the name: {:?}",
+            fs::read(&path)
+        );
+        assert!(failed.is_err(), "{name}");
+        assert!(staging_left(&d.dir).is_empty(), "{name}");
+        let created = d
+            .driver
+            .write
+            .invoke(
+                W::Create,
+                json!({"path":s(&path),"content":"complete content\n"}),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(created["content"], "complete content\n", "{name}");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600, "{name}");
+        assert!(staging_left(&d.dir).is_empty(), "{name}");
+    }
+}
+
+/// A file the content search cannot read may hide the only match: the result
+/// says so. The host-side search also marks it incomplete.
+#[test]
+fn content_search_reports_unreadable_files() {
+    for profile in [
+        Profile::Full,
+        Profile::OpenWrt,
+        Profile::Minimal,
+        Profile::Floor,
+    ] {
+        let d = device(profile, "local");
+        let w = d.dir.clone();
+        fs::write(w.join("visible"), "nothing here\n").unwrap();
+        fs::write(w.join("locked"), "needle\n").unwrap();
+        fs::set_permissions(w.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let found = d.search(&w, "needle", "content", json!({}));
+        fs::set_permissions(w.join("locked"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(names(&found).is_empty(), "{profile:?}: {found}");
+        if found.get("budget").is_some() {
+            assert_eq!(found["budget"]["skippedUnreadable"], 1, "{profile:?}");
+            assert_eq!(found["truncated"], true, "{profile:?}: {found}");
+        }
+        assert!(
+            found["warning"].as_str().unwrap().contains("locked"),
+            "{profile:?}: {found}"
+        );
+    }
 }

@@ -1,8 +1,39 @@
 //! PC-owned desktop preferences; no credentials or file buffers are persisted.
-use crate::{DesktopState, Result};
+use crate::{Result, Service};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use tauri::Manager;
+/// Replace `path` with `bytes` (mode 0600 on unix) through a new, uniquely
+/// named file in the same directory, as the core stores do: the name is never
+/// reused, so a leftover or planted file at it is not written, and a symbolic
+/// link at `path` is replaced, not followed.
+pub(crate) fn write_private(path: &Path, prefix: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if path.file_name().is_none() {
+        return Err("檔案路徑無效".into());
+    }
+    let temp = parent.join(format!("{prefix}{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut file = options.open(&temp).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        std::fs::rename(&temp, path).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
 pub struct Preferences {
     path: PathBuf,
 }
@@ -86,24 +117,12 @@ impl Preferences {
         }
         let parent = self.path.parent().ok_or("設定路徑無效")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let tmp = parent.join(".desktop-settings.tmp");
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        use std::io::Write;
-        let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())?;
+        write_private(&self.path, ".desktop-settings-", &bytes)?;
         Ok(())
     }
 }
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
-    let state = app.state::<DesktopState>();
+pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Value> {
+    let state = service;
     let store = state.preferences.lock().map_err(|_| "桌面設定鎖錯誤")?;
     match command {
         "preferences-load" => store.read(),
@@ -122,7 +141,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
                 .swap(history, std::sync::atomic::Ordering::Relaxed)
                 != history
             {
-                crate::history::apply_preference(app);
+                crate::history::apply_preference(service);
             }
             Ok(Value::Null)
         }
@@ -163,6 +182,43 @@ mod tests {
         let mut value = base();
         value["somethingElse"] = json!(true);
         assert!(prefs.save(value).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A leftover file (or a planted link) at the old fixed temporary name must
+    /// not receive the settings; the save uses its own new file.
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_write_through_a_link_at_the_old_temporary_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "sp-prefs-link-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(".desktop-settings.tmp")).unwrap();
+        let prefs = Preferences::new(&dir);
+        prefs.save(base()).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(prefs.read().unwrap()["version"], json!(1));
+        assert_eq!(
+            std::fs::metadata(dir.join("desktop-settings.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp") && n != ".desktop-settings.tmp")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

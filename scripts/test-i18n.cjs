@@ -31,13 +31,15 @@ for(const match of html.matchAll(/(?:aria-label|title|placeholder)="([^"]+)"/g))
 for(const label of staticLabels.filter(label=>/[\u3400-\u9fff]/.test(label)&&label!=='繁體中文')) {
   assert.equal(vm.runInContext(`Object.hasOwn(staticEnglish, ${JSON.stringify(label)})`,ctx),true,`Untranslated static UI: ${label}`);
 }
+// The table only translates index.html; an entry it does not use is left over from removed markup.
+for(const key of vm.runInContext('Object.keys(staticEnglish)',ctx))assert(staticLabels.includes(key),`staticEnglish entry not used by index.html: ${key}`);
 async function bridgeAdmission() {
   const calls=[];let initializationFailures=1, releaseWrite;
   const ctx=vm.createContext({uiLocale:()=> 'en',t:(_zh,en)=>en,localizeError:message=>message,
     window:{__TAURI__:{core:{invoke:async(_request,{command})=>{
       calls.push(command);
       if(command==='language-set' && initializationFailures-->0)throw new Error('transient menu failure');
-      if(command==='save')await new Promise(resolve=>{releaseWrite=resolve;});
+      if(command==='device-request')await new Promise(resolve=>{releaseWrite=resolve;});
       return command;
     }},event:{listen:async()=>()=>{}}},dispatchEvent(){}},CustomEvent:class{}});
   vm.runInContext(fs.readFileSync('src/renderer/bridge.js','utf8'),ctx);
@@ -45,11 +47,12 @@ async function bridgeAdmission() {
   const api=ctx.window.projection;
   assert.equal(await api['device-list'](),'device-list');
   assert.equal(calls.filter(command=>command==='language-set').length,2,'Failed startup locale can be retried');
-  const writing=api.save({});
+  // A device write admitted before the switch, as DeviceApp.rpc sends it.
+  const writing=api['device-request']({apiVersion:1,session:{id:'profile-a',generation:1},operation:'files.write',input:{path:'/tmp/a',version:'v',content:'x'}});
   assert.equal(api.beginLanguageChange(),false,'Queued requests block language changes before native invocation');
   await new Promise(resolve=>setImmediate(resolve));releaseWrite();await writing;
   assert.equal(api.beginLanguageChange(),true);
-  for(const command of ['save','html-write','custom-read','device-request']) {
+  for(const command of ['device-request','device-connect','device-disconnect','history-write','html-write','custom-read']) {
     const before=calls.length;await assert.rejects(api[command]({}),/Changing language/);assert.equal(calls.length,before,'Paused requests never reach native');
   }
   assert.equal(await api['preferences-save']({}),'preferences-save','Required settings flush remains allowed');
@@ -66,7 +69,7 @@ async function bridgeAdmission() {
 async function switching(overrides={}) {
   const setup=context('zh-TW'), control={value:'en',disabled:false,addEventListener(){}};
   Object.assign(setup.ctx,{
-    $:()=>control,dirty:()=>false,window:{customDraftDirty:false,location:{reload(){setup.reloaded=true;}}},
+    $:()=>control,window:{customDraftDirty:false,location:{reload(){setup.reloaded=true;}}},
     state:{busy:0},deviceApps:{runtimes:new Map()},customApps:{busy:false,runtimes:new Map()},
     htmlApps:{opening:new Map(),running:new Map()},webApps:{saving:false},externalCopies:{busy:new Set()},
     toast:message=>{setup.message=message;},ask:async()=>true,
@@ -79,7 +82,10 @@ async function switching(overrides={}) {
   return setup;
 }
 (async()=>{
-  for(const overrides of [{dirty:()=>true},{state:{busy:1}},{htmlApps:{opening:new Map(),running:new Map([['app',{pending:1}]])}}]){
+  // Unsaved text or a running operation in any device window, a busy desktop or a pending HTML App call blocks the switch.
+  const deviceRuntime=(overrides,others=[])=>new Map([...others,['profile-a',{dirty:()=>false,pending:new Set(),...overrides}]]);
+  const cleanRuntime=['profile-b',{dirty:()=>false,pending:new Set()}];
+  for(const overrides of [{deviceApps:{runtimes:deviceRuntime({dirty:()=>true})}},{deviceApps:{runtimes:deviceRuntime({dirty:()=>true},[cleanRuntime])}},{deviceApps:{runtimes:deviceRuntime({pending:new Set(['editor'])})}},{state:{busy:1}},{htmlApps:{opening:new Map(),running:new Map([['app',{pending:1}]])}}]){
     const result=await switching(overrides);assert.equal(result.result,false);assert.equal(result.storage.get('projection.language'),'zh-TW');assert(!result.reloaded);
   }
   for(const overrides of [{ask:async()=>false},{flushDevicePreferences:async()=>{throw new Error('disk full');}},{api:{'language-set':async()=>{throw new Error('native failure');}}}]){

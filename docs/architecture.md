@@ -1,6 +1,6 @@
 # 架構
 
-Shell Projection 讓只有命令列的嵌入式 Linux 裝置，由 PC 提供它自己做不到的操作：檔案管理、文字編輯、搜尋、PC 端的檔案歷史與快照（含 diff 與還原）、序列埠主控台紀錄。連線方式可以是 SSH、本機 shell，或單純的序列埠主控台。入口有兩個：桌面應用程式與 MCP 伺服器。
+Shell Projection 讓只有命令列的嵌入式 Linux 裝置，由 PC 提供它自己做不到的操作：檔案管理、文字編輯、搜尋、PC 端的檔案歷史與快照（含 diff 與還原）、序列埠主控台紀錄。連線方式可以是 SSH、本機 shell，或單純的序列埠主控台。入口有三個：桌面應用程式、供一般瀏覽器使用的本機網頁伺服器，以及 MCP 伺服器。
 
 Target 不需要安裝任何東西。裝置缺少某個工具（`stat`、`base64`、`find`、`grep`、雜湊工具等）時，由 PC 以基本命令補上，而不是回報不支援。各文件的範圍見 [README](../README.md)；驗證範圍見 [testing.md](testing.md)。
 
@@ -12,13 +12,15 @@ Target 不需要安裝任何東西。裝置缺少某個工具（`stat`、`base64
 | --- | --- |
 | `crates/core` | Rust 核心：操作、source、target、transport、檔案傳輸、歷史、自訂 App 與 HTML App 的儲存。不依賴 Tauri 或桌面 UI |
 | `crates/mcp` | 獨立的 stdio MCP 伺服器，使用同一個核心 |
-| `src-tauri` | Tauri 桌面應用程式：IPC、裝置 session 登錄、視窗、對話框 |
-| `src/renderer` | 桌面 UI（原生 JavaScript） |
+| `crates/service` | 與前端無關的後端，桌面與網頁伺服器共用：狀態、裝置 session 登錄、命令分派（`Service::dispatch`）、檔案工作、歷史、主控台紀錄、設定、自訂／HTML／網頁 App，以及同一個設定資料夾只允許一個前端的鎖（`front-end.lock`）。經 `Host` trait（送出事件、詢問是否）與前端溝通。不依賴 Tauri |
+| `crates/web` | 本機網頁伺服器 `shell-projection-web`：只綁 `127.0.0.1` 的 HTTP 與一條經驗證的 WebSocket、存取 token、單一控制分頁、結束流程。內嵌建置好的 UI（`dist-web`）。使用方式與安全模型見 [web.md](web.md)（英文） |
+| `src-tauri` | Tauri 桌面應用程式：IPC、原生對話框與選單、網頁 App 視窗、結束確認；其餘命令交給 `crates/service` |
+| `src/renderer` | UI（原生 JavaScript），兩個前端共用；`transport-web.js` 只供網頁伺服器 |
 
 ## 操作層
 
 ```text
-桌面 UI（Tauri IPC）或 MCP 工具
+桌面 UI（Tauri IPC）、瀏覽器 UI（WebSocket）或 MCP 工具
   ├─ ReadSource  ── implementation.read[operation]  ── target
   └─ WriteSource ── implementation.write[operation] ── target
                                                         │
@@ -48,13 +50,29 @@ Serial 需要使用者已登入 shell。桌面在使用者按下「Logged In —
 
 連線中斷或逾時而無法確認結果時，回報結果未知。修改操作不會在重連後自動重送。
 
+## 前端與傳輸層
+
+三個入口共用同一組操作；UI 的兩個前端共用 `crates/service`：
+
+```text
+renderer ── bridge.js ── transport ──┬─ Tauri IPC ───── src-tauri/src/main.rs（原生命令）──┐
+                                     └─ WebSocket ───── crates/web/src/rpc.rs（網頁命令）──┴─ Service::dispatch
+```
+
+- `src/renderer/bridge.js` 是 renderer 唯一送出命令的地方。傳輸層是它使用的物件：預設是 Tauri IPC；網頁伺服器提供的 `index.html` 會在 `bridge.js` 之前載入 `transport-web.js`，由它定義 `window.projectionTransport`（一條經驗證的 WebSocket 傳送請求、事件與詢問，並以頁面內的對話框取代原生選擇器）。桌面的套件不含 `transport-web.js`。命令的准入、語言切換暫停、終端機寫入順序與錯誤對應都留在 `bridge.js`，兩個前端相同。
+- 每個前端各有一個路由：`src-tauri/src/main.rs` 與 `crates/web/src/rpc.rs`。與前端有關的命令（`language-set`、`finish-exit`、`choose-key`、`device-pick-files`、`device-pick-folder`、`custom-import`、`custom-export`、`webapps-*`）在各自的路由處理（網頁版以頁面內的選擇器、`window.open` 取代，或明確拒絕）；其餘交給 `Service::dispatch`。網頁版另有只存在於該傳輸層的命令（`pc-list`、`web-htmlapp-url`）。
+- `scripts/check-frontend-commands.cjs`（`npm test` 的一部分）確認 renderer 能送出的每個命令，都由 `crates/service` 處理，或同時出現在兩個路由；事件主題與 `Event::topic` 一致；`transport-web.js` 自己送出的命令存在於網頁路由。新增命令時，兩個前端都必須能路由它。
+- 兩個前端共用設定資料夾，以 `crates/service` 內的 `front-end.lock` 保證同時只有一個執行；MCP 不取這個鎖。
+
+網頁伺服器的細節（安全模型、單一控制分頁、斷線行為、與桌面的差異）見 [web.md](web.md)。
+
 ## 桌面
 
-桌面維護以連線設定 ID 為鍵的 session 登錄（`src-tauri/src/devices.rs`）。每個 session 有獨立的 driver、寫入佇列與遞增的 generation，同時可以有多個本機、SSH 與 Serial session。`device-request` 需要 profile ID 與 generation；請求在分派前、完成後都會檢查，寫入在取得 session 寫入鎖之後再檢查一次。
+桌面維護以連線設定 ID 為鍵的 session 登錄（`crates/service/src/devices.rs`）。每個 session 有獨立的 driver、寫入佇列與遞增的 generation，同時可以有多個本機、SSH 與 Serial session。`device-request` 需要 profile ID 與 generation；請求在分派前、完成後都會檢查，寫入在取得 session 寫入鎖之後再檢查一次。
 
-`src/renderer/device-apps.js` 為每個裝置建立各自的工具視窗，每個視窗保留自己的檔案列表、編輯器緩衝、命令輸出與終端機。焦點只影響共用啟動器要開哪個裝置，不會改變既有視窗的目標。關閉視窗不中斷連線；明確中斷只影響所選裝置；結束程式時中斷全部連線。PTY 事件帶有 profile ID 與 generation，只送給受信任的主視窗。舊的單一 session IPC 為相容而保留，不用於裝置視窗。
+`src/renderer/device-apps.js` 為每個裝置建立各自的工具視窗，每個視窗保留自己的檔案列表、編輯器緩衝、命令輸出與終端機。焦點只影響共用啟動器要開哪個裝置，不會改變既有視窗的目標。關閉視窗不中斷連線；明確中斷只影響所選裝置；結束程式時中斷全部連線。PTY 事件帶有 profile ID 與 generation，只送給受信任的主視窗。桌面沒有「目前裝置」的 IPC：每個裝置請求都指明 profile ID 與 generation。
 
-桌面中的每個 session 也會附上檔案歷史（`src-tauri/src/history.rs`）；序列埠 session 另有主控台紀錄（`src-tauri/src/console_log.rs`，見 [console-log.md](console-log.md)）。
+桌面中的每個 session 也會附上檔案歷史（`crates/service/src/history.rs`）；序列埠 session 另有主控台紀錄（`crates/service/src/console_log.rs`，見 [console-log.md](console-log.md)）。
 
 ## MCP
 

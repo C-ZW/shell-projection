@@ -62,6 +62,8 @@ async function customApplyPreview() {
     customApps.preview = runtime; await runtime.mount();
   } catch (error) { $('#custom-builder-error').textContent = error.message; }
 }
+// While a preview runs, the App builder's definition and the controls that would replace the preview are locked.
+function customLockBuilder(locked) { $('#custom-json').readOnly = locked; for (const id of ['custom-name', 'custom-icon', 'custom-save', 'custom-preview', 'custom-use-template']) $(`#${id}`).disabled = locked; }
 function customAppIcon(definition) { const icon = element('i'); drawIcon(icon, definition.icon); return icon; }
 async function customRefresh() {
   const revision = ++customApps.revision, entries = await api['custom-list']();
@@ -97,7 +99,7 @@ function customRenderLibrary() {
     shortcut.addEventListener('dblclick', () => customOpenApp(entry)); shortcut.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); customOpenApp(entry); } });
     $('#custom-shortcuts').append(shortcut);
   }
-  $('#desktop').classList.toggle('has-customapps', customApps.entries.length > 0); windows.syncDock();
+  windows.syncDock();
 }
 async function customOpenApp(entry) {
   const id = `custom-${entry.id}`;
@@ -169,7 +171,7 @@ class CustomRuntime {
     }
     this.actionResult = element('div', undefined, 'custom-action-result'); this.root.append(this.actionResult);
     this.preferenceStatus = element('p', this.preview ? t("預覽值不保存", "Preview values are not saved") : t("正在還原使用設定…", "Restoring preferences…"), 'custom-preference-status'); this.preferenceStatus.setAttribute('role', 'status'); this.root.append(this.preferenceStatus);
-    for (const control of this.form.querySelectorAll('input, textarea, select, button')) control.disabled = true;
+    this.setControlsDisabled(true);
     let changed = false;
     if (!this.preview) {
       const loaded = await api['custom-state-load']({ id: this.saved.id, revision: this.saved.revision });
@@ -183,9 +185,10 @@ class CustomRuntime {
     if (this.disposed) return;
     if (!this.context) throw new Error(t("無法載入裝置設定，已保留原使用設定。", "Could not load device settings. Existing preferences were preserved."));
     this.preferencesReady = true;
-    for (const control of this.form.querySelectorAll('input, textarea, select, button')) control.disabled = false;
+    this.setControlsDisabled(false);
     if (!changed) this.resumeReads();
   }
+  setControlsDisabled(disabled) { for (const control of this.form.querySelectorAll('input, textarea, select, button')) control.disabled = disabled; }
   preferenceSnapshot() {
     return { bindings: Object.fromEntries([...this.bindings].filter(([,input]) => input.value).map(([id,input]) => [id,input.value])), parameters: Object.fromEntries(this.definition.inputs.filter(rememberCustomField).map(field => [field.id,this.inputs.get(field.id).value])), auto_refresh: this.auto.checked, refresh_seconds: Number(this.interval.value) };
   }
@@ -256,7 +259,7 @@ class CustomRuntime {
 
   async request(source, operation) {
     const command = `custom-${this.preview ? 'preview-' : ''}${source}`;
-    const payload = { operation, parameters: Object.fromEntries([...this.inputs].map(([id, input]) => [id, input.value])), bindings: Object.fromEntries([...this.bindings].map(([id, input]) => [id, input.value])), generation: this.context.generation, generations: this.context.sessions };
+    const payload = { operation, parameters: Object.fromEntries([...this.inputs].map(([id, input]) => [id, input.value])), bindings: Object.fromEntries([...this.bindings].map(([id, input]) => [id, input.value])), generations: this.context.sessions };
     if (this.preview) payload.definition = this.definition; else { payload.id = this.saved.id; payload.revision = this.saved.revision; }
     return api[command](payload);
   }
@@ -266,13 +269,13 @@ class CustomRuntime {
     if (!this.ready()) { if (!automatic) { this.form.reportValidity(); this.status.textContent = t("請連接所選裝置，並確認表單值與更新間隔。", "Connect the selected devices and check the form values and refresh interval."); } return; }
     if (!automatic) this.persistPreferences();
     this.busy = true; customExecuting = true; clearTimeout(this.timer); this.sequence++;
-    if (this.preview) { $('#custom-json').readOnly = true; for (const id of ['custom-name', 'custom-icon', 'custom-save', 'custom-preview', 'custom-use-template']) $(`#${id}`).disabled = true; }
+    if (this.preview) customLockBuilder(true);
     const sequence = this.sequence;
-    for (const control of this.form.querySelectorAll('input, textarea, select, button')) control.disabled = true;
+    this.setControlsDisabled(true);
     this.status.textContent = t("執行中…", "Running…"); this.status.classList.remove('stale');
     try { await fn(sequence); }
     catch (error) { if (!this.disposed && sequence === this.sequence) { this.status.textContent = t('執行失敗：{error}', 'Failed: {error}', {error:error.message}); this.status.classList.add('stale'); this.pauseAuto = true; for (const panels of this.outputs.values()) for (const { body } of panels) body.classList.add('stale'); } }
-    finally { this.busy = false; customExecuting = false; if (this.preview) { $('#custom-json').readOnly = false; for (const id of ['custom-name', 'custom-icon', 'custom-save', 'custom-preview', 'custom-use-template']) $(`#${id}`).disabled = false; } if (!this.disposed) { for (const control of this.form.querySelectorAll('input, textarea, select, button')) control.disabled = false; this.schedule(); } }
+    finally { this.busy = false; customExecuting = false; if (this.preview) customLockBuilder(false); if (!this.disposed) { this.setControlsDisabled(false); this.schedule(); } }
   }
   async readSources(sources, sequence) {
     for (const source of sources) {

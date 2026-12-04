@@ -6,14 +6,15 @@
 //! failure means the session shell is gone (logout, reboot, replaced), so GUI
 //! mode is left with a notice and the console stream resumes; a *fatal* or
 //! *link* failure disconnects.
+mod codec;
 mod link;
 mod proto;
 
 use super::*;
+pub use codec::{DigestTool, posix_cksum};
 #[cfg(unix)]
 pub use link::FdLink;
 pub use link::{PortLink, SerialLink, open_device};
-pub use proto::{DigestTool, posix_cksum};
 use proto::{Fail, Proto};
 use std::{
     sync::{
@@ -94,6 +95,9 @@ impl SerialTransport {
             this.events.clone(),
         );
         thread::spawn(move || {
+            // An incomplete UTF-8 sequence at the end of a read, completed
+            // by the next one.
+            let mut pending: Vec<u8> = Vec::new();
             while live.load(Ordering::SeqCst) {
                 if !gui.load(Ordering::SeqCst)
                     && !closing.load(Ordering::SeqCst)
@@ -101,9 +105,13 @@ impl SerialTransport {
                     && !gui.load(Ordering::SeqCst)
                 {
                     match proto.read_raw(Duration::from_millis(50)) {
-                        Ok(bytes) if !bytes.is_empty() => events(TransportEvent::Terminal(
-                            String::from_utf8_lossy(&bytes).into_owned(),
-                        )),
+                        Ok(bytes) if !bytes.is_empty() => {
+                            pending.extend_from_slice(&bytes);
+                            let text = take_utf8(&mut pending);
+                            if !text.is_empty() {
+                                events(TransportEvent::Terminal(text));
+                            }
+                        }
                         Ok(_) => {}
                         Err(e) => {
                             if live.swap(false, Ordering::SeqCst) {
@@ -129,6 +137,14 @@ impl SerialTransport {
     /// `gui_mode(true)` and `gui_mode(false)` or a console fallback).
     pub fn gui_active(&self) -> bool {
         self.connected() && self.gui.load(Ordering::SeqCst)
+    }
+
+    fn ensure_connected(&self) -> Result<()> {
+        if self.connected() {
+            Ok(())
+        } else {
+            Err("Serial 已中斷".into())
+        }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Proto>> {
@@ -181,9 +197,7 @@ impl Transport for SerialTransport {
     /// directory and resume the console event stream. Waits for an operation
     /// in flight to finish first. GUI mode can be entered again afterwards.
     fn gui_mode(&self, value: bool) -> Result<()> {
-        if !self.connected() {
-            return Err("Serial 已中斷".into());
-        }
+        self.ensure_connected()?;
         if value {
             self.gui.store(true, Ordering::SeqCst);
             let mut proto = self.lock()?;
@@ -204,9 +218,7 @@ impl Transport for SerialTransport {
         }
     }
     fn exec(&self, command: &str, options: ExecOptions) -> Result<CommandOutput> {
-        if !self.connected() {
-            return Err("Serial 已中斷".into());
-        }
+        self.ensure_connected()?;
         let mut proto = self.lock()?;
         if !self.gui.load(Ordering::SeqCst) || !proto.is_ready() {
             return Err("請先登入並啟用 Serial GUI 模式".into());
@@ -216,15 +228,10 @@ impl Transport for SerialTransport {
         result.map_err(|e| self.fail(e))
     }
     fn terminal_open(&self) -> Result<()> {
-        if !self.connected() {
-            return Err("Serial 已中斷".into());
-        }
-        Ok(())
+        self.ensure_connected()
     }
     fn terminal_write(&self, value: &str) -> Result<()> {
-        if !self.connected() {
-            return Err("Serial 已中斷".into());
-        }
+        self.ensure_connected()?;
         if self.gui.load(Ordering::SeqCst) {
             return Err(E_GUI_ACTIVE.into());
         }
@@ -278,8 +285,57 @@ impl Transport for SerialTransport {
     }
 }
 
+/// Decodes the complete part of `buffer` as UTF-8 and leaves an incomplete
+/// sequence at its end in `buffer` for the next read (as the SSH terminal
+/// does). Invalid bytes become U+FFFD.
+fn take_utf8(buffer: &mut Vec<u8>) -> String {
+    let mut text = String::new();
+    loop {
+        match std::str::from_utf8(buffer) {
+            Ok(valid) => {
+                text.push_str(valid);
+                buffer.clear();
+                return text;
+            }
+            Err(error) => {
+                let good = error.valid_up_to();
+                text.push_str(&String::from_utf8_lossy(&buffer[..good]));
+                match error.error_len() {
+                    Some(bad) => {
+                        text.push('\u{FFFD}');
+                        buffer.drain(..good + bad);
+                    }
+                    None => {
+                        buffer.drain(..good);
+                        return text;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Drop for SerialTransport {
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_utf8;
+
+    #[test]
+    fn split_characters_wait_for_their_rest() {
+        let mut buffer = b"A\xe4\xb8".to_vec();
+        assert_eq!(take_utf8(&mut buffer), "A");
+        assert_eq!(buffer, b"\xe4\xb8");
+        buffer.extend_from_slice(b"\xadB");
+        assert_eq!(take_utf8(&mut buffer), "中B");
+        assert!(buffer.is_empty());
+        // Invalid bytes are replaced, the rest still decodes.
+        let mut buffer = b"a\xffb\xe4\xb8".to_vec();
+        assert_eq!(take_utf8(&mut buffer), "a\u{FFFD}b");
+        assert_eq!(buffer, b"\xe4\xb8");
     }
 }

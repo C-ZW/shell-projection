@@ -830,8 +830,9 @@ impl Transport for Scripted {
         options: ExecOptions,
     ) -> shell_projection_core::Result<CommandOutput> {
         self.log.lock().unwrap().push(command.to_owned());
+        // The command itself, or the step after its re-tested precondition.
         if let Some(prefix) = *self.fail.lock().unwrap()
-            && command.starts_with(prefix)
+            && (command.starts_with(prefix) || command.contains(&format!("exit 1; }}; {prefix}")))
         {
             return Ok(CommandOutput {
                 stdout: vec![],
@@ -1965,6 +1966,43 @@ fn restoring_only_the_mode_is_recorded_and_undoable() {
     }
 }
 
+/// A mode-only restore whose recording is detached after the restore began
+/// (here: while it reads the target) does not change the mode unrecorded;
+/// like every other restore write, the chmod is refused.
+#[test]
+fn mode_only_restore_stops_when_recording_is_detached_mid_way() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("token");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":path,"directory":false}))
+            .unwrap();
+        let public = f.versions(&path)[1].clone();
+        assert_eq!(public["mode"], "644");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let count = f.versions(&path).len();
+        let quoted = quote(&path);
+        let weak = Arc::downgrade(&d.driver);
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains(&quoted)
+                && let Some(d) = weak.upgrade()
+            {
+                d.write.set_interceptor(None);
+            }
+        }));
+        let results = restore(&f, &d.driver, json!({"version":public["id"]}));
+        *d.hook.lock().unwrap() = None;
+        assert_eq!(results[0]["outcome"], "failed", "{tools:?}: {results:?}");
+        assert_eq!(mode(&path), 0o600, "{tools:?}");
+        assert_eq!(f.versions(&path).len(), count, "{tools:?}");
+    }
+}
+
 /// Installing over an existing file re-tests `expected` in the same device
 /// command as the move, for files.install and for binary restores (R5).
 #[test]
@@ -2413,4 +2451,246 @@ fn set_recorded_mode(f: &Fixture, id: &str, mode: &str) {
     let mut version: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     version["mode"] = json!(mode);
     fs::write(&manifest, serde_json::to_vec(&version).unwrap()).unwrap();
+}
+
+/// A binary restore whose staged copy history cannot check (its `stat`
+/// fails) is refused: the install would otherwise run unrecorded and leave
+/// no undo copy of the content it replaces.
+#[test]
+fn binary_restore_is_refused_when_the_staged_copy_cannot_be_checked() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("blob.bin");
+        let old = vec![0u8, 1, 2, 3, 255];
+        let current = vec![9u8, 0, 9, 0, 9];
+        fs::write(&path, &old).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":path,"directory":false}))
+            .unwrap();
+        let before = f.versions(&path)[1].clone();
+        assert_eq!(before["state"], "present");
+        fs::write(&path, &current).unwrap();
+        *d.reply.lock().unwrap() = Some(Box::new(|command: &str| {
+            (command.contains(".shell-projection-restore-") && command.contains("printf absent"))
+                .then(|| CommandOutput {
+                    stdout: vec![],
+                    stderr: b"injected stat failure".to_vec(),
+                    code: 1,
+                })
+        }));
+        let results = restore(&f, &d.driver, json!({"version":before["id"]}));
+        *d.reply.lock().unwrap() = None;
+        assert_eq!(results[0]["outcome"], "failed", "{tools:?}: {results:?}");
+        assert_eq!(fs::read(&path).unwrap(), current, "{tools:?}");
+        assert!(no_staging_left(&f.root), "{tools:?}");
+    }
+}
+
+/// An existing blob counts as the stored undo copy only when it holds exactly
+/// that content: a damaged blob is rewritten, so the before version of a
+/// restore can be read back.
+#[test]
+fn a_damaged_blob_is_rewritten_before_it_serves_as_the_undo_copy() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("config");
+        fs::write(&path, "precious\n").unwrap();
+        save(&d.driver, &path, "edited\n");
+        let edited = f.versions(&path)[0].clone();
+        assert_eq!(f.content(&edited), "edited\n");
+        let sha = history::sha256(b"precious\n");
+        let blob = f
+            .app
+            .join("history")
+            .join(&f.device)
+            .join("blobs")
+            .join(&sha[..2])
+            .join(&sha);
+        fs::write(&blob, "prec").unwrap();
+        fs::write(&path, "precious\n").unwrap();
+        let results = restore(&f, &d.driver, json!({"version":edited["id"]}));
+        assert_eq!(results[0]["outcome"], "restored", "{tools:?}: {results:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited\n");
+        let undo = f
+            .versions(&path)
+            .into_iter()
+            .find(|v| v["id"] == results[0]["before"])
+            .unwrap_or_else(|| panic!("{tools:?}: no before version: {results:?}"));
+        assert_eq!(f.content(&undo), "precious\n", "{tools:?}");
+    }
+}
+
+/// The directories above a snapshot root keep the kind they had when the
+/// snapshot was taken: a parent of a single-file root that became a symbolic
+/// link is not written through; a parent that was already a link then keeps
+/// working while it points to the same place, and not once it is retargeted.
+#[test]
+fn snapshot_restore_checks_the_directories_above_its_roots() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let dir = f.root.join("d");
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("config.ini");
+        fs::write(&config, "captured\n").unwrap();
+        let real = f.root.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("app.conf"), "captured\n").unwrap();
+        let alias = f.root.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let linked = alias.join("app.conf");
+        let snapshot = f.call(
+            Write,
+            "history.snapshot.create",
+            Some(&d.driver),
+            json!({"roots":[config.to_str().unwrap(), linked.to_str().unwrap()]}),
+        );
+        assert_eq!(snapshot["files"], 2, "{tools:?}: {snapshot}");
+
+        let outside = f.root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("config.ini"), "outside\n").unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        fs::write(real.join("app.conf"), "changed\n").unwrap();
+        let results = restore(&f, &d.driver, json!({"snapshot":snapshot["id"]}));
+        let result = |p: &Path| {
+            results
+                .iter()
+                .find(|r| r["path"] == p.to_str().unwrap())
+                .unwrap_or_else(|| panic!("{tools:?}: {results:?}"))
+                .clone()
+        };
+        assert_eq!(
+            result(&config)["error"]["code"],
+            "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("config.ini")).unwrap(),
+            "outside\n",
+            "{tools:?}"
+        );
+        assert_eq!(
+            result(&linked)["outcome"],
+            "restored",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(real.join("app.conf")).unwrap(),
+            "captured\n"
+        );
+
+        let other = f.root.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("app.conf"), "other\n").unwrap();
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        let results = restore(
+            &f,
+            &d.driver,
+            json!({"snapshot":snapshot["id"],"paths":[linked.to_str().unwrap()]}),
+        );
+        assert_eq!(
+            results[0]["error"]["code"], "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(other.join("app.conf")).unwrap(),
+            "other\n",
+            "{tools:?}"
+        );
+    }
+}
+
+/// `maxBytes` bounds the bytes a snapshot stores, also when files grow
+/// between their `stat` and their read (like /proc files that report size 0).
+#[test]
+fn snapshot_max_bytes_counts_the_bytes_actually_read() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let dir = f.root.join("grow");
+        fs::create_dir(&dir).unwrap();
+        let files: Vec<(String, std::path::PathBuf)> = ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                fs::write(&path, "").unwrap();
+                (quote(path.to_str().unwrap()), path)
+            })
+            .collect();
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains("printf absent") {
+                return;
+            }
+            for (quoted, path) in &files {
+                if command.contains(quoted.as_str()) && fs::metadata(path).unwrap().len() == 0 {
+                    fs::write(path, "x".repeat(60)).unwrap();
+                }
+            }
+        }));
+        let snapshot = f.call(
+            Write,
+            "history.snapshot.create",
+            Some(&d.driver),
+            json!({"roots":[dir.to_str().unwrap()],"maxBytes":100}),
+        );
+        *d.hook.lock().unwrap() = None;
+        assert!(
+            snapshot["totalBytes"].as_u64().unwrap() <= 100,
+            "{tools:?}: {snapshot}"
+        );
+        assert_eq!(snapshot["truncated"], true, "{tools:?}: {snapshot}");
+    }
+}
+
+/// A directory transfer builds its tree inside a staging directory; nothing
+/// at or below it is history, so it cannot evict real undo records.
+#[test]
+fn directory_transfers_record_nothing_inside_the_staging_directory() {
+    use shell_projection_core::file_jobs::{TransferOptions, transfer};
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let tree = f.root.join("in/tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("a.conf"), "a\n").unwrap();
+        fs::write(tree.join("sub/b.conf"), "b\n").unwrap();
+        fs::create_dir(f.root.join("out")).unwrap();
+        transfer(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![tree.to_str().unwrap().to_owned()],
+                directory: f.path("out"),
+                conflict: "rename".into(),
+                cut: false,
+            },
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{tools:?}: {e}"));
+        assert_eq!(
+            fs::read_to_string(f.root.join("out/tree/sub/b.conf")).unwrap(),
+            "b\n"
+        );
+        let files = f.call(Read, "history.files", None, json!({}));
+        let staged: Vec<_> = files["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["path"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/.shell-projection-transfer-")
+            })
+            .collect();
+        assert!(staged.is_empty(), "{tools:?}: {files}");
+    }
 }

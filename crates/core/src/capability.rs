@@ -70,6 +70,11 @@ impl Resolution {
 }
 pub type Strategies = BTreeMap<String, Resolution>;
 
+/// `stat` commands behind a native signature, as probed and as executed.
+pub(crate) const STAT_GNU: &str = "stat -c '%s %Y %Z %i %a %u %g|%y|%z'";
+/// `%Mp` adds the setuid/setgid/sticky digit that `%Lp` leaves out.
+pub(crate) const STAT_BSD: &str = "stat -f '%z %m %c %i %Mp%Lp %u %g|%.9Fm|%.9Fc'";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatFlavor {
     /// GNU coreutils / BusyBox `stat -c`.
@@ -101,7 +106,19 @@ impl Facts {
     pub fn has(&self, tool: &str) -> bool {
         self.tools.iter().any(|t| t == tool)
     }
-    /// Parse the probe lines emitted by [`PROBE_SCRIPT`].
+    /// `ls -lnid` lines carry an inode column.
+    pub(crate) fn ls_with_inode(&self) -> bool {
+        self.ls_inode == Some(true)
+    }
+    /// The `ls` invocation of the `files.stat` fallback.
+    pub(crate) fn ls_command(&self) -> &'static str {
+        if self.ls_with_inode() {
+            "ls -lnid"
+        } else {
+            "ls -lnd"
+        }
+    }
+    /// Parse the probe lines emitted by [`probe_script`].
     pub fn parse(lines: &[&str], serial: bool) -> Self {
         let tools = lines
             .iter()
@@ -172,8 +189,8 @@ pub fn probe_script() -> String {
     format!(
         "for c in {}; do command -v \"$c\" >/dev/null 2>&1 && printf 'tool:%s\\n' \"$c\"; done; \
 if command -v stat >/dev/null 2>&1; then \
-x=$(stat -c '%s %Y %Z %i %a %u %g|%y|%z' / 2>/dev/null) && printf 'stat-gnu:%s\\n' \"$x\"; \
-x=$(stat -f '%z %m %c %i %Mp%Lp %u %g|%.9Fm|%.9Fc' / 2>/dev/null) && printf 'stat-bsd:%s\\n' \"$x\"; fi; \
+x=$({STAT_GNU} / 2>/dev/null) && printf 'stat-gnu:%s\\n' \"$x\"; \
+x=$({STAT_BSD} / 2>/dev/null) && printf 'stat-bsd:%s\\n' \"$x\"; fi; \
 x=$(LC_ALL=C command ls -lnid / 2>/dev/null) && printf 'ls-i:%s\\n' \"$x\"; \
 x=$(LC_ALL=C command ls -lnd / 2>/dev/null) && printf 'ls:%s\\n' \"$x\"; \
 if command -v date >/dev/null 2>&1; then x=$(date -r / +%s 2>/dev/null) && printf 'date-r:%s\\n' \"$x\"; fi; \
@@ -326,6 +343,27 @@ fn depends(
         reason: base.reason.clone(),
     })
 }
+/// What the text save (`ShellTarget::save`) runs on the device regardless of
+/// how permissions are kept: the version read (`files.read`), `cat`, `wc`, `mv`
+/// and `rm` (staging, size check, publish, cleanup), and a stat-based
+/// signature re-test when the device cannot hash content itself. Discovery
+/// must require exactly this, or `files.write` is advertised on a device whose
+/// save then refuses.
+fn save_base(f: &Facts, s: &Strategies) -> Option<()> {
+    save_base_missing(f, s).is_none().then_some(())
+}
+fn save_base_missing(f: &Facts, s: &Strategies) -> Option<String> {
+    if !s["files.read"].supported() {
+        return Some(s["files.read"].reason.clone().unwrap_or_default());
+    }
+    if let Some(message) = missing_tool(f, &["cat", "wc", "mv", "rm"]) {
+        return Some(message);
+    }
+    if !f.has("sha256sum") && !s["files.stat"].supported() {
+        return Some(missing_or("files.stat", s, f, &[]));
+    }
+    None
+}
 fn missing_or(on: &str, s: &Strategies, f: &Facts, tools: &[&str]) -> String {
     missing_tool(f, tools).unwrap_or_else(|| {
         s.get(on)
@@ -374,7 +412,7 @@ pub const RULES: &[Rule] = &[
             |f, s| {
                 let inode = f.ls_inode?;
                 let hash = &s["content.hash"];
-                let mut via = vec![if inode { "ls -lnid" } else { "ls -lnd" }];
+                let mut via = vec![f.ls_command()];
                 let mut precision = Vec::new();
                 precision.push(if f.date_r {
                     "mtime-seconds".to_string()
@@ -529,18 +567,16 @@ pub const RULES: &[Rule] = &[
         key: "files.write",
         candidates: &[
             |f, s| {
-                s["files.read"]
-                    .supported()
-                    .then(|| needs(f, &["cp"], "cp"))
-                    .flatten()
-                    .map(|r| Resolution {
-                        via: "cp -p".into(),
-                        ..r
-                    })
+                save_base(f, s)?;
+                needs(f, &["cp"], "cp").map(|r| Resolution {
+                    via: "cp -p".into(),
+                    ..r
+                })
             },
             |f, s| {
+                save_base(f, s)?;
                 let r = depends("files.chmod", s, f, &[], "chmod")?;
-                s["files.read"].supported().then(|| Resolution {
+                Some(Resolution {
                     strategy: Strategy::ShellFallback,
                     via: format!("chmod (mode only) + {}", s["files.stat"].via),
                     precision: vec!["owner-not-preserved".into(), "times-not-preserved".into()],
@@ -549,7 +585,9 @@ pub const RULES: &[Rule] = &[
                 })
             },
         ],
-        missing: |_, _| "缺少 cp，且無法以 chmod 保留檔案權限".into(),
+        missing: |f, s| {
+            save_base_missing(f, s).unwrap_or_else(|| "缺少 cp，且無法以 chmod 保留檔案權限".into())
+        },
     },
     Rule {
         key: "files.create",

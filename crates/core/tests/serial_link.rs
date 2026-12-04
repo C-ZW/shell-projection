@@ -30,6 +30,90 @@ use std::{
 
 type WriteHook = (fn(&[u8]) -> bool, Box<dyn FnOnce() + Send>);
 
+/// Frame start and end markers of the serial protocol.
+const RS: u8 = 0x1e;
+const US: u8 = 0x1f;
+/// What the transport types to check that the target still reads.
+const PING: &[u8] = b"\r";
+/// The test shell (macOS `/bin/sh`, bash 3.2, with job control as on a
+/// console) prints `sh: child setpgid (<pid> to <pid>): Operation not
+/// permitted` when a child it starts exits before the shell has set the
+/// child's process group. Whether it does depends on scheduling, and the
+/// message lands wherever the shell's output is, a frame included, which
+/// damages that frame (see `TestLink::setpgid`).
+const SETPGID: &[u8] = b"child setpgid (";
+/// The whole start of that message.
+const SETPGID_LINE: &[u8] = b"sh: child setpgid (";
+/// An injected noise line (a kernel message and a terminal query).
+const NOISE: &[u8] = b"\r\n[  42.123456] usb 1-1: noise line between frames\r\n\x1b[6n";
+
+/// Positions inside and after a checksum of uploaded content (see
+/// `Faults::hit_number`): `(a, NUMBER)` is the number, `(a, NUMBER + 1)`
+/// the byte after it, and so on.
+const NUMBER: u64 = 1 << 40;
+/// The most digits such a checksum has (`cksum` prints a 32-bit value).
+const NUMBER_DIGITS: u64 = 10;
+/// What precedes the checksum the host compares with an upload's.
+const NUMBER_AFTER: &[u8] = b"[ $1 = ";
+
+/// Where a byte sits, for the fault plan. A fault decision depends on the
+/// seed, the stream, the position `(a, b)` in it and the kind of fault, and
+/// on nothing else (see `Faults::draw`): no generator state is consumed, so
+/// a byte's decision does not depend on what came before it. Positions are
+/// counted on the bytes before any fault, in units that stay the same
+/// whenever the target sends the same frames and the host the same lines,
+/// however the rest of the traffic is timed.
+///
+/// One value in those frames and lines is not the same in every run: the
+/// checksum of an uploaded piece of script, which contains the transport's
+/// random session id. The target reports it in `A` and `F` frames (the last
+/// field) and the host compares it in a line (after `NUMBER_AFTER`). It has
+/// 10 digits in most runs and fewer in some, so it is one position,
+/// `NUMBER`, and the bytes after it count from there (see
+/// `Faults::hit_number`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stream {
+    /// Host bytes other than pings: (line number, offset in the line). A
+    /// line ends with CR.
+    Line,
+    /// A lone CR typed at the start of a line (`PING`): (ping number, 0).
+    /// The transport pings after 500 ms of silence, so how many pings there
+    /// are depends on timing; they get their own numbers so that the line
+    /// positions do not.
+    Ping,
+    /// Target bytes from a start marker through its end marker: (frame
+    /// number, offset in the frame).
+    Frame,
+    /// Other target bytes (prompts, echo, continuation prompts, answers to
+    /// pings, a stray end marker): (frames started before, offset since the
+    /// last frame). Their order and number depend on timing: the shell's
+    /// echo and its continuation prompt arrive in either order, and every
+    /// ping adds an answer.
+    Chatter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Drop,
+    Corrupt,
+    Noise,
+    /// Which bit a corruption flips (a draw, not a fault).
+    Bit,
+}
+
+/// What the replay check compares (see `serial_fault_seed_replays_the_same_faults`).
+#[derive(Clone, Debug, Default)]
+struct FaultTrace {
+    /// Every injected fault: stream, position, kind.
+    faults: Vec<(Stream, u64, u64, Kind)>,
+    /// Kind and tag of every frame the target sent (the transport's random
+    /// session id masked, see `mask_header_id`).
+    headers: Vec<Vec<u8>>,
+    /// Frames started and lines completed at the first event whose effect on
+    /// the transport depends on timing (see `Faults::leak`).
+    leak: Option<(u64, u64)>,
+}
+
 #[derive(Default)]
 struct Faults {
     /// Simulated line rate in baud (10 bits per byte); 0 = unthrottled.
@@ -51,27 +135,53 @@ struct Faults {
     mangle_count: AtomicU32,
     /// Resync probe lines and interrupts (Ctrl-C, Ctrl-U) written by the host.
     probes: AtomicU32,
+    /// Every byte the host wrote (pings, console input and protocol lines).
+    tx_bytes: AtomicU64,
     /// One-shot hook: runs before the first host write that `matches`.
     on_write: Mutex<Option<WriteHook>>,
     injected: AtomicU64,
-    /// Independent generators for host-to-target faults, target-to-host
-    /// faults and test data, so that one stream's fault positions do not
-    /// depend on how the other stream's bytes happened to interleave.
-    tx_rng: Mutex<u64>,
-    rx_rng: Mutex<u64>,
+    seed: u64,
+    /// Derived from the seed; keys every fault decision (see `draw`).
+    key: u64,
+    /// Test data (payloads, tokens), a stream of its own.
     data_rng: Mutex<u64>,
+    /// For seeded fault-injection runs: a fault that hits a random name has
+    /// the same effect in every run of the seed. A flipped bit of a random
+    /// letter would make a different character each run (a letter in one, a
+    /// shell operator in another). The rig's directory gets a name derived
+    /// from the seed. The transport's session id (8 random lowercase
+    /// letters in every tag, staging name and here-document delimiter, also
+    /// inside uploads, where the rig cannot replace it) is kept, and a
+    /// corruption of one of its letters flips a bit that makes the same
+    /// class of character whatever the letter was: bit 5 (another letter)
+    /// on the way to the target, bit 5 or bit 7 (a byte that is not ASCII)
+    /// in a frame (tag or staging path) on the way back.
+    pinned: bool,
+    trace: Mutex<FaultTrace>,
+    /// Keep the raw log of a passing rig too (its temporary file is then
+    /// left in `kept_log` for the test to remove or report).
+    keep_log: AtomicBool,
+    kept_log: Mutex<Option<PathBuf>>,
 }
 
-/// Environment variable that replays a fault-injection run: every test
-/// prints the seed it uses at start (`fault seed: 0x...`).
+/// Environment variable that sets the seed of a fault-injection run: every
+/// test prints the seed it uses at start (`fault seed: 0x...`). What a seed
+/// reproduces is described in docs/testing.md.
 const SEED_VAR: &str = "SP_FAULT_SEED";
 
+/// SplitMix64 step: advances `x` and returns the next output.
 fn splitmix(x: &mut u64) -> u64 {
     *x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *x;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+/// Stateless hash of `x` (one SplitMix64 output).
+fn mix(x: u64) -> u64 {
+    let mut s = x;
+    splitmix(&mut s)
 }
 
 fn xorshift(state: &Mutex<u64>) -> u64 {
@@ -82,50 +192,455 @@ fn xorshift(state: &Mutex<u64>) -> u64 {
     *s
 }
 
+fn seed_from_env() -> u64 {
+    match std::env::var(SEED_VAR) {
+        Ok(text) => {
+            let text = text.trim();
+            match text.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => text.parse(),
+            }
+            .unwrap_or_else(|_| panic!("{SEED_VAR}={text} is not a number"))
+        }
+        Err(_) => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64,
+    }
+}
+
 impl Faults {
     /// Seeded from `SP_FAULT_SEED` (decimal or `0x` hex) if set, else from
-    /// the clock. The seed is printed so a failure can be replayed.
+    /// the clock. The seed is printed.
     fn new() -> Arc<Self> {
-        let seed = match std::env::var(SEED_VAR) {
-            Ok(text) => {
-                let text = text.trim();
-                match text.strip_prefix("0x") {
-                    Some(hex) => u64::from_str_radix(hex, 16),
-                    None => text.parse(),
-                }
-                .unwrap_or_else(|_| panic!("{SEED_VAR}={text} is not a number"))
-            }
-            Err(_) => std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos() as u64,
-        };
+        Self::with_seed(seed_from_env(), false)
+    }
+    /// For seeded fault-injection runs: like `new`, with `pinned` names.
+    fn new_pinned() -> Arc<Self> {
+        Self::with_seed(seed_from_env(), true)
+    }
+    fn with_seed(seed: u64, pinned: bool) -> Arc<Self> {
         eprintln!(
             "fault seed: {seed:#x} (replay with {SEED_VAR}={seed:#x}; thread {:?})",
             std::thread::current().name().unwrap_or("?")
         );
-        let f = Self::default();
         let mut mix = seed;
-        for slot in [&f.tx_rng, &f.rx_rng, &f.data_rng] {
-            // xorshift must not start at zero.
-            *slot.lock().unwrap() = splitmix(&mut mix) | 1;
-        }
-        Arc::new(f)
+        let key = splitmix(&mut mix);
+        // xorshift must not start at zero.
+        let data = splitmix(&mut mix) | 1;
+        Arc::new(Self {
+            seed,
+            key,
+            data_rng: Mutex::new(data),
+            pinned,
+            ..Self::default()
+        })
     }
     /// Test data (payloads, tokens).
     fn rand(&self) -> u64 {
         xorshift(&self.data_rng)
     }
-    fn hit_with(state: &Mutex<u64>, ppm: &AtomicU32) -> bool {
+    /// The draw for `kind` at position `(a, b)` of `stream`: a function of
+    /// these and the seed only.
+    fn draw(&self, stream: Stream, a: u64, b: u64, kind: Kind) -> u64 {
+        let h = mix(self.key ^ ((stream as u64) << 8 | kind as u64));
+        mix(mix(h ^ a) ^ b)
+    }
+    fn hit(&self, stream: Stream, a: u64, b: u64, kind: Kind, ppm: &AtomicU32) -> bool {
         let p = ppm.load(Ordering::Relaxed);
-        p > 0 && xorshift(state) % 1_000_000 < p as u64
+        p > 0 && self.draw(stream, a, b, kind) % 1_000_000 < p as u64
     }
-    fn hit_tx(&self, ppm: &AtomicU32) -> bool {
-        Self::hit_with(&self.tx_rng, ppm)
+    /// A checksum whose length differs between runs (see `Stream`), at
+    /// `(stream, a, NUMBER)`: whether `kind` hits it, and which of its `len`
+    /// digits. One decision for the whole number, at the rate of its longest
+    /// form (`NUMBER_DIGITS` bytes), so that it is hit in the same runs
+    /// whatever its length, and at least as often as byte by byte.
+    fn hit_number(
+        &self,
+        stream: Stream,
+        a: u64,
+        len: usize,
+        kind: Kind,
+        ppm: &AtomicU32,
+    ) -> Option<usize> {
+        let p = ppm.load(Ordering::Relaxed) as u64 * NUMBER_DIGITS;
+        (len > 0 && p > 0 && self.draw(stream, a, NUMBER, kind) % 1_000_000 < p)
+            .then(|| (self.draw(stream, a, NUMBER + 1, kind) % len as u64) as usize)
     }
-    fn hit_rx(&self, ppm: &AtomicU32) -> bool {
-        Self::hit_with(&self.rx_rng, ppm)
+    /// `len` characters from `alphabet` for the name `salt`.
+    fn name(&self, salt: &[u8], len: usize, alphabet: &[u8]) -> Vec<u8> {
+        let base = salt
+            .iter()
+            .fold(mix(self.key ^ 0x6e61_6d65), |h, b| mix(h ^ *b as u64));
+        (0..len as u64)
+            .map(|i| alphabet[(mix(base ^ i) % alphabet.len() as u64) as usize])
+            .collect()
     }
+    /// The rig's directory: with `pinned`, its name is derived from the
+    /// seed and the test (several tests run with one seed at a time).
+    fn tempdir(&self) -> tempfile::TempDir {
+        if !self.pinned {
+            return tempfile::tempdir().unwrap();
+        }
+        let test = std::thread::current().name().unwrap_or("rig").to_string();
+        let name = format!(
+            ".tmp{}",
+            String::from_utf8(self.name(
+                test.as_bytes(),
+                6,
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+            ))
+            .unwrap()
+        );
+        tempfile::Builder::new()
+            .prefix(&name)
+            .rand_bytes(0)
+            .tempdir()
+            .unwrap_or_else(|e| {
+                eprintln!("pinned directory {name}: {e}; using a random name, so this run is not a replay of the seed");
+                tempfile::tempdir().unwrap()
+            })
+    }
+    fn record(&self, stream: Stream, a: u64, b: u64, kind: Kind) {
+        self.injected.fetch_add(1, Ordering::Relaxed);
+        self.trace.lock().unwrap().faults.push((stream, a, b, kind));
+    }
+    /// An event whose effect on the transport depends on timing, so that
+    /// from here on two runs of a seed may differ:
+    /// - a fault that hit a ping (how many there are depends on timing);
+    /// - a fault that hit a stray end marker or turned a byte into a marker
+    ///   outside a well-formed frame (where it lands depends on the order of
+    ///   the chatter around it); the transport counts a stray marker as a
+    ///   damaged frame and may retry at once. Recorded conservatively: a
+    ///   marker made inside a frame counts too;
+    /// - the test shell's own `child setpgid (...): Operation not permitted`
+    ///   where it can change what the transport does (see
+    ///   `TestLink::setpgid`).
+    fn leak(&self, frames: u64, lines: u64) {
+        self.trace
+            .lock()
+            .unwrap()
+            .leak
+            .get_or_insert((frames, lines));
+    }
+}
+
+/// Raw byte log of one test link: every byte the target received (after
+/// injected faults) and sent (before them), with timestamps, and every
+/// injected fault (lines starting with `!`). It is always written: to
+/// `SP_SERIAL_RAWLOG=<dir>` if set (kept), else to a temporary file that
+/// `Rig::drop` removes when the test passes and keeps, printing where it is
+/// and its last lines, when it fails.
+struct RawLog {
+    out: io::BufWriter<fs::File>,
+    temp: Option<tempfile::NamedTempFile>,
+    path: PathBuf,
+    start: Instant,
+    /// Bytes written, and how many there were when the test failed.
+    written: usize,
+    failed_at: Option<usize>,
+}
+impl RawLog {
+    fn new() -> Self {
+        let test = std::thread::current()
+            .name()
+            .unwrap_or("rig")
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let start = Instant::now();
+        if let Some(dir) = std::env::var_os("SP_SERIAL_RAWLOG") {
+            // One file per link, also when a test builds several.
+            for n in 1.. {
+                let suffix = if n == 1 {
+                    String::new()
+                } else {
+                    format!("-{n}")
+                };
+                let path =
+                    Path::new(&dir).join(format!("{test}-{}{suffix}.log", std::process::id()));
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(file) => {
+                        return Self {
+                            out: io::BufWriter::new(file),
+                            temp: None,
+                            path,
+                            start,
+                            written: 0,
+                            failed_at: None,
+                        };
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("SP_SERIAL_RAWLOG {}: {e}", path.display()),
+                }
+            }
+        }
+        let temp = tempfile::Builder::new()
+            .prefix(&format!("sp-serial-rawlog-{test}-"))
+            .suffix(".log")
+            .tempfile()
+            .unwrap();
+        Self {
+            out: io::BufWriter::new(temp.as_file().try_clone().unwrap()),
+            path: temp.path().to_path_buf(),
+            temp: Some(temp),
+            start,
+            written: 0,
+            failed_at: None,
+        }
+    }
+    fn line(&mut self, dir: &str, text: &dyn std::fmt::Display) {
+        let line = format!("{:.3} {dir} {text}\n", self.start.elapsed().as_secs_f64());
+        let _ = io::Write::write_all(&mut self.out, line.as_bytes());
+        self.written += line.len();
+    }
+    /// The test failed: what follows is the rig shutting the link down.
+    fn mark_failure(&mut self) {
+        if self.failed_at.is_none() {
+            self.line(
+                "!",
+                &"the test failed here; the rest is the rig closing the link",
+            );
+            self.failed_at = Some(self.written);
+        }
+    }
+    /// End of the rig: remove the temporary log of a passing test (or with
+    /// `keep`, keep it and return its path); for a failing one keep it and
+    /// print where it is, the seed, and the last lines before the failure.
+    fn finish(&mut self, failed: bool, keep: bool, seed: u64) -> Option<PathBuf> {
+        let _ = io::Write::flush(&mut self.out);
+        if !failed {
+            let temp = self.temp.take()?;
+            if keep {
+                return temp.keep().ok().map(|(_, path)| path);
+            }
+            let _ = temp.close();
+            return None;
+        }
+        if let Some(temp) = self.temp.take() {
+            match temp.keep() {
+                Ok((_, path)) => self.path = path,
+                Err(e) => eprintln!("could not keep the raw log: {e}"),
+            }
+        }
+        const LINES: usize = 40;
+        const WIDTH: usize = 240;
+        let data = fs::read(&self.path).unwrap_or_default();
+        let end = self.failed_at.unwrap_or(data.len()).min(data.len());
+        let text = String::from_utf8_lossy(&data[end.saturating_sub(64 * 1024)..end]);
+        let lines: Vec<&str> = text.lines().collect();
+        let tail: Vec<String> = lines[lines.len().saturating_sub(LINES)..]
+            .iter()
+            .map(|l| match l.char_indices().nth(WIDTH) {
+                Some((at, _)) => format!("{}...", &l[..at]),
+                None => l.to_string(),
+            })
+            .collect();
+        eprintln!(
+            "serial raw log of this link kept at {} ({} bytes); fault seed {seed:#x} \
+             (rerun with {SEED_VAR}={seed:#x}; docs/testing.md says what that reproduces); \
+             the last {} lines before the failure (`>` to the target after faults, \
+             `<` from the target before faults, `!` injected faults):\n{}",
+            self.path.display(),
+            data.len(),
+            tail.len(),
+            tail.join("\n")
+        );
+        None
+    }
+}
+
+/// Whether the last bytes in `recent` (the latest in the low byte) are
+/// `pattern` (at most 16 bytes).
+fn recent_ends_with(recent: u128, pattern: &[u8]) -> bool {
+    let bits = pattern.len() as u32 * 8;
+    let want = pattern.iter().fold(0u128, |v, b| v << 8 | *b as u128);
+    let mask = u128::MAX.checked_shr(128 - bits).unwrap_or(0);
+    recent & mask == want
+}
+
+#[test]
+fn rig_recent_bytes_match_patterns() {
+    let feed = |text: &[u8]| text.iter().fold(0u128, |v, b| v << 8 | *b as u128);
+    let shell = feed(b"\x1eDabc1:0:1:sh: child setpgid (");
+    assert!(recent_ends_with(shell, SETPGID));
+    assert!(!recent_ends_with(shell, b"-serial-"));
+    let path = feed(b"/T/.tmpAbc123/.shell-projection-serial-");
+    assert!(recent_ends_with(path, b"-serial-"));
+    assert!(!recent_ends_with(path, SETPGID));
+    assert!(!recent_ends_with(
+        feed(b"child setpgid ("),
+        b"xchild setpgid ("
+    ));
+}
+
+/// Another digit than `digit`, picked by `draw`: a corrupted checksum digit
+/// is still a digit, so the checksum is wrong in the same way whichever
+/// digit was hit.
+fn other_digit(digit: u8, draw: u64) -> u8 {
+    b'0' + ((digit - b'0') as u64 + 1 + draw % 9) as u8 % 10
+}
+
+#[test]
+fn rig_checksum_faults_do_not_depend_on_its_length() {
+    for digit in b'0'..=b'9' {
+        for draw in 0..9 {
+            let v = other_digit(digit, draw);
+            assert!(v.is_ascii_digit() && v != digit);
+        }
+    }
+    let f = Faults::with_seed(1, true);
+    f.rx_drop.store(50_000, Ordering::Relaxed);
+    let mut hits = 0;
+    for frame in 0..200 {
+        let ten = f.hit_number(Stream::Frame, frame, 10, Kind::Drop, &f.rx_drop);
+        for len in 1..10 {
+            let short = f.hit_number(Stream::Frame, frame, len, Kind::Drop, &f.rx_drop);
+            assert_eq!(ten.is_some(), short.is_some());
+            assert!(short.is_none_or(|i| i < len));
+        }
+        hits += usize::from(ten.is_some());
+    }
+    // 10 digits at 5 % each: about half the numbers.
+    assert!((60..140).contains(&hits), "{hits}");
+}
+
+/// The transport's session id in what the host writes (see `Faults::pinned`).
+#[derive(Default)]
+struct SessionId {
+    /// Learned from the transport's first probe line.
+    id: Option<[u8; 8]>,
+    /// A written tail that may be the start of the id, held until the next
+    /// write shows whether it is. The transport writes a line's pieces back
+    /// to back, so this waits microseconds.
+    hold: Vec<u8>,
+    since: Option<Instant>,
+}
+
+/// Which bytes of `buf` are inside an occurrence of `id`, and where the last
+/// occurrence ends (0 for none).
+fn id_bytes(buf: &[u8], id: &[u8; 8]) -> (Vec<bool>, usize) {
+    let mut mask = vec![false; buf.len()];
+    let (mut at, mut end) = (0, 0);
+    while at + 8 <= buf.len() {
+        if buf[at..at + 8] == id[..] {
+            mask[at..at + 8].fill(true);
+            at += 8;
+            end = at;
+        } else {
+            at += 1;
+        }
+    }
+    (mask, end)
+}
+
+/// A frame header (kind and tag) with the transport's session id `id`
+/// masked: each of its letters becomes `*`. The tag is what the host sent,
+/// and a host fault may have damaged the id in it on the way (see
+/// `Faults::pinned`): one letter dropped, or one letter with bit 5 flipped
+/// (the only corruption the rig applies to an id letter towards the
+/// target). Such an id is masked too, with what the fault left: seven `*`
+/// for a dropped letter, `+` at the position of a flipped one. Both runs of
+/// a seed then show the same header when they had the same fault at the
+/// same position, whatever the random letters were, and anything else
+/// about the header still shows.
+fn mask_header_id(h: &[u8], id: &[u8; 8]) -> Vec<u8> {
+    let (mask, end) = id_bytes(h, id);
+    if end > 0 {
+        return h
+            .iter()
+            .zip(mask)
+            .map(|(b, m)| if m { b'*' } else { *b })
+            .collect();
+    }
+    let splice = |at: usize, len: usize, with: Vec<u8>| {
+        let mut out = h[..at].to_vec();
+        out.extend(with);
+        out.extend_from_slice(&h[at + len..]);
+        out
+    };
+    // One letter flipped by bit 5.
+    for at in 0..h.len().saturating_sub(7) {
+        let w = &h[at..at + 8];
+        let differ: Vec<usize> = (0..8).filter(|&j| w[j] != id[j]).collect();
+        if let [j] = differ[..]
+            && w[j] == id[j] ^ 0x20
+        {
+            let mut with = vec![b'*'; 8];
+            with[j] = b'+';
+            return splice(at, 8, with);
+        }
+    }
+    // One letter dropped.
+    for at in 0..h.len().saturating_sub(6) {
+        let w = &h[at..at + 7];
+        if (0..8).any(|k| w[..k] == id[..k] && w[k..] == id[k + 1..]) {
+            return splice(at, 7, vec![b'*'; 7]);
+        }
+    }
+    h.to_vec()
+}
+
+#[test]
+fn rig_masks_the_session_id_in_headers() {
+    let id = b"fwaefcdz";
+    let mask = |h: &[u8]| String::from_utf8(mask_header_id(h, id)).unwrap();
+    assert_eq!(mask(b"Dfwaefcdz253"), "D********253");
+    // A letter dropped on the way to the target, wherever it was.
+    assert_eq!(mask(b"Dfaefcdz253"), "D*******253");
+    assert_eq!(mask(b"Dwaefcdz253"), "D*******253");
+    assert_eq!(mask(b"Dfwaefcd253"), "D*******253");
+    // A letter with bit 5 flipped.
+    assert_eq!(mask(b"DfwaEfcdz253"), "D***+****253");
+    // Anything else is left as it is: another id, a letter replaced by
+    // something other than its bit-5 twin, two letters damaged.
+    assert_eq!(mask(b"Duwtwxvcq253"), "Duwtwxvcq253");
+    assert_eq!(mask(b"Dfwaexcdz253"), "Dfwaexcdz253");
+    assert_eq!(mask(b"DfaEfcdz253"), "DfaEfcdz253");
+    assert_eq!(mask(b"Dfwaef253"), "Dfwaef253");
+    // The rest of the header still counts.
+    assert_eq!(mask(b"Sfwaefcdz253"), "S********253");
+    assert_eq!(mask(b"Dfaefcdz254"), "D*******254");
+}
+
+#[test]
+fn rig_setpgid_message_leaks_only_where_it_can_matter() {
+    let leaks = |pinged: bool, bytes: &[u8]| -> bool {
+        let f = Faults::with_seed(1, true);
+        let (master, _slave) = open_pty();
+        let mut link = test_link(master, f.clone(), Arc::new(Mutex::new(RawLog::new())));
+        link.tx_pinged = pinged;
+        link.rx_filter(bytes);
+        f.trace.lock().unwrap().leak.is_some()
+    };
+    let msg: &[u8] = b"sh: child setpgid (5 to 5): Operation not permitted\r\n";
+    // Between frames after a typed line: output the transport ignores.
+    assert!(!leaks(
+        false,
+        &[b"\x1eKabc1\x1fsh-3.2$ ", msg, b"\x1eDabc2:x\x1f"].concat()
+    ));
+    // While the answer to a ping is awaited.
+    assert!(leaks(true, &[b"\x1eKabc1\x1fsh-3.2$ ", msg].concat()));
+    // Inside a frame.
+    assert!(leaks(false, &[b"\x1eDabc2:", msg, b"\x1f"].concat()));
+    // A frame starting before its line ends.
+    assert!(leaks(
+        false,
+        &[&msg[..30], b"\x1eDabc2:x\x1f", &msg[30..]].concat()
+    ));
+    // Its `sh: ` inside the frame before it.
+    assert!(leaks(false, &[b"\x1eDabc2:sh: \x1f", &msg[4..]].concat()));
+}
+
+/// Length of the longest proper prefix of `id` that `buf` ends with, after
+/// `after`.
+fn id_prefix_at_end(buf: &[u8], id: &[u8; 8], after: usize) -> usize {
+    (1..8)
+        .rev()
+        .find(|k| buf.len() >= after + k && buf.ends_with(&id[..*k]))
+        .unwrap_or(0)
 }
 
 struct TestLink {
@@ -145,86 +660,447 @@ struct TestLink {
     line: Vec<u8>,
     // 1 right after a frame start byte (for `mangle_kind`).
     mangle: u8,
-    /// `SP_SERIAL_RAWLOG=<dir>`: every byte the shell received (after
-    /// injection) and sent (before injection), with timestamps.
-    rawlog: Option<(fs::File, Instant)>,
+    /// Position of the next target byte (see `Stream`): frames started,
+    /// whether inside one, offset in the frame or the chatter after it, and
+    /// the header of the current frame while it is read.
+    rx_frames: u64,
+    in_frame: bool,
+    rx_off: u64,
+    header: Option<Vec<u8>>,
+    /// The last 16 target bytes, and how many of the next ones are a
+    /// session id in a staging path (after `-serial-`, see
+    /// `Faults::pinned`).
+    rx_recent: u128,
+    rx_id_left: u8,
+    /// The last target bytes since a line end or frame marker (at most
+    /// 32), and whether a setpgid message is under way between frames (see
+    /// `setpgid`).
+    rx_segment: Vec<u8>,
+    setpgid_open: bool,
+    /// Whether the host's last write was a ping: the transport is waiting
+    /// for its answer.
+    tx_pinged: bool,
+    /// Kind byte of the current frame, and the digits after a field
+    /// separator in an `A` or `F` frame, held until the next byte shows
+    /// whether they are its checksum (see `Stream`).
+    rx_kind: u8,
+    rx_digits: Vec<(u8, (Stream, u64, u64), bool)>,
+    rx_digits_since: Option<Instant>,
+    /// Position of the next host byte: lines completed, offset in the
+    /// current line, pings typed.
+    tx_lines: u64,
+    tx_off: u64,
+    pings: u64,
+    /// The last 16 host bytes, and the digits of a checksum the host
+    /// compares (after `NUMBER_AFTER`), held until it ends.
+    tx_recent: u128,
+    tx_number: Vec<u8>,
+    tx_number_since: Option<Instant>,
+    sid: SessionId,
+    rawlog: Arc<Mutex<RawLog>>,
 }
 impl TestLink {
     fn log(&mut self, dir: &str, data: &[u8]) {
-        if let Some((file, start)) = self.rawlog.as_mut()
-            && !data.is_empty()
-        {
-            let _ = io::Write::write_all(
-                file,
-                format!(
-                    "{:.3} {dir} {}\n",
-                    start.elapsed().as_secs_f64(),
-                    data.escape_ascii()
-                )
-                .as_bytes(),
-            );
+        if !data.is_empty() {
+            self.rawlog.lock().unwrap().line(dir, &data.escape_ascii());
         }
     }
-    fn rx_filter(&mut self, data: &[u8]) {
-        self.log("<", data);
+    fn fault(&mut self, at: (Stream, u64, u64), kind: Kind, change: String) {
+        let (stream, a, b) = at;
+        self.faults.record(stream, a, b, kind);
+        self.rawlog
+            .lock()
+            .unwrap()
+            .line("!", &format_args!("{kind:?} {stream:?} {a}+{b} {change}"));
+    }
+    /// Learns the transport's session id from its first probe line.
+    fn learn_session_id(&mut self) {
+        const HEAD: &[u8] = br"printf \\036P%s:%s:%s\\037 ";
+        if !self.faults.pinned || self.sid.id.is_some() {
+            return;
+        }
+        let Some(at) = self.line.windows(HEAD.len()).position(|w| w == HEAD) else {
+            return;
+        };
+        let tag = &self.line[at + HEAD.len()..];
+        if tag.len() > 8 && tag[..8].iter().all(u8::is_ascii_lowercase) && tag[8].is_ascii_digit() {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&tag[..8]);
+            self.sid.id = Some(id);
+        }
+    }
+    /// Host bytes other than pings: line faults, the session id's letters
+    /// marked (see `Faults::pinned`). A tail that may be the start of the
+    /// id is held for the next write.
+    fn tx_line(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut bytes = std::mem::take(&mut self.sid.hold);
+        bytes.extend_from_slice(data);
+        let mask = match self.sid.id {
+            Some(id) => {
+                let (mut mask, end) = id_bytes(&bytes, &id);
+                let keep = id_prefix_at_end(&bytes, &id, end);
+                self.sid.hold = bytes.split_off(bytes.len() - keep);
+                mask.truncate(bytes.len());
+                self.sid.since = (keep > 0).then(Instant::now);
+                mask
+            }
+            None => vec![false; bytes.len()],
+        };
+        self.tx_bytes(&bytes, &mask)
+    }
+    fn tx_bytes(&mut self, bytes: &[u8], in_id: &[bool]) -> Vec<u8> {
         let f = self.faults.clone();
+        let mut out = Vec::with_capacity(bytes.len());
+        for (&byte, &in_id) in bytes.iter().zip(in_id) {
+            // A checksum the host compares: held until it ends (see `Stream`).
+            let starts = recent_ends_with(self.tx_recent, NUMBER_AFTER);
+            self.tx_recent = self.tx_recent << 8 | byte as u128;
+            if byte.is_ascii_digit() && (starts || !self.tx_number.is_empty()) {
+                self.tx_number.push(byte);
+                self.tx_number_since.get_or_insert_with(Instant::now);
+                continue;
+            }
+            out.extend(self.tx_number_end());
+            let at = (Stream::Line, self.tx_lines, self.tx_off);
+            self.tx_off += 1;
+            if byte == b'\r' {
+                self.tx_lines += 1;
+                self.tx_off = 0;
+            }
+            if let Some(b) = self.tx_fault(&f, at, byte, in_id) {
+                out.push(b);
+            }
+        }
+        out
+    }
+    /// The held checksum the host compares, with its faults (see
+    /// `Faults::hit_number`); the bytes after it count from `NUMBER + 1`.
+    fn tx_number_end(&mut self) -> Vec<u8> {
+        if self.tx_number.is_empty() {
+            return Vec::new();
+        }
+        let f = self.faults.clone();
+        let digits = std::mem::take(&mut self.tx_number);
+        self.tx_number_since = None;
+        let (s, a, len) = (Stream::Line, self.tx_lines, digits.len());
+        let at = (s, a, NUMBER);
+        let drop = f.hit_number(s, a, len, Kind::Drop, &f.tx_drop);
+        let corrupt = f.hit_number(s, a, len, Kind::Corrupt, &f.tx_corrupt);
+        let mut out = Vec::with_capacity(len);
+        for (i, &d) in digits.iter().enumerate() {
+            if drop == Some(i) {
+                self.fault(
+                    at,
+                    Kind::Drop,
+                    format!("digit {i} of {len}: {:?}", d as char),
+                );
+                continue;
+            }
+            let mut v = d;
+            if corrupt == Some(i) {
+                v = other_digit(d, f.draw(s, a, NUMBER, Kind::Bit));
+                self.fault(
+                    at,
+                    Kind::Corrupt,
+                    format!("digit {i} of {len}: {:?}->{:?}", d as char, v as char),
+                );
+            }
+            out.push(v);
+        }
+        self.tx_off = NUMBER + 1;
+        out
+    }
+    /// Drop or corrupt one host byte at `at`; None if dropped.
+    fn tx_fault(
+        &mut self,
+        f: &Faults,
+        at: (Stream, u64, u64),
+        byte: u8,
+        in_id: bool,
+    ) -> Option<u8> {
+        let (s, a, b) = at;
+        if f.hit(s, a, b, Kind::Drop, &f.tx_drop) {
+            self.fault(at, Kind::Drop, format!("{:?}", byte as char));
+            return None;
+        }
+        let mut v = byte;
+        if f.hit(s, a, b, Kind::Corrupt, &f.tx_corrupt) {
+            let bit = if in_id {
+                5
+            } else {
+                f.draw(s, a, b, Kind::Bit) % 7
+            };
+            v ^= 1 << bit;
+            // Line noise turning into VINTR would legitimately interrupt the
+            // target; that is reported (not silent) but makes runs flaky.
+            // Likewise VEOF (logs the shell out when stty is missing),
+            // VSUSP and VQUIT: real hazards, documented, not recoverable.
+            if matches!(v, 0x03 | 0x04 | 0x1a | 0x1c) {
+                v = byte;
+            }
+            self.fault(
+                at,
+                Kind::Corrupt,
+                format!("{:?}->{:?}", byte as char, v as char),
+            );
+        }
+        Some(v)
+    }
+    /// The test shell's own setpgid message (see `SETPGID`), called for
+    /// every target byte after `rx_recent` took it: a leak (see
+    /// `Faults::leak`) when it can change what the transport does, that is
+    /// when any of it lands in a frame (`in_frame` when it is recognised, the
+    /// `sh: ` before it not in the same stretch of output, or a frame marker
+    /// before its line ends) or while the transport waits for the answer to
+    /// a ping (the answer from which it learns the prompt at takeover
+    /// included). Wholly between frames otherwise, it is output the
+    /// transport ignores, like the shell's echo and prompts.
+    fn setpgid(&mut self, byte: u8) {
+        let f = self.faults.clone();
+        if matches!(byte, RS | US | b'\n') {
+            if self.setpgid_open && byte != b'\n' {
+                f.leak(self.rx_frames, self.tx_lines);
+            }
+            self.setpgid_open = false;
+            self.rx_segment.clear();
+            return;
+        }
+        if self.rx_segment.len() == 32 {
+            self.rx_segment.remove(0);
+        }
+        self.rx_segment.push(byte);
+        if recent_ends_with(self.rx_recent, SETPGID) {
+            if self.in_frame || self.tx_pinged || !self.rx_segment.ends_with(SETPGID_LINE) {
+                f.leak(self.rx_frames, self.tx_lines);
+            } else {
+                self.setpgid_open = true;
+            }
+        }
+    }
+    /// Records the header (kind and tag) of the frame being read, with the
+    /// transport's random session id masked (see `mask_header_id`).
+    fn end_header(&mut self) {
+        let Some(mut h) = self.header.take() else {
+            return;
+        };
+        if let Some(id) = self.sid.id {
+            h = mask_header_id(&h, &id);
+        }
+        self.faults.trace.lock().unwrap().headers.push(h);
+    }
+    fn rx_filter(&mut self, data: &[u8]) {
         for &byte in data {
-            if self.dropping {
-                if byte == 0x1f {
-                    self.dropping = false;
-                }
-                continue;
+            // The position, from the target's bytes before any fault.
+            if byte == RS {
+                self.end_header();
+                self.header = Some(Vec::new());
+                self.rx_frames += 1;
+                self.in_frame = true;
+                self.rx_off = 0;
             }
-            if self.pending_rs {
-                self.pending_rs = false;
-                let counter = match byte {
-                    b'B' => Some(&f.drop_b),
-                    b'S' => Some(&f.drop_s),
-                    _ => None,
-                };
-                if let Some(c) = counter
-                    && c.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-                        .is_ok()
-                {
-                    self.dropping = true;
-                    continue;
-                }
-                self.backlog.push_back(0x1e);
-                self.mangle = 1;
+            let at = if self.in_frame {
+                (Stream::Frame, self.rx_frames - 1, self.rx_off)
+            } else {
+                (Stream::Chatter, self.rx_frames, self.rx_off)
+            };
+            let stray_end = byte == US && !self.in_frame;
+            let after_separator = self.rx_recent & 0xff == b':' as u128;
+            if at.0 == Stream::Frame && at.2 == 1 {
+                self.rx_kind = byte;
             }
-            if byte == 0x1e
-                && (f.drop_b.load(Ordering::SeqCst) > 0 || f.drop_s.load(Ordering::SeqCst) > 0)
+            self.rx_off += 1;
+            // A session id in a staging path: the 8 bytes after `-serial-`.
+            let in_path_id = self.rx_id_left > 0;
+            self.rx_id_left = self.rx_id_left.saturating_sub(1);
+            self.rx_recent = self.rx_recent << 8 | byte as u128;
+            if recent_ends_with(self.rx_recent, b"-serial-") {
+                self.rx_id_left = 8;
+            }
+            self.setpgid(byte);
+            if let Some(h) = self.header.as_mut() {
+                if byte == b':' || byte == US || at.2 >= 24 {
+                    self.end_header();
+                } else if byte != RS {
+                    h.push(byte);
+                }
+            }
+            if byte == US && self.in_frame {
+                self.in_frame = false;
+                self.rx_off = 0;
+            }
+            // Digits after a separator in an `A` or `F` frame: held until
+            // the next byte shows whether they are its checksum (see
+            // `Stream`).
+            if at.0 == Stream::Frame
+                && matches!(self.rx_kind, b'A' | b'F')
+                && byte.is_ascii_digit()
+                && (after_separator || !self.rx_digits.is_empty())
+                && !self.dropping
+                && !self.pending_rs
             {
-                self.pending_rs = true;
+                self.rx_digits.push((byte, at, in_path_id));
+                self.rx_digits_since.get_or_insert_with(Instant::now);
                 continue;
             }
-            if f.hit_rx(&f.rx_noise) {
-                f.injected.fetch_add(1, Ordering::Relaxed);
-                self.backlog
-                    .extend(b"\r\n[  42.123456] usb 1-1: noise line between frames\r\n\x1b[6n");
+            let mut at = at;
+            if !self.rx_digits.is_empty() {
+                if byte == US && at.0 == Stream::Frame {
+                    self.rx_checksum(at.1);
+                    at.2 = NUMBER + 1;
+                } else {
+                    self.rx_digits_flush();
+                }
             }
-            if f.hit_rx(&f.rx_drop) {
-                f.injected.fetch_add(1, Ordering::Relaxed);
+            self.rx_byte(byte, at, stray_end, in_path_id);
+        }
+    }
+    /// Held digits that were not a checksum, each at its own position.
+    fn rx_digits_flush(&mut self) {
+        self.rx_digits_since = None;
+        for (byte, at, in_path_id) in std::mem::take(&mut self.rx_digits) {
+            self.rx_byte(byte, at, false, in_path_id);
+        }
+    }
+    /// The held digits are the checksum of frame `frame`, with its faults
+    /// (see `Faults::hit_number`).
+    fn rx_checksum(&mut self, frame: u64) {
+        let f = self.faults.clone();
+        let digits: Vec<u8> = std::mem::take(&mut self.rx_digits)
+            .into_iter()
+            .map(|(b, _, _)| b)
+            .collect();
+        self.rx_digits_since = None;
+        let (s, a, len) = (Stream::Frame, frame, digits.len());
+        let at = (s, a, NUMBER);
+        let noise = f.hit_number(s, a, len, Kind::Noise, &f.rx_noise);
+        let drop = f.hit_number(s, a, len, Kind::Drop, &f.rx_drop);
+        let corrupt = f.hit_number(s, a, len, Kind::Corrupt, &f.rx_corrupt);
+        for (i, &d) in digits.iter().enumerate() {
+            if noise == Some(i) {
+                self.fault(
+                    at,
+                    Kind::Noise,
+                    format!("noise line before digit {i} of {len}"),
+                );
+                self.backlog.extend(NOISE);
+            }
+            if drop == Some(i) {
+                self.fault(
+                    at,
+                    Kind::Drop,
+                    format!("digit {i} of {len}: {:?}", d as char),
+                );
                 continue;
             }
-            let mut b = byte;
-            if f.hit_rx(&f.rx_corrupt) {
-                f.injected.fetch_add(1, Ordering::Relaxed);
-                b ^= 1 << (xorshift(&f.rx_rng) % 8);
+            let mut v = d;
+            if corrupt == Some(i) {
+                v = other_digit(d, f.draw(s, a, NUMBER, Kind::Bit));
+                self.fault(
+                    at,
+                    Kind::Corrupt,
+                    format!("digit {i} of {len}: {:?}->{:?}", d as char, v as char),
+                );
             }
-            self.backlog.push_back(b);
-            let kind = f.mangle_kind.load(Ordering::SeqCst);
-            if self.mangle == 1
-                && kind != 0
-                && b == kind
-                && f.mangle_count
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            self.backlog.push_back(v);
+        }
+        self.mangle = 0;
+    }
+    /// One target byte at `at`, after the position bookkeeping: the frame
+    /// drops and damage the test asked for, then the planned faults.
+    fn rx_byte(&mut self, byte: u8, at: (Stream, u64, u64), stray_end: bool, in_path_id: bool) {
+        let f = self.faults.clone();
+        let (s, a, b) = at;
+        if self.dropping {
+            if byte == US {
+                self.dropping = false;
+            }
+            return;
+        }
+        if self.pending_rs {
+            self.pending_rs = false;
+            let counter = match byte {
+                b'B' => Some(&f.drop_b),
+                b'S' => Some(&f.drop_s),
+                _ => None,
+            };
+            if let Some(c) = counter
+                && c.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
                     .is_ok()
             {
-                self.backlog.push_back(0x1b);
+                self.dropping = true;
+                return;
             }
-            self.mangle = u8::from(b == 0x1e);
+            self.backlog.push_back(RS);
+            self.mangle = 1;
         }
+        if byte == RS
+            && (f.drop_b.load(Ordering::SeqCst) > 0 || f.drop_s.load(Ordering::SeqCst) > 0)
+        {
+            self.pending_rs = true;
+            return;
+        }
+        if f.hit(s, a, b, Kind::Noise, &f.rx_noise) {
+            self.fault(at, Kind::Noise, "noise line".into());
+            self.backlog.extend(NOISE);
+        }
+        if f.hit(s, a, b, Kind::Drop, &f.rx_drop) {
+            self.fault(at, Kind::Drop, format!("{:?}", byte as char));
+            if stray_end {
+                f.leak(self.rx_frames, self.tx_lines);
+            }
+            return;
+        }
+        let mut v = byte;
+        if f.hit(s, a, b, Kind::Corrupt, &f.rx_corrupt) {
+            let bit = f.draw(s, a, b, Kind::Bit);
+            // A session id letter in a frame: in the tag or in a staging
+            // path (see `Faults::pinned`).
+            let in_id = f.pinned
+                && s == Stream::Frame
+                && byte.is_ascii_lowercase()
+                && ((2..10).contains(&b) || in_path_id);
+            v ^= 1
+                << if in_id {
+                    [5, 7][bit as usize % 2]
+                } else {
+                    bit % 8
+                };
+            self.fault(
+                at,
+                Kind::Corrupt,
+                format!("{:?}->{:?}", byte as char, v as char),
+            );
+            if stray_end || v == RS || v == US {
+                f.leak(self.rx_frames, self.tx_lines);
+            }
+        }
+        self.backlog.push_back(v);
+        let kind = f.mangle_kind.load(Ordering::SeqCst);
+        if self.mangle == 1
+            && kind != 0
+            && v == kind
+            && f.mangle_count
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+        {
+            self.backlog.push_back(0x1b);
+        }
+        self.mangle = u8::from(v == RS);
+    }
+    /// Writes to the target at the simulated line rate.
+    fn transmit(&mut self, out: &[u8]) -> io::Result<()> {
+        self.log(">", out);
+        let baud = self.faults.baud.load(Ordering::Relaxed);
+        if baud == 0 {
+            return self.inner.write_all(out);
+        }
+        for piece in out.chunks(16) {
+            self.inner.write_all(piece)?;
+            std::thread::sleep(Duration::from_micros(
+                piece.len() as u64 * 10_000_000 / baud as u64,
+            ));
+        }
+        Ok(())
     }
 }
 impl SerialLink for TestLink {
@@ -240,7 +1116,33 @@ impl SerialLink for TestLink {
                 Duration::ZERO
             };
             let n = self.inner.read(&mut tmp, wait)?;
+            self.log("<", &tmp[..n]);
             self.rx_filter(&tmp[..n]);
+            // Held digits whose next byte never came (see `Stream`).
+            if self
+                .rx_digits_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                self.rx_digits_flush();
+            }
+            if self
+                .tx_number_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                let out = self.tx_number_end();
+                self.transmit(&out)?;
+            }
+            // A held tail (see `SessionId`) whose write never came.
+            if self
+                .sid
+                .since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                let held = std::mem::take(&mut self.sid.hold);
+                self.sid.since = None;
+                let out = self.tx_bytes(&held, &vec![false; held.len()]);
+                self.transmit(&out)?;
+            }
             let baud = self.faults.baud.load(Ordering::Relaxed);
             let now = Instant::now();
             let allowance = if baud == 0 {
@@ -272,6 +1174,7 @@ impl SerialLink for TestLink {
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let f = self.faults.clone();
+        f.tx_bytes.fetch_add(data.len() as u64, Ordering::SeqCst);
         let start = self.line.len();
         self.line.extend_from_slice(data);
         let line = &self.line[self.line.iter().take_while(|b| **b < 0x20).count()..];
@@ -303,46 +1206,35 @@ impl SerialLink for TestLink {
         {
             self.dropping_tx = true;
         }
+        self.learn_session_id();
         if let Some(end) = self.line.iter().rposition(|b| *b == b'\r') {
             self.line.drain(..=end);
         }
         if self.dropping_tx {
             // The guarded frame ends with ":\r:\r"; drop it whole.
             self.dropping_tx = !data.ends_with(b":\r:\r");
+            self.tx_pinged = false;
             return Ok(());
         }
-        let mut out = Vec::with_capacity(data.len());
-        for &byte in data {
-            if f.hit_tx(&f.tx_drop) {
-                f.injected.fetch_add(1, Ordering::Relaxed);
-                continue;
+        self.tx_pinged = start == 0 && data == PING && self.sid.hold.is_empty();
+        if self.tx_pinged && self.setpgid_open {
+            // The rest of the message may land in the answer (see `setpgid`).
+            f.leak(self.rx_frames, self.tx_lines);
+        }
+        let out = if self.tx_pinged {
+            // A ping (see `Stream::Ping`).
+            let at = (Stream::Ping, self.pings, 0);
+            self.pings += 1;
+            let before = f.injected.load(Ordering::Relaxed);
+            let out: Vec<u8> = self.tx_fault(&f, at, PING[0], false).into_iter().collect();
+            if f.injected.load(Ordering::Relaxed) != before {
+                f.leak(self.rx_frames, self.tx_lines);
             }
-            let mut b = byte;
-            if f.hit_tx(&f.tx_corrupt) {
-                f.injected.fetch_add(1, Ordering::Relaxed);
-                b ^= 1 << (xorshift(&f.tx_rng) % 7);
-                // Line noise turning into VINTR would legitimately interrupt the
-                // target; that is reported (not silent) but makes runs flaky.
-                // Likewise VEOF (logs the shell out when stty is missing),
-                // VSUSP and VQUIT: real hazards, documented, not recoverable.
-                if matches!(b, 0x03 | 0x04 | 0x1a | 0x1c) {
-                    b = byte;
-                }
-            }
-            out.push(b);
-        }
-        self.log(">", &out);
-        let baud = f.baud.load(Ordering::Relaxed);
-        if baud == 0 {
-            return self.inner.write_all(&out);
-        }
-        for piece in out.chunks(16) {
-            self.inner.write_all(piece)?;
-            std::thread::sleep(Duration::from_micros(
-                piece.len() as u64 * 10_000_000 / baud as u64,
-            ));
-        }
-        Ok(())
+            out
+        } else {
+            self.tx_line(data)
+        };
+        self.transmit(&out)
     }
 }
 
@@ -355,10 +1247,35 @@ struct Rig {
     _slave: OwnedFd,
     dir: PathBuf,
     events: Arc<Mutex<Vec<String>>>,
+    /// Dropped after `drop` below has closed the link.
+    rawlog: RawLogGuard,
     _tmp: Option<tempfile::TempDir>,
+}
+/// Finishes a link's raw log (see `RawLog::finish`) when dropped: at the end
+/// of the rig, or while `build` unwinds from a failed takeover.
+struct RawLogGuard(Arc<Mutex<RawLog>>, Arc<Faults>);
+impl Drop for RawLogGuard {
+    fn drop(&mut self) {
+        let f = &self.1;
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner()).finish(
+            std::thread::panicking(),
+            f.keep_log.load(Ordering::SeqCst),
+            f.seed,
+        );
+        if kept.is_some() {
+            *f.kept_log.lock().unwrap_or_else(|e| e.into_inner()) = kept;
+        }
+    }
 }
 impl Drop for Rig {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.rawlog
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_failure();
+        }
         self.transport.disconnect();
         let _ = self.child.kill();
         // Do not wait here: the shell may block in tty close. Reap it in the
@@ -428,6 +1345,10 @@ enum Profile {
     Bare,
     /// OpenWrt-like, and `head` exists but rejects `-c` (some BusyBox builds).
     HeadWithoutC,
+    /// Bare, and no `cat` either (`dd` is there): the transport accepts it.
+    NoCat,
+    /// Bare, and no `wc` either: stream lengths are unknown to the host.
+    NoWc,
 }
 impl Profile {
     fn hidden(self) -> &'static [&'static str] {
@@ -442,6 +1363,24 @@ impl Profile {
                 "sha256sum",
                 "hexdump",
                 "shasum",
+            ],
+            Profile::NoCat => &[
+                "base64",
+                "cksum",
+                "md5sum",
+                "sha256sum",
+                "hexdump",
+                "shasum",
+                "cat",
+            ],
+            Profile::NoWc => &[
+                "base64",
+                "cksum",
+                "md5sum",
+                "sha256sum",
+                "hexdump",
+                "shasum",
+                "wc",
             ],
         }
     }
@@ -546,7 +1485,7 @@ fn spawn_on(slave: &OwnedFd, dir: &Path, tmpdir: &Path, profile: Profile) -> Chi
     command.spawn().unwrap()
 }
 
-fn test_link(master: OwnedFd, faults: Arc<Faults>) -> TestLink {
+fn test_link(master: OwnedFd, faults: Arc<Faults>, rawlog: Arc<Mutex<RawLog>>) -> TestLink {
     TestLink {
         inner: FdLink::from_fd(master).unwrap(),
         faults,
@@ -558,14 +1497,26 @@ fn test_link(master: OwnedFd, faults: Arc<Faults>) -> TestLink {
         dropping_tx: false,
         line: Vec::new(),
         mangle: 0,
-        rawlog: std::env::var_os("SP_SERIAL_RAWLOG").map(|dir| {
-            let name = std::thread::current()
-                .name()
-                .unwrap_or("rig")
-                .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
-            let path = Path::new(&dir).join(format!("{name}-{}.log", std::process::id()));
-            (fs::File::create(path).unwrap(), Instant::now())
-        }),
+        rx_frames: 0,
+        in_frame: false,
+        rx_off: 0,
+        header: None,
+        rx_recent: 0,
+        rx_id_left: 0,
+        rx_segment: Vec::new(),
+        setpgid_open: false,
+        tx_pinged: false,
+        rx_kind: 0,
+        rx_digits: Vec::new(),
+        rx_digits_since: None,
+        tx_lines: 0,
+        tx_off: 0,
+        pings: 0,
+        tx_recent: 0,
+        tx_number: Vec::new(),
+        tx_number_since: None,
+        sid: SessionId::default(),
+        rawlog,
     }
 }
 
@@ -611,10 +1562,14 @@ impl Default for Opts {
 }
 
 fn build(opts: Opts) -> Rig {
+    // Not `unwrap_or_default`: only `Faults::new` seeds the fault streams
+    // and prints the seed.
+    #[allow(clippy::unwrap_or_default)]
+    let faults = opts.faults.unwrap_or_else(Faults::new);
     let (tmp, dir) = match opts.dir {
         Some(dir) => (None, dir),
         None => {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = faults.tempdir();
             let dir = fs::canonicalize(tmp.path()).unwrap();
             (Some(tmp), dir)
         }
@@ -623,10 +1578,6 @@ fn build(opts: Opts) -> Rig {
     let profile = opts.profile;
     let (master, slave) = open_pty();
     let child = spawn_on(&slave, &dir, &tmpdir, profile);
-    // Not `unwrap_or_default`: only `Faults::new` seeds the fault streams
-    // and prints the seed.
-    #[allow(clippy::unwrap_or_default)]
-    let faults = opts.faults.unwrap_or_else(Faults::new);
     faults.baud.store(opts.baud, Ordering::SeqCst);
     let config = SerialConfig {
         baud: if opts.baud == 0 { 115200 } else { opts.baud },
@@ -643,9 +1594,14 @@ fn build(opts: Opts) -> Rig {
             })
         })
     };
+    let rawlog = RawLogGuard(Arc::new(Mutex::new(RawLog::new())), faults.clone());
     let transport = Arc::new(
-        SerialTransport::with_link(Box::new(test_link(master, faults.clone())), config, sink)
-            .unwrap(),
+        SerialTransport::with_link(
+            Box::new(test_link(master, faults.clone(), rawlog.0.clone())),
+            config,
+            sink,
+        )
+        .unwrap(),
     );
     if opts.takeover {
         // Let the shell print its first prompt.
@@ -670,6 +1626,7 @@ fn build(opts: Opts) -> Rig {
         _slave: slave,
         dir,
         events,
+        rawlog,
         _tmp: tmp,
     }
 }
@@ -1064,27 +2021,123 @@ fn serial_faults_bare_toolset_rounds_6_to_7() {
     faults_case(Profile::Bare, 6..8);
 }
 
-fn faults_case(profile: Profile, rounds: std::ops::Range<usize>) {
-    let faults = Faults::new();
-    // The same rates for every profile, including the one without any
-    // checksum tool (long hex replies, read twice).
-    let (rate, noise) = (100, 150);
-    faults.rx_noise.store(noise, Ordering::SeqCst);
-    // 1.5 s latency: the suite runs many shells in parallel, and a loaded
-    // machine must not turn slow replies into consecutive timeouts.
-    let r = rig_with(profile, 0, Duration::from_millis(1500), faults.clone());
-    let d = &r.driver;
-    for (level, slot) in [
-        (rate, &faults.tx_corrupt),
-        (rate, &faults.tx_drop),
-        (rate, &faults.rx_corrupt),
-        (rate, &faults.rx_drop),
+/// Fault rates of the seeded fault-injection runs, in parts per million
+/// bytes: (drop and corruption each way, noise lines). The same for every
+/// profile, including the one without any checksum tool (long hex replies,
+/// read twice).
+const FAULT_RATE: u32 = 100;
+const NOISE_RATE: u32 = 150;
+
+/// A rig for a seeded fault-injection run. Noise is on from the start
+/// (takeover included); drops and corruption once the session is up.
+fn fault_rig(profile: Profile, latency: Duration, faults: &Arc<Faults>) -> Rig {
+    faults.rx_noise.store(NOISE_RATE, Ordering::SeqCst);
+    let r = rig_with(profile, 0, latency, faults.clone());
+    for slot in [
+        &faults.tx_corrupt,
+        &faults.tx_drop,
+        &faults.rx_corrupt,
+        &faults.rx_drop,
     ] {
-        slot.store(level, Ordering::SeqCst);
+        slot.store(FAULT_RATE, Ordering::SeqCst);
     }
+    fs::write(r.dir.join("edit.txt"), "initial\n").unwrap();
+    r
+}
+
+/// One round of operations under faults: an editor save, a binary write and
+/// read-back, a command. Returns (successes, reported failures); a wrong
+/// result reported as success fails the test.
+fn fault_round(r: &Rig, i: usize) -> (usize, usize) {
+    let (d, faults) = (&r.driver, &r.faults);
     let text = r.dir.join("edit.txt");
     let path = text.to_str().unwrap().to_string();
-    fs::write(&text, "initial\n").unwrap();
+    let (mut ok, mut failed) = (0, 0);
+    // Editor save: destination holds exactly the old or the new bytes.
+    let old = fs::read_to_string(&text).unwrap();
+    let new: String = (0..(30 + i * 20))
+        .map(|n| format!("iteration {i} line {n} {}\n", faults.rand()))
+        .collect();
+    let outcome = d
+        .read
+        .invoke(R::Read, json!(path))
+        .and_then(|o| o.json())
+        .and_then(|current| {
+            assert_eq!(current["content"], old, "read returned wrong data");
+            d.write.invoke(
+                W::Save,
+                json!({"path":path,"content":new,"version":current["version"]}),
+            )
+        });
+    let disk = fs::read_to_string(&text).unwrap();
+    match outcome {
+        Ok(v) => {
+            assert_eq!(disk, new, "save reported success with wrong bytes");
+            assert_eq!(v["content"], new);
+            ok += 1;
+        }
+        Err(e) => {
+            assert!(disk == old || disk == new, "partial destination after: {e}");
+            eprintln!("iteration {i} save reported: {e}");
+            failed += 1;
+        }
+    }
+    // Binary write + read-back on a fresh file.
+    let data = random_bytes(faults, 3000 + i * 500);
+    let bin = r.dir.join(format!("bin{i}"));
+    match write_binary(d, bin.to_str().unwrap(), &data) {
+        Ok(()) => {
+            assert_eq!(
+                fs::read(&bin).unwrap(),
+                data,
+                "write reported success with wrong bytes"
+            );
+            ok += 1;
+        }
+        Err(e) => {
+            let disk = fs::read(&bin).unwrap_or_default();
+            assert!(disk.is_empty() || disk == data, "partial binary after: {e}");
+            eprintln!("iteration {i} binary write reported: {e}");
+            failed += 1;
+        }
+    }
+    if bin.exists() {
+        let disk = fs::read(&bin).unwrap();
+        match read_binary(d, bin.to_str().unwrap(), disk.len()) {
+            Ok(back) => {
+                assert_eq!(back, disk, "read reported success with wrong bytes");
+                ok += 1;
+            }
+            Err(e) => {
+                eprintln!("iteration {i} binary read reported: {e}");
+                failed += 1;
+            }
+        }
+    }
+    // Exit status and output stay exact.
+    let token = format!("token-{i}-{}", faults.rand());
+    match d.write.invoke(
+        W::Run,
+        json!({"command":format!("printf %s {token}; exit 7"),"cwd":r.dir}),
+    ) {
+        Ok(v) => {
+            assert_eq!(v["stdout"], token);
+            assert_eq!(v["code"], 7);
+            ok += 1;
+        }
+        Err(e) => {
+            eprintln!("iteration {i} run reported: {e}");
+            failed += 1;
+        }
+    }
+    (ok, failed)
+}
+
+fn faults_case(profile: Profile, rounds: std::ops::Range<usize>) {
+    let faults = Faults::new_pinned();
+    // 1.5 s latency: the suite runs many shells in parallel, and a loaded
+    // machine must not turn slow replies into consecutive timeouts.
+    let r = fault_rig(profile, Duration::from_millis(1500), &faults);
     let (mut ok, mut failed) = (0, 0);
     let started = Instant::now();
     for i in rounds.clone() {
@@ -1097,83 +2150,9 @@ fn faults_case(profile: Profile, rounds: std::ops::Range<usize>) {
             faults.injected.load(Ordering::Relaxed),
             r.transport.recovered_errors()
         );
-        // Editor save: destination holds exactly the old or the new bytes.
-        let old = fs::read_to_string(&text).unwrap();
-        let new: String = (0..(30 + i * 20))
-            .map(|n| format!("iteration {i} line {n} {}\n", faults.rand()))
-            .collect();
-        let outcome = d
-            .read
-            .invoke(R::Read, json!(path))
-            .and_then(|o| o.json())
-            .and_then(|current| {
-                assert_eq!(current["content"], old, "read returned wrong data");
-                d.write.invoke(
-                    W::Save,
-                    json!({"path":path,"content":new,"version":current["version"]}),
-                )
-            });
-        let disk = fs::read_to_string(&text).unwrap();
-        match outcome {
-            Ok(v) => {
-                assert_eq!(disk, new, "save reported success with wrong bytes");
-                assert_eq!(v["content"], new);
-                ok += 1;
-            }
-            Err(e) => {
-                assert!(disk == old || disk == new, "partial destination after: {e}");
-                eprintln!("iteration {i} save reported: {e}");
-                failed += 1;
-            }
-        }
-        // Binary write + read-back on a fresh file.
-        let data = random_bytes(&faults, 3000 + i * 500);
-        let bin = r.dir.join(format!("bin{i}"));
-        match write_binary(d, bin.to_str().unwrap(), &data) {
-            Ok(()) => {
-                assert_eq!(
-                    fs::read(&bin).unwrap(),
-                    data,
-                    "write reported success with wrong bytes"
-                );
-                ok += 1;
-            }
-            Err(e) => {
-                let disk = fs::read(&bin).unwrap_or_default();
-                assert!(disk.is_empty() || disk == data, "partial binary after: {e}");
-                eprintln!("iteration {i} binary write reported: {e}");
-                failed += 1;
-            }
-        }
-        if bin.exists() {
-            let disk = fs::read(&bin).unwrap();
-            match read_binary(d, bin.to_str().unwrap(), disk.len()) {
-                Ok(back) => {
-                    assert_eq!(back, disk, "read reported success with wrong bytes");
-                    ok += 1;
-                }
-                Err(e) => {
-                    eprintln!("iteration {i} binary read reported: {e}");
-                    failed += 1;
-                }
-            }
-        }
-        // Exit status and output stay exact.
-        let token = format!("token-{i}-{}", faults.rand());
-        match d.write.invoke(
-            W::Run,
-            json!({"command":format!("printf %s {token}; exit 7"),"cwd":r.dir}),
-        ) {
-            Ok(v) => {
-                assert_eq!(v["stdout"], token);
-                assert_eq!(v["code"], 7);
-                ok += 1;
-            }
-            Err(e) => {
-                eprintln!("iteration {i} run reported: {e}");
-                failed += 1;
-            }
-        }
+        let (o, f) = fault_round(&r, i);
+        ok += o;
+        failed += f;
     }
     eprintln!(
         "{profile:?} faults: {} injected, {} recovered errors, {ok} ok, {failed} reported failures, connected={}, {:?}",
@@ -1188,6 +2167,111 @@ fn faults_case(profile: Profile, rounds: std::ops::Range<usize>) {
         r.transport.connected(),
         "faults at this rate must be recovered without disconnecting"
     );
+}
+
+/// A seed replays the faults of a run: two runs of one seed, at the rates
+/// of the fault tests, inject the same faults at the same positions of the
+/// same frames and lines, and the target sends the same frames (kind and
+/// tag), up to the first fault whose effect depends on timing
+/// (`Faults::leak`). Noise, the only fault during takeover, never leaks, so
+/// at least the takeover is always compared, unless the test shell's own
+/// setpgid message hits one of its frames or ping answers (see
+/// `TestLink::setpgid`); the test then fails, as nothing showed that the
+/// takeover replays. The rest of the timing
+/// dependence (see docs/testing.md) is not recorded and is kept out of this
+/// run instead: a fixed seed whose run was checked to replay in full, and a
+/// 4 s latency (the fault tests use 1.5 s) so that a slow reply on a busy
+/// machine does not time out.
+#[test]
+fn serial_fault_seed_replays_the_same_faults() {
+    const SEED: u64 = 0x005e_ed0f_fa17;
+    let run = || {
+        let faults = Faults::with_seed(SEED, true);
+        // Kept until the runs are compared.
+        faults.keep_log.store(true, Ordering::SeqCst);
+        let r = fault_rig(Profile::Full, Duration::from_secs(4), &faults);
+        let takeover = faults.trace.lock().unwrap().headers.len();
+        for i in 0..2 {
+            fault_round(&r, i);
+        }
+        let trace = faults.trace.lock().unwrap().clone();
+        assert!(r.transport.connected());
+        let dir = r.dir.clone();
+        drop(r);
+        // The second run uses the same (pinned) directory name.
+        let end = Instant::now() + Duration::from_secs(5);
+        while dir.exists() && Instant::now() < end {
+            let _ = fs::remove_dir_all(&dir);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let log = faults.kept_log.lock().unwrap().take();
+        (trace, takeover, log)
+    };
+    let (first, takeover, log1) = run();
+    let (second, _, log2) = run();
+    // Compare frames before the one in progress at the first leak of either
+    // run, and lines completed before it. Frames still arriving when a run
+    // ended are not compared (the shorter run decides).
+    let leak = |t: &FaultTrace| t.leak.unwrap_or((u64::MAX, u64::MAX));
+    let (a, b) = (leak(&first), leak(&second));
+    let frames = (a.0.min(b.0).saturating_sub(1))
+        .min(first.headers.len() as u64)
+        .min(second.headers.len() as u64);
+    let lines = a.1.min(b.1);
+    let part = |t: &FaultTrace| {
+        let faults: Vec<_> = t
+            .faults
+            .iter()
+            .filter(|(s, a, _, _)| match s {
+                Stream::Frame => *a < frames,
+                Stream::Line => *a < lines,
+                Stream::Ping | Stream::Chatter => false,
+            })
+            .copied()
+            .collect();
+        (t.headers[..frames as usize].to_vec(), faults)
+    };
+    let (one, two) = (part(&first), part(&second));
+    eprintln!(
+        "replay of {SEED:#x}: leaks {:?} / {:?}; compared {frames} frames (takeover {takeover}) and {} lines: {} of {} / {} faults",
+        first.leak,
+        second.leak,
+        if lines == u64::MAX {
+            "all".to_string()
+        } else {
+            lines.to_string()
+        },
+        one.1.len(),
+        first.faults.len(),
+        second.faults.len()
+    );
+    // Where the runs part, with some context.
+    fn first_difference<T: PartialEq + std::fmt::Debug>(x: &[T], y: &[T]) -> Option<String> {
+        let at = (0..x.len().max(y.len())).find(|i| x.get(*i) != y.get(*i))?;
+        let window = |v: &[T]| format!("{:?}", &v[at.saturating_sub(3)..(at + 3).min(v.len())]);
+        Some(format!("at {at}: {} / {}", window(x), window(y)))
+    }
+    let headers = |h: &[Vec<u8>]| -> Vec<String> {
+        h.iter()
+            .map(|h| String::from_utf8_lossy(h).into_owned())
+            .collect()
+    };
+    let failure = if frames < takeover as u64 {
+        Some("the takeover was not compared".to_string())
+    } else if let Some(at) = first_difference(&headers(&one.0), &headers(&two.0)) {
+        Some(format!("the target sent different frames {at}"))
+    } else {
+        first_difference(&one.1, &two.1).map(|at| format!("different faults {at}"))
+    };
+    let logs = [log1, log2];
+    match failure {
+        None => {
+            for log in logs.iter().flatten() {
+                let _ = fs::remove_file(log);
+            }
+        }
+        Some(failure) => panic!("{failure}; raw logs of the two runs kept: {logs:?}"),
+    }
 }
 
 #[test]
@@ -1641,6 +2725,9 @@ fn available(path: &Path) -> u64 {
 }
 
 const E_FULL: &str = "Target 暫存目錄無法寫入（空間不足？）";
+/// The output copy failed after the command ran: the error must say it ran.
+const E_RAN_FULL: &str =
+    "Serial 命令已執行，但輸出無法寫入 Target 暫存目錄（空間不足？），未取回輸出";
 
 #[test]
 fn serial_full_staging_area_is_reported_and_keeps_the_session() {
@@ -1819,6 +2906,61 @@ fn serial_takeover_waits_while_the_device_is_booting() {
     r.transport.gui_mode(true).unwrap();
     let out = r.transport.exec("echo up", ExecOptions::default()).unwrap();
     assert_eq!(out.stdout, b"up\n");
+}
+
+/// A takeover that fails while saving the tty settings (every `stty -g`
+/// reply damaged) leaves no half-ready session behind: the next takeover
+/// runs the whole setup (owner marker with boot id, stale staging cleanup).
+#[test]
+fn serial_failed_tty_save_leaves_the_next_takeover_complete_full_toolset() {
+    failed_tty_save(Profile::Full);
+}
+#[test]
+fn serial_failed_tty_save_leaves_the_next_takeover_complete_bare_toolset() {
+    failed_tty_save(Profile::Bare);
+}
+fn failed_tty_save(profile: Profile) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+    let gone_pid = gone.id();
+    gone.wait().unwrap();
+    let stale = dir.join(".shell-projection-serial-goneaaaa");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("1.o"), "x").unwrap();
+    fs::write(stale.join("o"), format!("{gone_pid} -\n")).unwrap();
+    let r = build(Opts {
+        profile,
+        dir: Some(dir.clone()),
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    r.faults.mangle_kind.store(b'G', Ordering::SeqCst);
+    r.faults.mangle_count.store(1000, Ordering::SeqCst);
+    let error = r.transport.gui_mode(true).unwrap_err();
+    assert_eq!(error, E_RETRY, "{profile:?}");
+    assert!(
+        r.transport.connected() && !r.transport.gui_active(),
+        "{profile:?}"
+    );
+    r.faults.mangle_count.store(0, Ordering::SeqCst);
+    r.transport.gui_mode(true).unwrap();
+    assert!(
+        !stale.exists(),
+        "{profile:?}: stale staging was not cleaned up"
+    );
+    let own: Vec<String> = staging_dirs(&dir);
+    assert_eq!(own.len(), 1, "{profile:?}: {own:?}");
+    let marker = fs::read_to_string(dir.join(&own[0]).join("o")).unwrap();
+    assert_eq!(
+        marker.split_whitespace().count(),
+        2,
+        "{profile:?}: owner marker without boot id: {marker:?}"
+    );
+    let out = r.transport.exec("echo up", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"up\n", "{profile:?}");
 }
 
 #[test]
@@ -2023,7 +3165,8 @@ fn serial_silent_long_commands_keep_gui_mode_head_without_c_flag() {
 /// stdout and stderr are captured to raw files, then copied for transfer. A
 /// staging area with room for the raw capture but not for its copy as well
 /// must not turn into a shorter output with exit code 0: it is reported as
-/// a full staging area, and the session stays usable.
+/// a full staging area, saying that the command ran, and the session stays
+/// usable.
 fn output_copy_on_full_staging(profile: Profile) {
     let disk = SmallDisk::new();
     let r = build(Opts {
@@ -2042,13 +3185,18 @@ fn output_copy_on_full_staging(profile: Profile) {
     // A large stderr after a small stdout (on HFS+, a copy file cannot even
     // be created once the disk is full, so stdout must be the small one to
     // show a truncated copy), then a large stdout.
-    let commands = [format!("echo out; {{ {dd}; }} >&2"), dd.clone()];
+    let ran = r.dir.join("ran");
+    let mark = format!("echo x >> {}", ran.display());
+    let commands = [
+        format!("{mark}; echo out; {{ {dd}; }} >&2"),
+        format!("{mark}; {dd}"),
+    ];
     let filler = disk.fill("output-filler", 256 * 1024);
     eprintln!(
         "{profile:?}: free after fill: {} bytes",
         available(&disk.mount)
     );
-    for command in &commands {
+    for (runs, command) in commands.iter().enumerate() {
         match r.transport.exec(command, ExecOptions::default()) {
             Ok(out) => panic!(
                 "{profile:?}: `{command}` returned {} stdout and {} stderr bytes (of {size}) with exit code {}",
@@ -2056,8 +3204,16 @@ fn output_copy_on_full_staging(profile: Profile) {
                 out.stderr.len(),
                 out.code
             ),
-            Err(error) => assert!(error.starts_with(E_FULL), "{profile:?}: {error}"),
+            Err(error) => assert!(
+                error.starts_with(E_RAN_FULL) && error.contains("KiB"),
+                "{profile:?}: {error}"
+            ),
         }
+        assert_eq!(
+            fs::read_to_string(&ran).unwrap(),
+            "x\n".repeat(runs + 1),
+            "{profile:?}: the command ran exactly once"
+        );
         assert!(r.transport.connected() && r.transport.gui_active());
     }
     let out = r
@@ -2219,4 +3375,407 @@ fn serial_stale_staging_cleanup_never_removes_other_directories() {
     assert_eq!(names.len(), keep.len() + 2, "{names:?}");
     let out = r.transport.exec("echo ok", ExecOptions::default()).unwrap();
     assert_eq!(out.stdout, b"ok\n");
+}
+
+// ---- review findings: run evidence, staging ownership, boot, trace, UTF-8 --
+
+const E_EVIDENCE_LOST: &str =
+    "Serial 命令的執行紀錄在 Target 上遺失，結果未知，未重新執行；已返回主控台模式，請先查證再重試";
+
+/// The one staging directory with an owner marker: the active session's.
+fn active_staging(dir: &Path) -> PathBuf {
+    let active: Vec<PathBuf> = staging_dirs(dir)
+        .into_iter()
+        .map(|n| dir.join(n))
+        .filter(|d| d.join("o").is_file())
+        .collect();
+    assert_eq!(active.len(), 1, "{active:?}");
+    active[0].clone()
+}
+
+/// Deletes every regular file in a staging directory (a cleaner on the
+/// target that does not know the files are in use).
+fn wipe_staging(spd: &Path) {
+    for entry in fs::read_dir(spd).unwrap().flatten() {
+        if entry.file_type().unwrap().is_file() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A status query typed by the host (never inside an encoded upload).
+fn status_query(line: &[u8]) -> bool {
+    line.starts_with(b"x=${_spd:?}/") && line.windows(15).any(|w| w == b";if [ -f $x.r ]")
+}
+
+/// The evidence that a run started (its start mark, status file and the
+/// high-water mark) is lost on the target while the staging directory and
+/// the shell survive. "Not started" can then no longer be told from "ran
+/// and its files were deleted": the outcome is unknown and the command must
+/// never be sent again.
+fn lost_evidence(profile: Profile) {
+    let faults = Faults::new();
+    let r = rig_with(profile, 0, Duration::from_millis(700), faults.clone());
+    let spd = active_staging(&r.dir);
+    // 1. The run finished, but both of its replies (started, status) were
+    // lost, and then its files were deleted.
+    let counter = r.dir.join("counter");
+    faults.drop_b.store(1, Ordering::SeqCst);
+    faults.drop_s.store(1, Ordering::SeqCst);
+    let wiped = spd.clone();
+    *faults.on_write.lock().unwrap() = Some((
+        status_query,
+        Box::new(move || {
+            // Once the run has finished (its status file exists).
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end
+                && !fs::read_dir(&wiped)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".r"))
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            wipe_staging(&wiped);
+        }),
+    ));
+    let result = r.transport.exec(
+        &format!("echo x >> {}; echo hi", counter.display()),
+        ExecOptions::default(),
+    );
+    assert!(
+        faults.on_write.lock().unwrap().is_none(),
+        "{profile:?}: no status query was typed"
+    );
+    assert_eq!(
+        fs::read_to_string(&counter).unwrap(),
+        "x\n",
+        "{profile:?}: ran again after its evidence was lost: {result:?}"
+    );
+    assert_eq!(result.unwrap_err(), E_EVIDENCE_LOST, "{profile:?}");
+    assert!(r.transport.connected() && !r.transport.gui_active());
+    assert!(r.notices().iter().any(|n| n == E_EVIDENCE_LOST));
+
+    // 2. The run was acknowledged as started and timed out; its files are
+    // gone when the host asks after the interrupt.
+    r.transport.gui_mode(true).unwrap();
+    let spd = active_staging(&r.dir);
+    let counter = r.dir.join("counter2");
+    *faults.on_write.lock().unwrap() = Some((status_query, Box::new(move || wipe_staging(&spd))));
+    let result = r.transport.exec(
+        &format!("echo x >> {}; sleep 30", counter.display()),
+        ExecOptions {
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    assert!(
+        faults.on_write.lock().unwrap().is_none(),
+        "{profile:?}: no status query was typed"
+    );
+    assert_eq!(
+        fs::read_to_string(&counter).unwrap(),
+        "x\n",
+        "{profile:?}: ran again after a start acknowledgement: {result:?}"
+    );
+    assert_eq!(result.unwrap_err(), E_EVIDENCE_LOST, "{profile:?}");
+    assert!(r.transport.connected() && !r.transport.gui_active());
+    // A fresh session works.
+    r.transport.gui_mode(true).unwrap();
+    let out = r
+        .transport
+        .exec("echo again", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"again\n");
+}
+#[test]
+fn serial_lost_run_evidence_is_never_rerun_full_toolset() {
+    lost_evidence(Profile::Full);
+}
+#[test]
+fn serial_lost_run_evidence_is_never_rerun_bare_toolset() {
+    lost_evidence(Profile::Bare);
+}
+
+/// `dd` without `cat` is a supported toolset. A short script embedded in the
+/// run request must still reach the target and run; it must never pass for
+/// a command that ran (exit 0, no output) when it was not stored.
+#[test]
+fn serial_dd_without_cat_runs_the_real_command() {
+    let r = build(Opts {
+        profile: Profile::NoCat,
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    r.transport.gui_mode(true).unwrap();
+    let ran = r.dir.join("ran");
+    let result = r.transport.exec(
+        &format!("echo x >> {}; echo hi", ran.display()),
+        ExecOptions::default(),
+    );
+    assert_eq!(
+        fs::read_to_string(&ran).unwrap_or_default(),
+        "x\n",
+        "the command did not run: {result:?}"
+    );
+    let out = result.unwrap();
+    assert_eq!((out.stdout.as_slice(), out.code), (&b"hi\n"[..], 0));
+    let out = r
+        .transport
+        .exec(
+            "read a; echo got-$a",
+            ExecOptions {
+                input: b"value\n".to_vec(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(out.stdout, b"got-value\n");
+}
+
+/// Without `wc` and without a checksum tool, output blocks are verified by
+/// reading them twice. A read of the staged output that fails on the target
+/// (here: the file becomes unreadable after the first block) gives the same
+/// short answer twice; it must not pass for the end of the output.
+#[test]
+fn serial_output_read_error_is_not_end_of_file() {
+    let r = build(Opts {
+        profile: Profile::NoWc,
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    r.transport.gui_mode(true).unwrap();
+    let spd = active_staging(&r.dir);
+    *r.faults.on_write.lock().unwrap() = Some((
+        |line| {
+            line.starts_with(b"o=")
+                && !line.starts_with(b"o=0;")
+                && line.windows(8).any(|w| w == b".o bs=64")
+        },
+        Box::new(move || {
+            for entry in fs::read_dir(&spd).unwrap().flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".o") {
+                    fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o000)).unwrap();
+                }
+            }
+        }),
+    ));
+    let ran = r.dir.join("ran");
+    // About 13 KB: more than one read (at most 64 blocks of 64 bytes).
+    let lines = 400;
+    let result = r.transport.exec(
+        &format!(
+            "echo x >> {}; i=0; while [ $i -lt {lines} ]; do echo line-$i-0123456789abcdefghij; i=$((i+1)); done",
+            ran.display()
+        ),
+        ExecOptions::default(),
+    );
+    assert!(
+        r.faults.on_write.lock().unwrap().is_none(),
+        "the output was read in one block"
+    );
+    assert_eq!(fs::read_to_string(&ran).unwrap(), "x\n");
+    match result {
+        Ok(out) => panic!(
+            "{} bytes of output returned as complete (exit {}): {:?}",
+            out.stdout.len(),
+            out.code,
+            String::from_utf8_lossy(&out.stdout[out.stdout.len().saturating_sub(40)..])
+        ),
+        Err(error) => assert_eq!(error, E_OUTPUT_LOST),
+    }
+    assert!(r.transport.connected() && r.transport.gui_active());
+    let out = r
+        .transport
+        .exec("echo next", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"next\n");
+}
+
+/// Back to the console removes only what this tool created in its active
+/// staging directory (staging files, by name, regular files only), then the
+/// directory if it is empty. Anything else stays, and so does the directory.
+#[test]
+fn serial_release_removes_only_staging_files() {
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let spd = active_staging(&r.dir);
+    let out = r.transport.exec("echo hi", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"hi\n");
+    let staged: Vec<String> = fs::read_dir(&spd)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(staged.iter().any(|n| n == "h"), "{staged:?}");
+    fs::write(spd.join("notes.txt"), "mine\n").unwrap();
+    fs::create_dir(spd.join("keep")).unwrap();
+    fs::write(spd.join("keep").join("file"), "mine\n").unwrap();
+    let outside = r.dir.join("outside.txt");
+    fs::write(&outside, "outside\n").unwrap();
+    std::os::unix::fs::symlink(&outside, spd.join("9.o")).unwrap();
+    r.transport.gui_mode(false).unwrap();
+    assert!(
+        spd.is_dir(),
+        "the directory with foreign content was removed"
+    );
+    assert_eq!(fs::read_to_string(spd.join("notes.txt")).unwrap(), "mine\n");
+    assert_eq!(
+        fs::read_to_string(spd.join("keep").join("file")).unwrap(),
+        "mine\n"
+    );
+    assert!(fs::symlink_metadata(spd.join("9.o")).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+    for name in &staged {
+        assert!(!spd.join(name).exists(), "staging file {name} left behind");
+    }
+    // A session whose directory holds only staging files leaves nothing.
+    r.transport.gui_mode(true).unwrap();
+    let out = r.transport.exec("echo hi", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"hi\n");
+    r.transport.gui_mode(false).unwrap();
+    assert_eq!(
+        staging_dirs(&r.dir),
+        vec![spd.file_name().unwrap().to_string_lossy().into_owned()]
+    );
+}
+
+/// A takeover never adopts a directory it did not create, even one with the
+/// name an earlier session of the same connection used.
+#[test]
+fn serial_takeover_never_adopts_an_existing_directory() {
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let first = active_staging(&r.dir);
+    r.transport.gui_mode(false).unwrap();
+    fs::create_dir_all(&first).unwrap();
+    fs::write(first.join("mine.txt"), "mine\n").unwrap();
+    r.transport.gui_mode(true).unwrap();
+    let names = staging_dirs(&r.dir);
+    assert_eq!(names.len(), 2, "adopted {first:?}: {names:?}");
+    let out = r.transport.exec("echo hi", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"hi\n");
+    r.transport.gui_mode(false).unwrap();
+    assert_eq!(
+        fs::read_to_string(first.join("mine.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(
+        staging_dirs(&r.dir),
+        vec![first.file_name().unwrap().to_string_lossy().into_owned()]
+    );
+}
+
+/// A bootloader that printed its countdown and now waits silently for a key
+/// must not get one: the takeover goes by what the console showed before,
+/// not only by the last 100 ms, and types nothing.
+#[test]
+fn serial_takeover_waits_for_a_silent_bootloader() {
+    let r = build(Opts {
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    // Built at run time, so the echoed command line does not contain it.
+    r.transport
+        .terminal_write(
+            "b=U-Bo; printf \"${b}ot 2024.01\\r\\n\\r\\nHit any key to stop auto%s:  3 \" boot; sleep 4; echo; echo boot-done-$((3+4))\r",
+        )
+        .unwrap();
+    assert!(r.wait_terminal("stop autoboot", Duration::from_secs(5)));
+    let sent = r.faults.tx_bytes.load(Ordering::SeqCst);
+    let result = r.transport.gui_mode(true);
+    assert_eq!(
+        r.faults.tx_bytes.load(Ordering::SeqCst),
+        sent,
+        "typed into a waiting bootloader: {result:?}"
+    );
+    assert_eq!(result.unwrap_err(), E_BOOTING);
+    assert!(!r.transport.gui_active() && r.transport.connected());
+    // The shell prompt after it shows that the boot is over.
+    assert!(r.wait_terminal("boot-done-7", Duration::from_secs(10)));
+    r.transport.gui_mode(true).unwrap();
+    let out = r.transport.exec("echo up", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"up\n");
+}
+
+/// Child-process side of `serial_trace_logs_no_payload` (a no-op in a
+/// normal run).
+#[test]
+fn serial_trace_helper() {
+    if std::env::var_os("SP_TRACE_HELPER").is_none() {
+        return;
+    }
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let out = r
+        .transport
+        .exec("printf %s SP-TRACE-SECRET-$((6*7))", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"SP-TRACE-SECRET-42");
+    println!("TRACE-STAGING:{}", active_staging(&r.dir).display());
+}
+
+/// The opt-in protocol trace names frame kinds and lengths only: no command
+/// text, no output, no staging path.
+#[test]
+fn serial_trace_logs_no_payload() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "serial_trace_helper",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("SP_TRACE_HELPER", "1")
+        .env("SHELL_PROJECTION_SERIAL_TRACE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "helper failed: {stdout}\n{stderr}");
+    let staging = stdout
+        .lines()
+        .find_map(|l| l.split("TRACE-STAGING:").nth(1))
+        .expect("helper printed no staging path")
+        .trim()
+        .to_string();
+    let id = &staging[staging.len() - 8..];
+    let secret = STANDARD.encode(b"SP-TRACE-SECRET-42");
+    let traced: Vec<&str> = stderr.lines().filter(|l| l.starts_with("serial")).collect();
+    assert!(traced.len() > 10, "no trace: {stderr}");
+    for line in &traced {
+        for bad in ["SP-TRACE-SECRET", &secret[..12], "_spd", "printf", id] {
+            assert!(!line.contains(bad), "trace shows {bad:?}: {line}");
+        }
+    }
+}
+
+/// A multibyte character split across two reads of the console reaches the
+/// console stream whole, as over SSH.
+#[test]
+fn serial_console_keeps_characters_split_across_reads() {
+    let r = build(Opts {
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    r.transport
+        .terminal_write("printf 'A\\344\\270'; sleep 0.5; printf '\\255B-%s\\n' $((5*5))\r")
+        .unwrap();
+    assert!(r.wait_terminal("B-25", Duration::from_secs(5)));
+    let text = r.terminal_text();
+    assert!(text.contains("A中B-25"), "{text:?}");
 }

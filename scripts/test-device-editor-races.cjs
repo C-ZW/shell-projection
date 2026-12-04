@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { rendererMap } = require('./operation-names.cjs');
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function until(test, label, rounds = 400) {
@@ -28,6 +29,9 @@ class FakeElement {
       toggle: (name, force) => { const on = force === undefined ? !self.classes().includes(name) : force; if (on) self.classList.add(name); else self.classList.remove(name); return on; },
     };
   }
+  // A real <textarea> normalizes CR LF and lone CR to LF whenever its value is set.
+  get value() { return this.fieldValue; }
+  set value(text) { this.fieldValue = this.tagName === 'TEXTAREA' ? String(text).replace(/\r\n?/g, '\n') : text; }
   classes() { return this.className.split(/\s+/).filter(Boolean); }
   get textContent() { return this.ownText + this.children.map(child => child.textContent).join(''); }
   set textContent(text) { this.children = []; this.ownText = String(text); }
@@ -67,13 +71,13 @@ class FakeElement {
   closest() { return null; }
 }
 
-function load() {
-  const backend = { requests: [], history: [], handlers: {} };
+function load({ loading = false } = {}) {
+  const backend = { requests: [], history: [], handlers: {}, deviceLists: 0 };
   const asks = [], toasts = [], picks = [];
   const windowsStub = {
     windows: new Map(),
     register(id, _title, _icon, node) { this.windows.set(id, { node, open: false }); },
-    maximize() {}, applyRect() {}, open(id) { const w = this.windows.get(id); if (w) w.open = true; },
+    restoreRect() {}, open(id) { const w = this.windows.get(id); if (w) w.open = true; },
   };
   // PC-side list reads answer at once; everything else waits for the test to answer it.
   const automatic = { 'history.files': { files: [] }, 'history.versions': { versions: [] }, 'history.snapshots': { snapshots: [] } };
@@ -81,13 +85,13 @@ function load() {
   const api = new Proxy({}, { get(_target, name) {
     if (name === 'subscribe') return () => {};
     if (name === 'preferences-load') return async () => ({ version: 1, windows: {}, associations: {} });
-    if (name === 'device-list') return async () => [];
+    if (name === 'device-list') return async () => { backend.deviceLists++; return []; };
     if (name === 'device-request') return envelope => pending(backend.requests, { operation: envelope.operation, input: envelope.input, generation: envelope.session.generation });
     if (typeof name === 'string' && name.startsWith('device-pick')) return async () => { picks.push(name); return null; };
     if (name === 'history-read' || name === 'history-write') return envelope => pending(backend.history, { kind: name, operation: envelope.operation, input: envelope.input, generation: envelope.session?.generation ?? null });
     return async () => null;
   } });
-  const document = { createElement: tag => new FakeElement(tag), createTextNode: text => text, querySelector: () => new FakeElement('div'), querySelectorAll: () => [], body: new FakeElement('body') };
+  const loaded = []; const document = { readyState: loading ? 'loading' : 'complete', addEventListener: (type, listener) => { if (type === 'DOMContentLoaded') loaded.push(listener); }, createElement: tag => new FakeElement(tag), createTextNode: text => text, querySelector: () => new FakeElement('div'), querySelectorAll: () => [], body: new FakeElement('body') };
   const $ = () => { const node = new FakeElement('div'); node.parentElement = new FakeElement('div'); return node; };
   const context = vm.createContext({
     console, setTimeout, clearTimeout, setImmediate, queueMicrotask, structuredClone, Promise, Map, Set, Uint32Array,
@@ -103,16 +107,16 @@ function load() {
     Option: class extends FakeElement { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
     Event: class { constructor(type) { this.type = type; } },
     names: { files: 'Files', editor: 'Editor', launcher: 'Run', processes: 'Processes', terminal: 'Terminal' },
-    windows: windowsStub, state: { connected: false }, deviceOperationNames: {},
+    windows: windowsStub,
     bytes: value => `${value} B`, date: value => String(value), join: (dir, name) => `${dir === '/' ? '' : dir}/${name}`,
-    parent: value => value.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/', icon: () => '', drawIcon() {}, drawFileIcon() {},
+    parent: value => value.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/', drawIcon() {}, drawFileIcon() {},
     displayFileType: type => type, closeMenus() {}, showMenu() {}, openConnect() {}, desktopAction() {}, showView() {},
     openExternalEditor() {}, openExternalCopies() {}, requestAnimationFrame: callback => setImmediate(callback),
     Terminal: class { loadAddon() {} open() {} onData() {} onResize() {} focus() {} reset() {} write() {} },
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} },
   });
   for (const file of ['device-apps.js', 'device-files.js', 'device-history.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer', file), 'utf8'), context, { filename: file });
-  return { context, backend, asks, toasts, picks, automatic };
+  return { context, backend, asks, toasts, picks, automatic, finishLoading: () => loaded.splice(0).forEach(listener => listener()) };
 }
 
 function setup() {
@@ -139,7 +143,7 @@ function setup() {
   };
   h.open = async (file, content) => {
     const opening = runtime.openEntry({ path: file, name: file.split('/').pop(), type: 'file' }, 'editor');
-    (await h.request('read', `open ${file}`)).resolve({ path: file, content, version: `v-${content}` });
+    (await h.request('files.read', `open ${file}`)).resolve({ path: file, content, version: `v-${content}` });
     await opening;
     assert.equal(runtime.currentDocument, file);
   };
@@ -148,6 +152,61 @@ function setup() {
 const version = file => ({ id: 'ver-1', path: file, state: 'present', timestamp: 0, operation: 'files.write', phase: 'after' });
 
 const tests = {
+  // DeviceApp is completed by device-files.js and device-history.js: nothing may load the device
+  // list (and so render shortcuts or open device windows) before every renderer script has run.
+  async 'device list waits for every renderer script'() {
+    const h = load({ loading: true });
+    const early = vm.runInContext('refreshDevices()', h.context);
+    for (let i = 0; i < 10; i++) await tick();
+    assert.equal(h.backend.deviceLists, 0, 'the device list was requested while scripts were still loading');
+    h.finishLoading(); await early;
+    assert.equal(h.backend.deviceLists, 2, 'startup and explicit refresh both load the list once scripts have run');
+    const after = load();
+    await vm.runInContext('refreshDevices()', after.context);
+    assert.equal(after.backend.deviceLists, 2, 'after loading, refresh is not delayed');
+  },
+  // buildEditor and buildFiles run their steps in a fixed order (device-apps.js); the History
+  // controls and the Reload button must end up in the toolbars the earlier steps built.
+  async 'editor and file windows keep their controls in the right toolbars'() {
+    const h = setup(), r = h.runtime;
+    const labels = node => node.children.map(child => child.textContent);
+    const editor = r.tools.get('editor').body;
+    assert.deepEqual(editor.children.map(child => child.className), ['app-toolbar device-toolbar', 'app-toolbar', 'app-toolbar editor-tabs', 'editor-head', 'app-toolbar file-tools', 'editor', 'fetch-time device-status']);
+    assert.deepEqual(labels(editor.children[1]), ['儲存', '重新讀取']);
+    assert.equal(editor.children[4], r.editorActions);
+    assert.equal(labels(r.editorActions).at(-1), '歷史版本');
+    assert.equal(r.historyButton, r.editorActions.children.at(-1));
+    await h.open('/a.txt', 'one\n');
+    editor.children[1].children[1].click();
+    (await h.request('files.read', 'reload rereads the file')).resolve({ path: '/a.txt', content: 'two\n', version: 'v-two' });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.equal(r.editorText.value, 'two\n');
+    assert.equal(r.tools.get('editor').status.textContent, '已重新讀取裝置內容');
+    const files = r.create('files').body;
+    assert.deepEqual(files.children.map(child => child.className), ['app-toolbar device-toolbar', 'pathbar', 'app-toolbar file-tools', 'list-toolbar', 'pathbar', 'fetch-time', 'file-list device-files', 'fetch-time device-status']);
+    assert.equal(files.children[2], r.fileActions);
+    assert.deepEqual(labels(r.fileActions).slice(-2), ['搜尋與篩選', '歷史版本']);
+    assert.equal(typeof r.files.oncontextmenu, 'function');
+  },
+  // The aliases in device-apps.js reach the backend as canonical names; a lost alias would send "save".
+  // (check-operation-names.cjs compares the same map with the Rust sources.)
+  async 'device requests carry the canonical operation names from device-apps.js'() {
+    const h = setup(), r = h.runtime, map = rendererMap();
+    await h.open('/a.txt', 'one\n');
+    h.type('two\n');
+    r.save.click();
+    const write = await h.request('files.write', 'Save sends files.write');
+    assert.deepEqual(JSON.parse(JSON.stringify(write.input)), { path: '/a.txt', version: 'v-one\n', content: 'two\n' });
+    write.resolve({ path: '/a.txt', content: 'two\n', version: 'v-two' });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.equal(r.tools.get('editor').status.textContent, '已寫入並驗證');
+    for (const [alias, canonical] of Object.entries(map)) {
+      const sent = r.rpc(alias, null); sent.catch(() => {});
+      const request = h.backend.requests.at(-1);
+      assert.equal(request.operation, canonical, `rpc('${alias}') is sent as ${canonical}`);
+      request.done = true; request.resolve(null); await sent;
+    }
+  },
   // A1: text typed while the restore confirmation is open is not overwritten.
   async 'history restore keeps text typed during the confirmation'() {
     const h = setup(), r = h.runtime;
@@ -172,7 +231,7 @@ const tests = {
     const done = r.historyRestore();
     (await h.nextAsk('restore confirmation')).resolve(true);
     (await h.historyCall('history.restore')).resolve({ results: [{ path: '/a.txt', outcome: 'restored' }] });
-    const read = await h.request('read', 'reread after restore');
+    const read = await h.request('files.read', 'reread after restore');
     const typed = h.type('typed during reread\n');
     read.resolve({ path: '/a.txt', content: 'restored\n', version: 'v2' });
     await done;
@@ -192,7 +251,7 @@ const tests = {
     const done = r.historyRestore();
     (await h.nextAsk('restore confirmation')).resolve(true);
     (await h.historyCall('history.restore')).resolve({ results: [{ path: '/a.txt', outcome: 'restored' }] });
-    const read = await h.request('read', 'reread after restore');
+    const read = await h.request('files.read', 'reread after restore');
     r.switchDocument('/b.txt');
     read.resolve({ path: '/a.txt', content: 'A restored\n', version: 'v2' });
     await done;
@@ -210,7 +269,7 @@ const tests = {
     const done = r.historyRestore();
     (await h.nextAsk('restore confirmation')).resolve(true);
     (await h.historyCall('history.restore')).resolve({ results: [{ path: '/a.txt', outcome: 'restored' }] });
-    (await h.request('read', 'reread after restore')).reject(new Error('not text'));
+    (await h.request('files.read', 'reread after restore')).reject(new Error('not text'));
     await h.historyCall('history.files', 'history list refreshed after a failed reread');
     await done;
   },
@@ -232,7 +291,7 @@ const tests = {
     if (restore) {
       restore.resolve({ results: [{ path: '/s/a.txt', outcome: 'restored' }] });
       for (let i = 0; i < 20; i++) await tick();
-      const read = h.backend.requests.find(item => item.operation === 'read' && !item.done);
+      const read = h.backend.requests.find(item => item.operation === 'files.read' && !item.done);
       if (read) read.resolve({ path: '/s/a.txt', content: 'restored\n', version: 'v2' });
       for (let i = 0; i < 20; i++) await tick();
       const again = h.backend.history.find(item => item.operation === 'history.diff' && !item.done);
@@ -255,7 +314,7 @@ const tests = {
     const restore = await h.historyCall('history.restore');
     const typed = h.type('typed during restore\n');
     restore.resolve({ results: [{ path: '/s/a.txt', outcome: 'restored' }] });
-    const read = await h.request('read', 'snapshot reread');
+    const read = await h.request('files.read', 'snapshot reread');
     const typedLater = h.type('typed during reread\n');
     read.resolve({ path: '/s/a.txt', content: 'restored\n', version: 'v2' });
     (await h.historyCall('history.diff', 'comparison after restore')).resolve({ files: [], skipped: [], changed: [], removed: [], added: [] });
@@ -317,9 +376,9 @@ const tests = {
         if (ask) { ask.done = true; if (ask.title.includes('放棄')) discardAsked = true; ask.resolve(ask.title === '覆寫既有檔案？'); }
         for (const request of h.backend.requests.filter(item => !item.done)) {
           request.done = true;
-          if (request.operation === 'stat') request.resolve({ exists: true, type: 'file' });
-          else if (request.operation === 'read') request.resolve({ path: '/b.txt', content: 'B\n', version: 'v-B' });
-          else if (request.operation === 'save') { saved = true; request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' }); }
+          if (request.operation === 'files.stat') request.resolve({ exists: true, type: 'file' });
+          else if (request.operation === 'files.read') request.resolve({ path: '/b.txt', content: 'B\n', version: 'v-B' });
+          else if (request.operation === 'files.write') { saved = true; request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' }); }
         }
       }
       await done;
@@ -345,8 +404,8 @@ const tests = {
       if (ask) { ask.done = true; if (ask.title.includes('放棄')) discardAsked = true; ask.resolve(false); }
       for (const request of h.backend.requests.filter(item => !item.done)) {
         request.done = true;
-        if (request.operation === 'stat') request.resolve({ exists: false });
-        else if (request.operation === 'create') request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' });
+        if (request.operation === 'files.stat') request.resolve({ exists: false });
+        else if (request.operation === 'files.create') request.resolve({ path: '/b.txt', content: 'A\n', version: 'v-A' });
       }
       if (discardAsked) break;
     }
@@ -376,14 +435,14 @@ const tests = {
     for (const name of ['a\x7fb', 'a\x15b', 'a\nb', 'a\x1b[2Jb']) {
       const before = h.backend.requests.length;
       const done = r.openEntry({ path: `/tmp/${name}`, name, type: 'file' }, 'terminal');
-      for (let i = 0; i < 20; i++) { await tick(); for (const request of h.backend.requests.filter(item => !item.done && item.operation === 'terminal-open')) { request.done = true; request.resolve(null); } }
-      assert.ok(!h.backend.requests.slice(before).some(item => item.operation === 'terminal-write'), `typed ${JSON.stringify(name)} into the terminal`);
+      for (let i = 0; i < 20; i++) { await tick(); for (const request of h.backend.requests.filter(item => !item.done && item.operation === 'terminal.open')) { request.done = true; request.resolve(null); } }
+      assert.ok(!h.backend.requests.slice(before).some(item => item.operation === 'terminal.write'), `typed ${JSON.stringify(name)} into the terminal`);
       for (const request of h.backend.requests.filter(item => !item.done)) { request.done = true; request.resolve(null); }
       await done;
     }
     const done = r.openEntry({ path: "/tmp/it's ok", name: "it's ok", type: 'file' }, 'terminal');
-    (await h.request('terminal-open')).resolve(null);
-    const write = await h.request('terminal-write');
+    (await h.request('terminal.open')).resolve(null);
+    const write = await h.request('terminal.write');
     assert.equal(write.input, "'/tmp/it'\\''s ok'");
     write.resolve(null); await done;
   },
@@ -468,6 +527,114 @@ const tests = {
       assert.equal(chooser.length, 0, `${label} opened an option dialog while offline`);
       assert.equal(h.picks.length, 0, `${label} opened a picker while offline`);
     }
+  },
+  // A real textarea turns CRLF into LF (the double above does too): a CRLF file must not look
+  // modified when untouched, and saving must not change the endings of the lines the user left alone.
+  async 'a CRLF file is clean when untouched and keeps CRLF when saved'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/crlf.txt', 'a\r\nb\r\n');
+    assert.equal(r.editorText.value, 'a\nb\n');
+    assert.ok(!r.dirty(), 'an untouched CRLF file is dirty');
+    assert.ok(r.save.disabled, 'Save is enabled for an untouched CRLF file');
+    assert.ok(!r.tabs.textContent.includes('•'), 'the tab is marked modified');
+    h.type('a\nB\nc\n');
+    assert.ok(r.dirty() && !r.save.disabled);
+    r.save.click();
+    const write = await h.request('files.write', 'Save');
+    assert.equal(write.input.content, 'a\r\nB\r\nc\r\n', 'Save changed the line endings');
+    write.resolve({ path: '/crlf.txt', content: 'a\r\nB\r\nc\r\n', version: 'v2' });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.ok(!r.dirty(), 'dirty after a save');
+    h.type('x\n'); r.save.click();
+    assert.equal((await h.request('files.write', 'second Save')).input.content, 'x\r\n', 'the style is lost after the first save');
+  },
+  async 'Reload of a CRLF file is clean'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/crlf.txt', 'a\r\nb\r\n');
+    const reloading = r.reloadEditorFile();
+    (await h.request('files.read', 'reload')).resolve({ path: '/crlf.txt', content: 'a\r\nb\r\n', version: 'v1' });
+    await reloading;
+    assert.ok(!r.dirty(), 'dirty after Reload');
+  },
+  // Mixed endings cannot be kept per line through a textarea: the file is saved with LF throughout,
+  // and the user is told when it is read.
+  async 'a file with mixed line endings is clean when untouched, saved with LF, and announced'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/mixed.txt', 'a\r\nb\nc\r\n');
+    assert.ok(!r.dirty(), 'an untouched mixed file is dirty');
+    assert.ok(/LF/.test(r.tools.get('editor').status.textContent) && /CRLF/.test(r.tools.get('editor').status.textContent), 'the user is not told about the mixed endings');
+    h.type('a\nb\nC\n'); r.save.click();
+    assert.equal((await h.request('files.write', 'Save')).input.content, 'a\nb\nC\n');
+  },
+  async 'an LF file is saved unchanged'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/lf.txt', 'a\nb\n');
+    h.type('a\nB\n'); r.save.click();
+    assert.equal((await h.request('files.write', 'Save')).input.content, 'a\nB\n');
+  },
+  // The history/editor comparison drops no final empty line: a trailing-newline difference is a difference.
+  async 'the history line diff shows a missing final newline'() {
+    const h = setup(), diff = h.context.historyLineDiff, labels = ['a', 'b'];
+    assert.notEqual(diff('abc', 'abc\n', labels), '', 'abc and abc+newline reported identical');
+    assert.notEqual(diff('abc\n', 'abc', labels), '');
+    assert.ok(diff('abc', 'abc\n', labels).includes('No newline at end of file') || diff('abc', 'abc\n', labels).includes('檔案結尾沒有換行'));
+    assert.equal(diff('abc\n', 'abc\n', labels), '');
+    assert.equal(diff('abc', 'abc', labels), '');
+    assert.equal(diff('', '', labels), '');
+    assert.notEqual(diff('a\nb', 'a\nb\n\n', labels), '');
+    assert.notEqual(diff('a\n', 'a\n\n', labels), '', 'an added empty line is a difference');
+  },
+  // Closing the editor window with unsaved text asks first; only an accepted discard resets the text,
+  // and a dirty background tab with no current file (the current document was closed) must not throw.
+  async 'closing the editor window asks before discarding and survives having no current file'() {
+    const h = setup(), r = h.runtime;
+    const close = () => vm.runInContext('windows', h.context).windows.get(r.editorId).beforeClose();
+    await h.open('/a.txt', 'one\n');
+    h.type('typed\n');
+    let closing = close();
+    (await h.nextAsk('discard prompt')).resolve(false);
+    assert.equal(await closing, false);
+    assert.equal(r.editorText.value, 'typed\n', 'a declined discard keeps the unsaved text');
+    closing = close();
+    (await h.nextAsk('discard prompt again')).resolve(true);
+    assert.equal(await closing, true);
+    assert.equal(r.editorText.value, 'one\n');
+    h.type('typed again\n');
+    await h.open('/b.txt', 'two\n');
+    r.documents.get('/a.txt').value = 'unsaved background text\n';
+    r.currentDocument = null; r.file = null; r.editorText.value = '';
+    assert.ok(r.dirty(), 'a background tab with unsaved text is dirty');
+    closing = close();
+    (await h.nextAsk('discard prompt without a current file')).resolve(true);
+    assert.equal(await closing, true);
+    assert.equal(r.documents.get('/a.txt').value, 'one\n');
+  },
+  // File Information with a fallback stat that has no size or no modified time shows a placeholder.
+  async 'file information shows a placeholder for a missing size or modified time'() {
+    const h = setup(), r = h.runtime;
+    const info = r.fileInfo({ path: '/dev/null', name: 'null' });
+    const stat = await h.request('files.stat', 'stat of /dev/null');
+    stat.resolve({ type: 'special', mode: '666', uid: '0', gid: '0', signature: 'x' });
+    const ask = await h.nextAsk('file information dialog');
+    assert.ok(!/NaN|Invalid Date|undefined/.test(ask.detail), `no broken values in: ${ask.detail}`);
+    assert.ok(ask.detail.includes('未知'), 'a neutral placeholder stands in');
+    ask.resolve(null); await info;
+  },
+  // The upload and download entry points refuse with a hint when the web server has no PC-side tools.
+  async 'upload and download refuse on a web server without local tools'() {
+    const h = setup(), r = h.runtime;
+    const root = { dataset: { localTools: 'false' } };
+    vm.runInContext('document', h.context).documentElement = root;
+    for (const name of ['uploadFiles', 'uploadFolder', 'downloadFiles']) {
+      r.selection = new Set(['/a']);
+      await r[name]();
+    }
+    assert.deepEqual(h.picks, [], 'no picker was opened');
+    assert.equal(h.toasts.length, 3);
+    assert.ok(h.toasts.every(toast => toast.message.includes('macOS')), 'the hint names macOS');
+    root.dataset.localTools = 'true'; h.toasts.length = 0; r.listing = { path: '/', entries: [] };
+    await r.uploadFiles();
+    assert.deepEqual(h.picks, ['device-pick-files'], 'with local tools the picker opens');
   },
 };
 

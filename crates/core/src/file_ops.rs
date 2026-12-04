@@ -1,6 +1,7 @@
 //! Bounded POSIX file primitives shared by the local, SSH and serial drivers.
 use crate::{
     Result,
+    capability::{STAT_BSD, STAT_GNU},
     operations::{ReadOperation, ReadTarget},
     target::{ShellTarget, absolute_path, quote, string_input},
     transport::ExecOptions,
@@ -13,14 +14,31 @@ pub const CHUNK: usize = 256 * 1024;
 const FILE_CHANGED: &str = "CONFLICT: 檔案已變更或是符號連結，請重新讀取資訊";
 const EXISTS: &str = "CONFLICT: 目的項目已存在";
 const DESTINATION_CHANGED: &str = "CONFLICT: 目的項目已變更或不是一般檔案";
+const INCOMPLETE: &str = "寫入不完整，未建立檔案";
 /// Marks the content digest inside a strong native signature.
-const NATIVE_DIGEST: &str = "|sha256:";
+pub(crate) const NATIVE_DIGEST: &str = "|sha256:";
+/// Shell test that the quoted path `p` is a regular file, not a symbolic link.
+pub(crate) fn regular_file(p: &str) -> String {
+    format!("[ -f {p} ] && [ ! -L {p} ]")
+}
+/// Shell test that the content of the quoted path `p` has digest `hex`
+/// under `tool` (`sha256sum`, `md5sum`).
+pub(crate) fn digest_test(tool: &str, p: &str, hex: &str) -> String {
+    format!("d=$({tool} < {p}) && [ \"${{d%% *}}\" = {} ]", quote(hex))
+}
+/// Command prefix that runs `test` and, when it fails, ends the whole
+/// command with `message` on stderr.
+pub(crate) fn fail_unless(test: &str, message: &str) -> String {
+    format!(
+        "{test} || {{ printf '%s' {} >&2; exit 1; }}; ",
+        quote(message)
+    )
+}
 /// `stat` format behind a native signature.
 fn native_format(method: &str) -> Option<&'static str> {
     match method {
-        // `%Mp` adds the setuid/setgid/sticky digit that `%Lp` leaves out.
-        "stat-bsd" => Some("stat -f '%z %m %c %i %Mp%Lp %u %g|%.9Fm|%.9Fc'"),
-        "stat-gnu" => Some("stat -c '%s %Y %Z %i %a %u %g|%y|%z'"),
+        "stat-bsd" => Some(STAT_BSD),
+        "stat-gnu" => Some(STAT_GNU),
         _ => None,
     }
 }
@@ -161,6 +179,11 @@ impl ShellTarget {
         }
         Ok(result)
     }
+    /// `files.stat` of `path`, strong or plain as `signature` was taken, so
+    /// that the two compare equal while nothing changed.
+    fn stat_like(&self, path: &str, signature: &Value) -> Result<Value> {
+        self.stat_file(&json!({"path":path,"strong":strong_signature(signature)}))
+    }
     /// For a write guarded by `expected` (a `files.stat` signature of a
     /// regular file): compare it now, then return a shell prefix that
     /// re-tests it inside the mutating command and fails with `CONFLICT`.
@@ -168,7 +191,7 @@ impl ShellTarget {
     /// on the PC cannot be re-tested there, so on such targets the prefix
     /// re-tests the metadata and the content was compared just before.
     pub(crate) fn unchanged_guard(&self, path: &str, expected: &Value) -> Result<String> {
-        let current = self.stat_file(&json!({"path":path,"strong":strong_signature(expected)}))?;
+        let current = self.stat_like(path, expected)?;
         if current["type"] != "file" || current["signature"] != *expected {
             return Err(FILE_CHANGED.into());
         }
@@ -177,17 +200,29 @@ impl ShellTarget {
     /// The shell prefix of [`Self::unchanged_guard`], for a signature that
     /// was already compared.
     pub(crate) fn retest(&self, path: &str, expected: &Value) -> Result<String> {
+        if !expected.as_str().is_some_and(|s| s.starts_with("file:")) {
+            return Err(FILE_CHANGED.into());
+        }
+        self.retest_entry(path, expected)
+    }
+    /// Like [`Self::retest`] for the signature of a regular file, a
+    /// directory or a special file (never a symbolic link): the prefix
+    /// re-tests the type and the signature inside the mutating command.
+    pub(crate) fn retest_entry(&self, path: &str, expected: &Value) -> Result<String> {
         let signature = expected.as_str().ok_or(FILE_CHANGED)?;
         let changed = || FILE_CHANGED.to_string();
         let p = quote(path);
-        let mut test = format!("[ -f {p} ] && [ ! -L {p} ]");
-        let digest = |tool: &str, hex: &str| {
-            format!(
-                " && d=$({tool} < {p}) && [ \"${{d%% *}}\" = {} ]",
-                quote(hex)
-            )
+        let (kind, file) = signature.split_once(':').ok_or_else(changed)?;
+        // The type test, and the type column of `ls -l` as a case pattern.
+        let (mut test, type_column) = match kind {
+            "file" => (regular_file(&p), "-"),
+            "directory" => (format!("[ -d {p} ] && [ ! -L {p} ]"), "d"),
+            "special" => (
+                format!("[ -e {p} ] && [ ! -L {p} ] && [ ! -f {p} ] && [ ! -d {p} ]"),
+                "[bcps]",
+            ),
+            _ => return Err(changed()),
         };
-        let file = signature.strip_prefix("file:").ok_or_else(changed)?;
         if let Some(format) = native_format(&self.plan("files.stat")?.method) {
             let (line, hex) = match file.split_once(NATIVE_DIGEST) {
                 Some((line, hex)) => (line, Some(hex)),
@@ -195,7 +230,7 @@ impl ShellTarget {
             };
             test += &format!(" && x=$({format} {p}) && [ \"$x\" = {} ]", quote(line));
             if let Some(hex) = hex {
-                test += &digest("sha256sum", hex);
+                test += &format!(" && {}", digest_test("sha256sum", &p, hex));
             }
         } else {
             // file:ls {inode} {mode} {links} {uid} {gid} {size} {mtime}|{digest}
@@ -208,21 +243,25 @@ impl ShellTarget {
             };
             let mode = u32::from_str_radix(mode, 8).map_err(|_| changed())?;
             let facts = self.facts()?;
-            let (ls, mut columns) = if facts.ls_inode == Some(true) {
-                ("ls -lnid", vec![inode])
+            let mut columns = if facts.ls_with_inode() {
+                vec![inode]
             } else {
-                ("ls -lnd", vec![])
+                vec![]
             };
             columns.push("");
             columns.extend([links, uid, gid, size]);
-            test += &format!(" && l=$(LC_ALL=C command {ls} {p}) && set -f && set -- $l");
+            test += &format!(
+                " && l=$(LC_ALL=C command {} {p}) && set -f && set -- $l",
+                facts.ls_command()
+            );
             for (index, value) in columns.iter().enumerate() {
                 let n = index + 1;
                 if value.is_empty() {
-                    // The permission column, possibly followed by an ACL marker.
+                    // The type and permission column, possibly followed by an
+                    // ACL marker.
                     test += &format!(
-                        " && case \"${n}\" in {}*) :;; *) false;; esac",
-                        quote(&format!("-{}", mode_string(mode)))
+                        " && case \"${n}\" in {type_column}{}*) :;; *) false;; esac",
+                        quote(&mode_string(mode))
                     );
                 } else if *value != "?" {
                     test += &format!(" && [ \"${n}\" = {} ]", quote(value));
@@ -233,14 +272,11 @@ impl ShellTarget {
             }
             for tool in ["sha256sum", "md5sum"] {
                 if let Some(hex) = content.strip_prefix(&format!("{tool}:")) {
-                    test += &digest(tool, hex);
+                    test += &format!(" && {}", digest_test(tool, &p, hex));
                 }
             }
         }
-        Ok(format!(
-            "{test} || {{ printf '%s' {} >&2; exit 1; }}; ",
-            quote(FILE_CHANGED)
-        ))
+        Ok(fail_unless(&test, FILE_CHANGED))
     }
     pub(crate) fn create_file(&self, input: Value) -> Result<Value> {
         let path = absolute_path(string_input(&input["path"])?)?;
@@ -252,8 +288,35 @@ impl ShellTarget {
         if content.len() > crate::target::MAX_FILE || content.contains('\0') {
             return Err("文字內容無效或超過 1 MiB".into());
         }
+        // Write a private sibling first and publish it only when it holds all
+        // of the content, so a failed write (a full filesystem) leaves nothing
+        // at the name. The name is never opened: noclobber would still write
+        // into an existing FIFO or device. `ln` claims the name only if it is
+        // free; where hard links are unavailable (no `ln`, filesystems
+        // without them) the absence test and `mv` remain, which is not atomic.
+        let p = quote(&path);
+        let temp = crate::target::join(
+            crate::target::parent(&path),
+            &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
+        );
+        let t = quote(&temp);
+        let length = if self.facts()?.has("wc") {
+            format!(
+                "n=$(wc -c < {t}) || exit 1; [ \"$n\" -eq {} ] || {{ printf '%s' {} >&2; exit 1; }}; ",
+                content.len(),
+                quote(INCOMPLETE)
+            )
+        } else {
+            String::new()
+        };
+        let script = format!(
+            "{}umask 077; (set -C; : > {t}) || exit 1; trap {} 0; cat > {t} || exit 1; {length}if ln {t} {p} 2>/dev/null; then rm -f {t}; elif [ -e {p} ] || [ -L {p} ]; then printf '%s' {} >&2; exit 1; else mv -f {t} {p} || exit 1; fi; trap - 0",
+            fail_unless(&format!("[ ! -e {p} ] && [ ! -L {p} ]"), EXISTS),
+            quote(&format!("rm -f {t}")),
+            quote(EXISTS),
+        );
         self.checked(
-            &format!("umask 077; set -C; cat > {}", quote(&path)),
+            &script,
             ExecOptions {
                 input: content.as_bytes().to_vec(),
                 ..Default::default()
@@ -267,19 +330,22 @@ impl ShellTarget {
         // Three octal digits, or four with setuid/setgid/sticky (as `mode`
         // of files.stat reports them).
         if !(3..=4).contains(&mode.len()) || !mode.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
-            return Err("INVALID_REQUEST: 請輸入三位八進位權限，例如 644 或 755".into());
+            return Err("INVALID_REQUEST: 請輸入三位八進位權限（含 setuid/setgid/sticky 時為四位），例如 644、755 或 4755".into());
         }
         // chmod accepts metadata-only tokens; compare in the form supplied.
-        let strong = strong_signature(&input["signature"]);
-        let current = self.stat_file(&json!({"path":path,"strong":strong}))?;
+        let current = self.stat_like(&path, &input["signature"])?;
         if current["signature"] != input["signature"]
             || current["type"] == "link"
             || current["exists"] != true
         {
             return Err(FILE_CHANGED.into());
         }
+        // Type and signature are re-tested in the command that changes the
+        // mode, so an entry replaced (by a link, say) after the comparison
+        // above is refused instead of having its mode, or its target's, set.
+        let guard = self.retest_entry(&path, &input["signature"])?;
         self.checked(
-            &format!("chmod {mode} {}", quote(&path)),
+            &format!("{guard}chmod {mode} {}", quote(&path)),
             ExecOptions::default(),
         )?;
         self.stat_file(&json!(path))
@@ -294,7 +360,16 @@ impl ShellTarget {
             return self.chunk_tail_head(&path, index);
         }
         let path = quote(&path);
-        self.checked(&format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; dd if={path} bs={CHUNK} skip={index} count=1 2>/dev/null"), ExecOptions { max_bytes: CHUNK + 1024, ..Default::default() })
+        self.checked(
+            &format!(
+                "{} || exit 1; dd if={path} bs={CHUNK} skip={index} count=1 2>/dev/null",
+                regular_file(&path)
+            ),
+            ExecOptions {
+                max_bytes: CHUNK + 1024,
+                ..Default::default()
+            },
+        )
     }
     pub(crate) fn append_chunk(&self, input: Value) -> Result<Value> {
         let path = quote(&absolute_path(string_input(&input["path"])?)?);
@@ -307,7 +382,7 @@ impl ShellTarget {
         if bytes.len() > CHUNK {
             return Err("分段過大".into());
         }
-        self.checked(&format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; n=$(wc -c < {path}) || exit; [ \"$n\" -eq {offset} ] || exit 1; cat >> {path}"), ExecOptions { input: bytes, ..Default::default() })?;
+        self.checked(&format!("{} || exit 1; n=$(wc -c < {path}) || exit; [ \"$n\" -eq {offset} ] || exit 1; cat >> {path}", regular_file(&path)), ExecOptions { input: bytes, ..Default::default() })?;
         Ok(Value::Null)
     }
     pub(crate) fn install_file(&self, input: Value) -> Result<Value> {
@@ -316,8 +391,7 @@ impl ShellTarget {
         if from == to || to == "/" {
             return Err("目的路徑無效".into());
         }
-        let strong = strong_signature(&input["expected"]);
-        let target = self.stat_file(&json!({"path":to,"strong":strong}))?;
+        let target = self.stat_like(&to, &input["expected"])?;
         let absent = input["expected"].is_null();
         if absent {
             if target["exists"] == true {
@@ -355,15 +429,22 @@ impl ShellTarget {
             // are unavailable (directories, filesystems without them, no `ln`)
             // the absence test and `mv` remain.
             format!(
-                "[ ! -e {t} ] && [ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || {{ printf '%s' {e} >&2; exit 1; }}; if ln {f} {t} 2>/dev/null; then rm -f {f}; elif [ -e {t} ] || [ -L {t} ]; then printf '%s' {e} >&2; exit 1; else mv -f {f} {t}; fi",
-                e = quote(EXISTS)
+                "{}if ln {f} {t} 2>/dev/null; then rm -f {f}; elif [ -e {t} ] || [ -L {t} ]; then printf '%s' {} >&2; exit 1; else mv -f {f} {t}; fi",
+                fail_unless(
+                    &format!("[ ! -e {t} ] && [ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ]"),
+                    EXISTS
+                ),
+                quote(EXISTS)
             )
         } else {
             // `expected` is re-tested in the moving command itself.
             format!(
-                "{}[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ] || {{ printf '%s' {} >&2; exit 1; }}; mv -f {f} {t}",
+                "{}{}mv -f {f} {t}",
                 self.retest(&to, &input["expected"])?,
-                quote(DESTINATION_CHANGED)
+                fail_unless(
+                    &format!("[ ! -L {f} ] && [ ! -L {t} ] && [ ! -d {t} ]"),
+                    DESTINATION_CHANGED
+                )
             )
         };
         self.checked(&command, ExecOptions::default())?;
@@ -428,12 +509,14 @@ impl ShellTarget {
                     stdout.extend_from_slice(name.as_bytes());
                     stdout.push(0);
                 }
-                // Any file left unsearched makes the result incomplete.
+                // Any file left unsearched makes the result incomplete,
+                // including one that could not be read.
                 let partial = found.exhausted
                     || found.changed
                     || found.walk_cut
                     || found.skipped_large > 0
-                    || found.skipped_budget > 0;
+                    || found.skipped_budget > 0
+                    || found.skipped_unreadable > 0;
                 return self.search_result(
                     &root,
                     query,
@@ -485,9 +568,7 @@ impl ShellTarget {
         };
         // Relative output avoids shell newline trimming of the root. No global index is used.
         let guard = crate::substitute::root_guard(r);
-        Ok(format!(
-            "{guard}; cd {r} || exit; find . {depth} {predicate}"
-        ))
+        Ok(format!("{guard}cd {r} || exit; find . {depth} {predicate}"))
     }
     fn search_result(
         &self,

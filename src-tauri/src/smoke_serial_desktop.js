@@ -34,7 +34,7 @@
     // ---- 1. open a serial profile; the terminal shows the console ----
     step(1, 'open a serial profile to the console port');
     const local = await api['device-connect']({ type: 'local' });
-    const config = JSON.parse((await api['device-request']({ id: local.profile.id, generation: local.generation, command: 'read', payload: `${window.__smokeRoot}/serial-desktop.json` })).content);
+    const config = JSON.parse((await api['device-request']({ apiVersion: 1, session: { id: local.profile.id, generation: local.generation }, operation: 'files.read', input: `${window.__smokeRoot}/serial-desktop.json` })).content);
     openConnect();
     const form = document.querySelector('#connect-form');
     check(document.querySelector('#connection-dialog').open, 'Connection dialog did not open');
@@ -201,11 +201,11 @@
     steps.push({ step: 'done', atMs: Date.now() - started });
     window.__smokeStep?.('STEP done');
 
-    await window.__TAURI__.core.invoke('smoke_report', { result: { ok: true, steps, profileId: runtime.id, home, dir, consoleState, consoleLog: { path: info.path, bytes: logInfo.size, tailBytes: bytesOf(tail) }, tests: ['serial profile opened through the connection dialog', 'console prompt in the terminal', 'Serial GUI mode enabled from the terminal', 'files and editor over serial', 'snapshot created', 'snapshot diff (changed/added/removed/unchanged)', 'snapshot restore of selected paths', 'Back to Console', 'live console echo', 'device state read through the console', 'console log recorded output', 'GUI mode re-enabled and directory listed', 'device directory cleaned up'] } });
+    await window.__smokeReport({ ok: true, steps, profileId: runtime.id, home, dir, consoleState, consoleLog: { path: info.path, bytes: logInfo.size, tailBytes: bytesOf(tail) }, tests: ['serial profile opened through the connection dialog', 'console prompt in the terminal', 'Serial GUI mode enabled from the terminal', 'files and editor over serial', 'snapshot created', 'snapshot diff (changed/added/removed/unchanged)', 'snapshot restore of selected paths', 'Back to Console', 'live console echo', 'device state read through the console', 'console log recorded output', 'GUI mode re-enabled and directory listed', 'device directory cleaned up'] });
   } catch (error) {
     let screen = '';
     try { const rt = [...deviceApps.runtimes.values()].find(item => item.entry.profile.type === 'serial'); if (rt?.term) screen = terminalText(rt).split('\n').slice(-25).join('\n'); } catch {}
     window.__smokeStep?.(`failed at ${current}: ${error.message || error}`);
-    await window.__TAURI__.core.invoke('smoke_report', { result: { ok: false, failedAt: current, steps, error: `${error.message || error}\n${error.stack || ''}`, terminalTail: screen } });
+    await window.__smokeReport({ ok: false, failedAt: current, steps, error: `${error.message || error}\n${error.stack || ''}`, terminalTail: screen });
   }
 })();

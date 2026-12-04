@@ -6,7 +6,7 @@ function checkVersion(tag) {
   const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version) || [cargo, tauri, lock.version, lock.packages[''].version].some(value => value !== version)) throw new Error('Versions differ across Cargo.toml, package.json, package-lock.json, and Tauri configuration');
   const packages = fs.readFileSync('Cargo.lock', 'utf8').split('[[package]]');
-  for (const name of ['shell-projection', 'shell-projection-core', 'shell-projection-mcp']) {
+  for (const name of ['shell-projection', 'shell-projection-core', 'shell-projection-mcp', 'shell-projection-service', 'shell-projection-web']) {
     const entry = packages.find(block => block.match(/\nname = "([^"]+)"/)?.[1] === name);
     if (entry?.match(/\nversion = "([^"]+)"/)?.[1] !== version) throw new Error(`Cargo.lock version for ${name} differs from ${version}`);
   }

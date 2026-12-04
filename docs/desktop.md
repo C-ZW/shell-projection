@@ -1,6 +1,8 @@
 # Desktop guide
 
-Usage details for the desktop application. The overview is in the [README](../README.md); file history is in [history.md](history.md), the serial console log in [console-log.md](console-log.md), custom apps in [custom-apps.md](custom-apps.md), and HTML apps in [html-apps.md](html-apps.md).
+Usage details for the desktop application. The overview is in the [README](../README.md); file history is in [history.md](history.md), the serial console log in [console-log.md](console-log.md), custom apps in [custom-apps.md](custom-apps.md), and HTML apps in [html-apps.md](html-apps.md). The same UI is also available in a browser tab through a local web server; see [web.md](web.md) for how it differs.
+
+The desktop app is a front end over the shared backend crate `crates/service`, which the web server uses too. The desktop adds the native parts: IPC, dialogs, the menu, web-app windows and the exit confirmation. Both front ends share one data directory (see [Configuration and migration](#configuration-and-migration)), so they cannot run at the same time.
 
 ## Devices and windows
 
@@ -32,7 +34,7 @@ Tool windows can be dragged, resized, minimized, maximized, and closed. Double-c
 | Cmd/Ctrl + S in a device editor | Save that device's current file |
 | Enter on a file entry | Open the entry |
 
-Native web-app windows use the operating system's window controls and are not managed by F11 or tool-window switching. The existing single-session IPC interface remains available for compatibility; device apps use explicit profile IDs and session generations instead.
+Native web-app windows use the operating system's window controls and are not managed by F11 or tool-window switching. Every device request from the desktop carries its device's profile ID and session generation.
 
 ## Files, search, and transfers
 
@@ -40,7 +42,7 @@ Select a file with a click, extend the selection with Cmd/Ctrl-click or Shift-cl
 
 Use the toolbar or context menu to create files/folders, rename, delete, inspect metadata, and edit octal permissions. The file list supports hidden entries, filtering, and sorting by name, type, size, or modification time. Metadata sorting reads additional information from the target. Batch deletion reports partial progress; directories must be empty.
 
-Use Upload or Upload Folder to select PC content, Download to choose a PC destination folder, or copy/paste between connected devices. Paste, upload, and folder search use the last successfully opened directory, even if the address field contains an unsubmitted edit. The transfer dialog displays the destination device and path. Transfers run in the file-jobs window with progress, cancellation, and retry controls. Closing that window does not cancel its jobs. Same-name policies are rename, skip, or overwrite ordinary files; existing directories are not merged or overwritten. Data is transferred in chunks, staged, and verified before committing. Cut removes source entries only after verification. Completed destinations remain after partial failures; source deletion is not a transaction.
+Use Upload or Upload Folder to select PC content, Download to choose a PC destination folder, or copy/paste between connected devices. Paste, upload, and folder search use the last successfully opened directory, even if the address field contains an unsubmitted edit. The transfer dialog displays the destination device and path. Transfers run in the file-jobs window with progress, cancellation, and retry controls. Closing that window does not cancel its jobs. Same-name policies are rename, skip, or overwrite ordinary files; existing directories are not merged or overwritten. Data is transferred in chunks, staged, and verified before committing. Cut removes source entries only after verification. Completed destinations remain after partial failures; source deletion is not a transaction. Retrying a move whose copy was already written does not copy it again: it removes the source only if it still matches the written copy.
 
 Search starts from the file manager's current folder in its own session and displays a folder-like result list. Choose filename or literal content search, with optional subfolders. The target executes `find`/`grep`; no global index, cross-device search, or extra target service is used. Searching and browsing never follow symlink directories. The current search timeout is 30 seconds; cancellation discards a pending command's result when it returns. See [API limits and semantics](api.md).
 
@@ -80,6 +82,9 @@ Settings are stored on the computer in Tauri's application-data directory. On ma
 | `app-state.json` | Per-app target bindings, ordinary form values, and refresh preferences |
 | `desktop-settings.json` | Window geometry, file-extension associations, and the history and console-log switches |
 | `html-apps.json` | HTML App catalog |
+| `front-end.lock` | Held while a Shell Projection front end uses this directory; records which one (and its process ID) |
+
+Only one front end uses a data directory at a time. The desktop app takes the lock when it starts; the web server (`npm run web`, see [web.md](web.md)) takes the same lock on the same directory. While one runs, starting the other on that directory shows a message naming the one that is running (the desktop app or the web server, with its process ID), and the second one exits without reading or writing the profile. Quit the desktop app before starting the web server, and the other way round. The lock is released when the application exits, including after a crash. The MCP server does not take this lock; it shares only the history store, which it locks per device.
 
 To migrate custom apps together with their preferences, close the application and copy `custom-apps.json`, `app-state.json`, and `connections.json` together. Copy `web-apps.json` to move website entries and `desktop-settings.json` to move window geometry and file associations as well. These files may contain private paths and form values; keep backups private.
 

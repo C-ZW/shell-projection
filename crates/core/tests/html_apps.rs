@@ -1,5 +1,42 @@
 use serde_json::json;
-use shell_projection_core::html_apps::Store;
+use shell_projection_core::html_apps::{APP_IDENTIFIER, Store, platform_directory};
+use std::ffi::OsString;
+
+#[test]
+fn the_data_directory_follows_the_platform_the_way_tauri_does() {
+    let os = |v: &str| Some(OsString::from(v));
+    let home = os("/home/u");
+    let id = APP_IDENTIFIER;
+    // macOS ignores XDG_DATA_HOME.
+    let mac = format!("/home/u/Library/Application Support/{id}");
+    assert_eq!(
+        platform_directory(true, os("/xdg"), home.clone()),
+        Some(mac.clone().into())
+    );
+    assert_eq!(
+        platform_directory(true, None, home.clone()),
+        Some(mac.into())
+    );
+    // Elsewhere an absolute XDG_DATA_HOME wins; empty, relative or unset
+    // falls back to ~/.local/share.
+    assert_eq!(
+        platform_directory(false, os("/xdg"), home.clone()),
+        Some(format!("/xdg/{id}").into())
+    );
+    for xdg in [None, os(""), os("relative/dir")] {
+        assert_eq!(
+            platform_directory(false, xdg, home.clone()),
+            Some(format!("/home/u/.local/share/{id}").into())
+        );
+    }
+    // XDG_DATA_HOME alone is enough; with no base at all there is no answer.
+    assert_eq!(
+        platform_directory(false, os("/xdg"), None),
+        Some(format!("/xdg/{id}").into())
+    );
+    assert_eq!(platform_directory(false, None, None), None);
+    assert_eq!(platform_directory(true, os("/xdg"), os("")), None);
+}
 
 #[test]
 fn html_catalog_is_shared_revisioned_and_does_not_persist_credentials() {

@@ -11,7 +11,7 @@
   const filename = '中文.txt';
   const content = '檔案 儲存 連接\n中文內容：mode=原始\n';
   const path = `${window.__smokeRoot}/${filename}`;
-  const report = result => window.__TAURI__.core.invoke('smoke_report', {result});
+  const report = result => window.__smokeReport(result);
   const savedSession = () => JSON.parse(localStorage.getItem(sessionKey));
   const rememberSession = entry => localStorage.setItem(sessionKey, JSON.stringify({id:entry.profile.id,generation:entry.generation}));
   const settings = () => { click('#system-menu-button'); click('#system-menu [data-view="settings"]'); };
@@ -52,7 +52,7 @@
     return runtime;
   };
   try {
-    await wait(() => typeof changeInterfaceLanguage === 'function' && window.projection && document.querySelector('#view-editor .window-titlebar'), 'i18n desktop ready');
+    await wait(() => typeof changeInterfaceLanguage === 'function' && window.projection && typeof openDevice === 'function' && document.querySelector('#view-settings .window-titlebar'), 'i18n desktop ready');
     if (window.__smokeI18nIsolationProbe) {
       check(uiLocale()==='zh-TW'&&document.documentElement.lang==='zh-TW','a distinct root starts in Traditional Chinese while the original root stores English');
       check(localStorage.getItem('projection.language')===null&&localStorage.getItem(phaseKey)===null&&localStorage.getItem(sessionKey)===null,'a distinct root has no language preference, test phase, or saved session marker');

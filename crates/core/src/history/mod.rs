@@ -25,7 +25,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Size policy. Loaded from `<app data>/history/config.json` when present;
@@ -134,6 +137,22 @@ pub struct Snapshot {
     pub truncated: bool,
     pub files: Vec<SnapshotFile>,
     pub skipped: Vec<Skipped>,
+    /// Directories above the roots that were not plain directories when the
+    /// snapshot was taken (for example a symbolic link). Every other
+    /// directory above a root must still be a directory for a restore.
+    #[serde(default)]
+    pub ancestors: Vec<Ancestor>,
+}
+/// A path above a snapshot root and what it was when the snapshot was taken.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ancestor {
+    pub path: String,
+    /// `files.stat` type then: `link`, `file` or `special`.
+    pub kind: String,
+    /// Target of a link, when the device could read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 /// What a hook captured for one path.
@@ -143,7 +162,7 @@ pub(crate) enum Capture {
         sha: String,
         size: u64,
         mode: Option<String>,
-        bytes: Option<std::sync::Arc<Vec<u8>>>,
+        bytes: Arc<Vec<u8>>,
     },
     Absent,
     Skipped {
@@ -151,6 +170,31 @@ pub(crate) enum Capture {
         size: Option<u64>,
         mode: Option<String>,
     },
+}
+/// Start of the reason of a capture that failed (as opposed to one skipped
+/// by policy); such failures are reported as history warnings.
+const CAPTURE_FAILED: &str = "capture failed";
+impl Capture {
+    /// Content in hand; `sha` is its sha256.
+    fn present(sha: String, bytes: Arc<Vec<u8>>, mode: Option<String>) -> Self {
+        Capture::Present {
+            sha,
+            size: bytes.len() as u64,
+            mode,
+            bytes,
+        }
+    }
+    fn failed(error: &str, size: Option<u64>, mode: Option<String>) -> Self {
+        Capture::Skipped {
+            reason: format!("{CAPTURE_FAILED}: {error}"),
+            size,
+            mode,
+        }
+    }
+}
+/// Skip reason of a file above the `maxFileBytes` limit.
+fn too_large(limit: u64) -> String {
+    format!("larger than maxFileBytes ({limit} bytes)")
 }
 
 pub fn sha256(bytes: &[u8]) -> String {
@@ -215,45 +259,43 @@ fn create_private_dir(path: &Path) -> Result<()> {
 /// Exclusive per-device lock shared between processes (desktop and MCP).
 struct DeviceLock(#[allow(dead_code)] fs::File);
 impl DeviceLock {
-    fn acquire(directory: &Path) -> Result<Self> {
-        create_private_dir(directory)?;
-        let file = fs::OpenOptions::new()
+    fn open(directory: &Path) -> std::io::Result<fs::File> {
+        fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(directory.join(".lock"))
-            .map_err(io)?;
+    }
+    /// Take an exclusive or a shared `flock` on `file`.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn lock(file: fs::File, exclusive: bool) -> Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let operation = if exclusive {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_SH
+            };
+            if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
                 return Err(io(std::io::Error::last_os_error()));
             }
         }
         Ok(Self(file))
     }
+    fn acquire(directory: &Path) -> Result<Self> {
+        create_private_dir(directory)?;
+        Self::lock(Self::open(directory).map_err(io)?, true)
+    }
     /// Shared lock for readers, so a read never observes a prune half-way
     /// (a manifest still listed while its blob is already removed). `None`
     /// when the device has no history directory yet; nothing is created.
     fn shared(directory: &Path) -> Result<Option<Self>> {
-        let file = match fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(directory.join(".lock"))
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io(e)),
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
-                return Err(io(std::io::Error::last_os_error()));
-            }
+        match Self::open(directory) {
+            Ok(file) => Self::lock(file, false).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io(e)),
         }
-        Ok(Some(Self(file)))
     }
 }
 /// A manifest refers to content that is no longer stored.
@@ -337,12 +379,6 @@ impl History {
     fn blob_path(directory: &Path, sha: &str) -> PathBuf {
         directory.join("blobs").join(&sha[..2]).join(sha)
     }
-    pub(crate) fn has_blob(&self, device: &str, sha: &str) -> bool {
-        valid_sha(sha)
-            && self
-                .device_dir(device)
-                .is_ok_and(|d| Self::blob_path(&d, sha).is_file())
-    }
     /// Stored content by sha256. A missing blob is a `CONFLICT` (pruned
     /// between listing and reading); a corrupt one is an error, never wrong
     /// content.
@@ -383,10 +419,16 @@ impl History {
         };
         Ok((version, content))
     }
+    /// Store `bytes` under their sha256. A blob already at that name counts
+    /// as stored only when it holds exactly these bytes; a damaged one
+    /// (truncated, overwritten) is replaced, since it may be the only undo copy.
     fn put_blob(directory: &Path, bytes: &[u8]) -> Result<String> {
         let sha = sha256(bytes);
         let path = Self::blob_path(directory, &sha);
-        if !path.is_file() {
+        let intact = fs::metadata(&path)
+            .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+            && fs::read(&path).is_ok_and(|stored| stored == bytes);
+        if !intact {
             write_atomic(&path, bytes)?;
         }
         Ok(sha)
@@ -468,18 +510,9 @@ impl History {
             } => {
                 if *size > self.config.max_file_bytes {
                     version.state = State::Skipped;
-                    version.reason = Some(format!(
-                        "larger than maxFileBytes ({} bytes)",
-                        self.config.max_file_bytes
-                    ));
+                    version.reason = Some(too_large(self.config.max_file_bytes));
                 } else {
-                    match bytes {
-                        Some(bytes) => {
-                            Self::put_blob(directory, bytes)?;
-                        }
-                        None if Self::blob_path(directory, sha).is_file() => {}
-                        None => return Err("history store: content is not available".into()),
-                    }
+                    Self::put_blob(directory, bytes)?;
                     version.state = State::Present;
                     version.sha256 = Some(sha.clone());
                 }
