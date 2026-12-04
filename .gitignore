@@ -25,3 +25,6 @@ node_modules/
 
 # Claude Code agent worktrees and local settings
 /.claude/
+
+# Local working files (advisor notes, test images, logs)
+/.scratch/
