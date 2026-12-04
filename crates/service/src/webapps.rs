@@ -1,7 +1,8 @@
 use crate::{Event, Result, Service, input_text};
 use serde_json::{Value, json};
 use shell_projection_core::webapps::{WebApp, web_url};
-use url::Url;
+/// The URL type of [`WebAppWindows`], for front ends that do not depend on `url`.
+pub use url::Url;
 
 /// The front end's windows for web apps (the desktop opens native windows).
 /// Each call names the app by its registry ID.

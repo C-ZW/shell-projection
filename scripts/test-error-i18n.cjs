@@ -65,6 +65,12 @@ assert.equal(fallback, `The underlying data has changed. Read it again and resol
 assert.equal(translate(fallback, 'CONFLICT'), fallback);
 assert.equal(translate('Permission denied (os error 13)'), 'Permission denied (os error 13)');
 assert.equal(translate('UNSUPPORTED_OPERATION: Wrong read/write source'), 'UNSUPPORTED_OPERATION: Wrong read/write source');
+// Errors made by the web server (crates/web): a request from a tab without the lease, pc-list failures, native-only commands.
+assert.equal(translate('此分頁不是目前的控制分頁', 'PAGE_INACTIVE'), 'This tab is not the tab that controls Shell Projection.');
+assert.equal(translate('無法讀取資料夾：No such file or directory (os error 2)', 'OPERATION_FAILED'), 'Could not read the folder: No such file or directory (os error 2)');
+assert.equal(translate('無法讀取資料夾：Not a directory (os error 20)'), 'Could not read the folder: Not a directory (os error 20)');
+assert.equal(translate('無法讀取資料夾：HOME is not set'), 'Could not read the folder: HOME is not set');
+assert.equal(translate('UNSUPPORTED_OPERATION: 不支援的操作', 'UNSUPPORTED_OPERATION'), 'UNSUPPORTED_OPERATION: This operation is not supported.');
 const error = Object.freeze({message: original, code: 'CONFLICT'});
 translate(error.message, error.code);
 assert.equal(error.code, 'CONFLICT', 'stable error codes are never translated');
