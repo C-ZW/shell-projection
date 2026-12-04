@@ -168,10 +168,12 @@ DeviceApp.prototype.fileInfo=function(entry){if(this.offlineRefused())return;ret
   const info=await rpc('stat',entry.path);const mode=await ask(t("檔案資訊與權限","File Information and Permissions"),t("{path}\n類型：{type} · {size}\n修改：{modified}\nUID：{uid} · GID：{gid}{link}\n權限（八進位，例如 644 / 755）：","{path}\nType: {type} · {size}\nModified: {modified}\nUID: {uid} · GID: {gid}{link}\nPermissions (octal, e.g. 644 / 755):",{path:entry.path,type:displayFileType(info.type),size:bytes(info.size),modified:new Date(Number(info.modified)*1000).toLocaleString(uiLocale()),uid:info.uid,gid:info.gid,link:info.link?t('\n連結：{path}','\nLink: {path}',{path:info.link}):''}),{input:info.mode,confirm:t("套用權限","Apply Permissions")});
   if(mode===null||mode===info.mode)return;await rpc('chmod',{path:entry.path,mode,signature:info.signature});toast(t("權限已更新","Permissions updated"));
 });};
+// The key of a file association (desktopPrefs.value.associations): the lowercased extension, or '(none)'.
+function associationKey(entry){const name=entry.name||entry.path.split('/').pop();return name.includes('.')?name.split('.').pop().toLowerCase():'(none)';}
 DeviceApp.prototype.openWith=async function(entry){
   if(this.offlineRefused())return;
   const choice=await chooseFileOption(t("開啟方式","Open With"),[['editor',t("內建文字編輯器","Built-in Text Editor")],['external',t("本機預設編輯器（遠端檔案先建立副本）","Default Local Editor (Copy Remote Files First)")],['download',t("下載至 PC","Download to This Computer")],['launcher',t("程式啟動器（先檢查再執行）","Run Command (Review Before Running)")],['terminal',t("終端機（帶入指令，按 Enter 執行）","Terminal (Press Enter to Run)")]],entry.path);if(!choice)return;
-  const ext=entry.name.includes('.')?entry.name.split('.').pop().toLowerCase():'(none)';
+  const ext=associationKey(entry);
   if(await ask(t("設為預設開啟方式？","Use as the default app?"),t("副檔名：{extension}","File extension: {extension}",{extension:ext}),{confirm:t("設為預設","Set as Default")})){desktopPrefs.value.associations[ext]=choice;storeDesktopSettings();}
   return this.openEntry(entry,choice);
 };
@@ -213,7 +215,7 @@ DeviceApp.prototype.updateEditorDocuments=function(){
 DeviceApp.prototype.discardDocuments=function(){if(!this.documents)return;for(const doc of this.documents.values()){doc.value=doc.file.content;doc.history=[doc.value];doc.index=0;}if(this.file)this.editorText.value=this.file.content;};
 DeviceApp.prototype.openEntry=function(entry,override){
   if(entry.type==='directory')return this.loadFiles(entry.path);
-  const ext=(entry.name||entry.path.split('/').pop()).includes('.')?(entry.name||entry.path).split('.').pop().toLowerCase():'(none)';
+  const ext=associationKey(entry);
   const choice=override||desktopPrefs.value.associations[ext]||'editor';
   if(choice==='external')return openExternalEditor(this,entry);
   if(choice==='download'){this.selection=new Set([entry.path]);return this.downloadFiles();}
