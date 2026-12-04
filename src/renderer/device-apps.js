@@ -110,8 +110,9 @@ class DeviceApp {
       const previousStatus = status?.textContent, runningStatus = t("執行中…","Running…");
       if (status) status.textContent = runningStatus;
       try {
-        const result = await action((command, payload) => this.rpc(command, payload, generation), generation);
-        if (result === false && status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
+        await action((command, payload) => this.rpc(command, payload, generation), generation);
+        // An action that set no status of its own (finished, cancelled, returned early) leaves the previous one.
+        if (status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
       } catch (error) { this.fail(tool, error); }
     };
     if (tool === 'editor') return this.lockEditor(run);
