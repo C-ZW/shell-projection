@@ -118,7 +118,7 @@ const errorI18nExact = new Map([
   ['文字內容無效或超過 1 MiB', 'Text content is invalid or exceeds 1 MiB.'],
   ['檔案版本無效', 'Invalid file version.'],
   ['寫回版本無效', 'Invalid writeback version.'],
-  ['請輸入三位八進位權限，例如 644 或 755', 'Enter three octal permission digits, such as 644 or 755.'],
+  ['請輸入三位八進位權限（含 setuid/setgid/sticky 時為四位），例如 644、755 或 4755', 'Enter three octal permission digits (four with setuid, setgid or sticky), such as 644, 755 or 4755.'],
   ['搜尋文字需為 1–512 bytes', 'Search text must contain 1–512 bytes.'],
   ['未知搜尋模式', 'Unknown search mode.'],
   ['分段位置無效', 'Invalid chunk position.'],

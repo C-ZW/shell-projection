@@ -22,6 +22,7 @@ assert.equal(translate('Target 缺少 base64、od 或 hexdump，無法啟用 Ser
 assert.equal(translate('Serial 命令逾時，已中斷命令'), 'The serial command timed out and was interrupted.');
 assert.equal(translate('Serial 逾時或中斷，結果未知；已關閉連線：serial link closed'), 'Serial communication timed out or was interrupted. The connection was closed; the result is unknown.\nOriginal diagnostic: serial link closed');
 assert.equal(translate('port 數值無效'), 'Invalid numeric value for port.');
+assert.equal(translate('INVALID_REQUEST: 請輸入三位八進位權限（含 setuid/setgid/sticky 時為四位），例如 644、755 或 4755'), 'INVALID_REQUEST: Enter three octal permission digits (four with setuid, setgid or sticky), such as 644, 755 or 4755.');
 assert.equal(translate('Serial 傳輸錯誤過多，操作未完成也未執行命令；連線仍可使用，請重試'), 'Too many serial transfer errors. The operation did not complete and no command ran. The connection is still usable; try again.');
 assert.equal(translate('Serial 傳輸錯誤過多，命令結果未知；連線仍可使用，請先查證再重試'), 'Too many serial transfer errors. The command result is unknown. The connection is still usable; check the device before retrying.');
 assert.equal(translate('Serial 命令已執行，但輸出未能完整取回；連線仍可使用'), 'The serial command ran, but its output could not be retrieved completely. The connection is still usable.');

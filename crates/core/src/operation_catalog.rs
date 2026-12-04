@@ -192,9 +192,9 @@ pub fn builtins() -> Vec<OperationDescriptor> {
         descriptor(
             "files.chmod",
             Write,
-            "Set three ordinary octal permission digits using a fresh signature from files.stat. Symlinks are rejected.",
+            "Set the mode (three octal digits, or four with setuid/setgid/sticky, as files.stat reports it) using a fresh signature from files.stat. Symlinks are rejected.",
             object(
-                json!({"path":path,"mode":{"type":"string","pattern":"^[0-7]{3}$"},"signature":token}),
+                json!({"path":path,"mode":{"type":"string","pattern":"^[0-7]{3,4}$"},"signature":token}),
                 &["path", "mode", "signature"],
             ),
             stat,

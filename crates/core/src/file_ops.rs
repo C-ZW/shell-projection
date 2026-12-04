@@ -283,7 +283,7 @@ impl ShellTarget {
         // Three octal digits, or four with setuid/setgid/sticky (as `mode`
         // of files.stat reports them).
         if !(3..=4).contains(&mode.len()) || !mode.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
-            return Err("INVALID_REQUEST: 請輸入三位八進位權限，例如 644 或 755".into());
+            return Err("INVALID_REQUEST: 請輸入三位八進位權限（含 setuid/setgid/sticky 時為四位），例如 644、755 或 4755".into());
         }
         // chmod accepts metadata-only tokens; compare in the form supplied.
         let current = self.stat_like(&path, &input["signature"])?;

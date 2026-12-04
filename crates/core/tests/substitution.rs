@@ -451,6 +451,23 @@ fn contract(profile: Profile) {
         .unwrap();
     assert_eq!(changed["mode"], "640");
     assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o640);
+    // An invalid mode is refused with a message naming both accepted forms.
+    for mode in ["64", "12345", "648"] {
+        let refused = d
+            .driver
+            .write
+            .invoke(
+                W::Chmod,
+                json!({"path":s(&target),"mode":mode,"signature":changed["signature"]}),
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            "INVALID_REQUEST: 請輸入三位八進位權限（含 setuid/setgid/sticky 時為四位），例如 644、755 或 4755",
+            "{profile:?} {mode}"
+        );
+    }
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o640);
     assert!(
         d.driver
             .write
