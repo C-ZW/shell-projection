@@ -1738,6 +1738,14 @@ printf '\036K%s\037' {tag}
         self.staging_failure(false)
     }
 
+    /// `check_staging`, with the error to report when the staging area is
+    /// not the problem.
+    fn staging_or(&mut self, otherwise: &str) -> Result<Fail, Fail> {
+        Ok(self
+            .check_staging()?
+            .unwrap_or_else(|| Fail::Soft(otherwise.into())))
+    }
+
     /// The command ran, but a copy of its output failed (status `c`,
     /// verified like any status): a staging write is known to have failed,
     /// so this is reported as a full staging area, never as shorter output.
@@ -2226,6 +2234,13 @@ printf '\036K%s\037' {tag}
         )
     }
 
+    /// Types a status query for run `xid` without waiting for the answer.
+    fn send_query(&mut self, caps: &Caps, xid: u64, may_ping: bool) -> Result<(), Fail> {
+        let tag = self.tag();
+        let line = format!("{}\r", status_line(caps, &tag, xid));
+        self.send_as(&line, may_ping)
+    }
+
     /// Makes sure a late copy of run `xid` can never start it.
     fn seal(&mut self, xid: u64) -> Result<(), Fail> {
         let line = format!(
@@ -2261,16 +2276,30 @@ printf '\036K%s\037' {tag}
     /// a resync, ask the target what happened instead of guessing.
     fn settle(&mut self, xid: u64) -> Result<Status, Fail> {
         self.recover()?;
-        match self.query(xid) {
-            Ok(RunState::Done(status)) => Ok(status),
-            Ok(RunState::None) => Err(Fail::Soft(E_NOT_RUN.into())),
-            Ok(RunState::Started) => Err(Fail::Soft(E_NO_STATUS.into())),
-            Ok(RunState::NoSpace) => Err(self
-                .check_staging()?
-                .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into()))),
-            Ok(RunState::CopyFailed) => Err(self.copy_failed()?),
-            Err(Fail::Soft(_)) => Err(Fail::Soft(E_RETRY_UNKNOWN.into())),
-            Err(fail) => Err(fail),
+        let state = self.ask(xid)?;
+        self.outcome(state, E_NO_STATUS)
+    }
+
+    /// `query` once the run request may have reached the target: if that
+    /// runs out of retries, the command's result is unknown.
+    fn ask(&mut self, xid: u64) -> Result<RunState, Fail> {
+        self.query(xid).map_err(|fail| match fail {
+            Fail::Soft(_) => Fail::Soft(E_RETRY_UNKNOWN.into()),
+            other => other,
+        })
+    }
+
+    /// What run state `state` means for the caller: the status of a finished
+    /// run, or the error to report. `started` is the error for a run that
+    /// started but left no status. A run that never started (`None`) is
+    /// reported as not run; callers that may still retry it check first.
+    fn outcome(&mut self, state: RunState, started: &str) -> Result<Status, Fail> {
+        match state {
+            RunState::Done(status) => Ok(status),
+            RunState::Started => Err(Fail::Soft(started.into())),
+            RunState::None => Err(Fail::Soft(E_NOT_RUN.into())),
+            RunState::NoSpace => Err(self.staging_or(E_NOT_RUN)?),
+            RunState::CopyFailed => Err(self.copy_failed()?),
         }
     }
 
@@ -2345,9 +2374,7 @@ printf '\036K%s\037' {tag}
                 }
                 if now >= next_query {
                     if queued < 3 && self.may_query()? {
-                        let q = self.tag();
-                        let line = format!("{}\r", status_line(&caps, &q, xid));
-                        self.send_as(&line, false)?;
+                        self.send_query(&caps, xid, false)?;
                         queued += 1;
                     }
                     next_query = now + backoff;
@@ -2364,66 +2391,59 @@ printf '\036K%s\037' {tag}
                     }
                     continue;
                 };
-                if f.tag == tag && f.kind == b'N' {
-                    self.retries += 1;
-                    if f.fields.first().is_some_and(|w| w == "1")
-                        && let Some(fail) = self.check_staging()?
-                    {
-                        return Err(fail);
+                if f.tag == tag {
+                    match f.kind {
+                        b'N' => {
+                            self.retries += 1;
+                            if f.fields.first().is_some_and(|w| w == "1")
+                                && let Some(fail) = self.check_staging()?
+                            {
+                                return Err(fail);
+                            }
+                            continue 'run;
+                        }
+                        b'E' => {
+                            // Staged files failed verification on the target:
+                            // nothing ran.
+                            self.retries += 1;
+                            uploads_left -= 1;
+                            if uploads_left < 0 {
+                                return Err(self.exhausted());
+                            }
+                            if !(embed_script && (input.is_empty() || embed_input)) {
+                                uploaded = false;
+                            }
+                            continue 'run;
+                        }
+                        // The run id could not be recorded: nothing ran.
+                        b'Z' => return Err(self.staging_or(E_ID_WRITE)?),
+                        b'B' => {
+                            started = true;
+                            next_query = Instant::now() + backoff;
+                            continue;
+                        }
+                        _ => {}
                     }
-                    continue 'run;
-                }
-                if f.tag == tag && f.kind == b'E' {
-                    // Staged files failed verification on the target: nothing ran.
-                    self.retries += 1;
-                    uploads_left -= 1;
-                    if uploads_left < 0 {
-                        return Err(self.exhausted());
-                    }
-                    if !(embed_script && (input.is_empty() || embed_input)) {
-                        uploaded = false;
-                    }
-                    continue 'run;
-                }
-                if f.tag == tag && f.kind == b'Z' {
-                    // The run id could not be recorded: nothing ran.
-                    return Err(self
-                        .check_staging()?
-                        .unwrap_or_else(|| Fail::Soft(E_ID_WRITE.into())));
-                }
-                if f.tag == tag && f.kind == b'B' {
-                    started = true;
-                    next_query = Instant::now() + backoff;
-                    continue;
                 }
                 match parse_status(&self.sid, &caps, xid, &f) {
                     Some(Ok(state)) => {
                         // Without a checksum tool, act only on a status seen twice.
                         if caps.tool.is_none() && seen.as_ref() != Some(&state) {
                             seen = Some(state);
-                            let q = self.tag();
-                            let line = format!("{}\r", status_line(&caps, &q, xid));
-                            self.send(&line)?;
+                            self.send_query(&caps, xid, true)?;
                             continue;
                         }
                         match state {
-                            RunState::Done(status) => break 'run status,
-                            RunState::Started => return Err(Fail::Soft(E_NO_STATUS.into())),
-                            RunState::NoSpace => {
-                                return Err(self
-                                    .check_staging()?
-                                    .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into())));
-                            }
-                            RunState::CopyFailed => return Err(self.copy_failed()?),
-                            RunState::None => {
-                                if started {
-                                    // The run's files vanished: is it still our shell?
-                                    self.recover()?;
-                                    return Err(Fail::Soft(E_RETRY_UNKNOWN.into()));
-                                }
+                            RunState::None if !started => {
                                 self.retries += 1;
                                 continue 'run;
                             }
+                            RunState::None => {
+                                // The run's files vanished: is it still our shell?
+                                self.recover()?;
+                                return Err(Fail::Soft(E_RETRY_UNKNOWN.into()));
+                            }
+                            state => break 'run self.outcome(state, E_NO_STATUS)?,
                         }
                     }
                     Some(Err(())) => {
@@ -2444,22 +2464,12 @@ printf '\036K%s\037' {tag}
                 Err(Fail::Fatal(_)) => return Err(Fail::Fatal(E_UNKNOWN.into())),
                 Err(fail) => return Err(fail),
             }
-            match self.query(xid) {
-                Ok(RunState::Done(status)) => break 'run status,
-                Ok(RunState::Started) => return Err(Fail::Soft(E_TIMEOUT.into())),
-                Ok(RunState::NoSpace) => {
-                    return Err(self
-                        .check_staging()?
-                        .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into())));
-                }
-                Ok(RunState::CopyFailed) => return Err(self.copy_failed()?),
-                Ok(RunState::None) if attempts < RUN_ATTEMPTS => {
+            match self.ask(xid)? {
+                RunState::None if attempts < RUN_ATTEMPTS => {
                     self.retries += 1;
                     continue 'run;
                 }
-                Ok(RunState::None) => return Err(Fail::Soft(E_NOT_RUN.into())),
-                Err(Fail::Soft(_)) => return Err(Fail::Soft(E_RETRY_UNKNOWN.into())),
-                Err(fail) => return Err(fail),
+                state => break 'run self.outcome(state, E_TIMEOUT)?,
             }
         };
         // Phase 2: the command ran. Pull stdout and stderr; any soft failure
