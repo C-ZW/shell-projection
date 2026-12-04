@@ -176,6 +176,11 @@ impl Server {
         if session.generation != reference.generation || !session.driver.transport.connected() {
             return Err("STALE_SESSION: Reconnect and obtain a fresh session reference".into());
         }
+        // A serial console that fell back (reboot, logout) no longer has the
+        // shell this generation was issued for.
+        if session.gui_active.as_ref().is_some_and(|active| !active()) {
+            return Err("STALE_SESSION: The serial shell of this session was lost (logout or reboot). Call session_connect to take the console over again and obtain a fresh session reference".into());
+        }
         Ok(session)
     }
     fn list(&self) -> Value {
@@ -277,19 +282,24 @@ impl Server {
                     // again takes the (auto-)logged-in console over anew.
                     // A no-op while GUI mode is still active. A replacement
                     // shell is a new login, so it gets a fresh generation and
-                    // references from the previous login stop working.
+                    // references from the previous login stop working. The
+                    // generation changes before the takeover: if the takeover
+                    // or the probe fails, the previous login's references are
+                    // stale all the same (a retry then finds GUI mode held,
+                    // by the new shell, under the new generation).
                     if args["type"] == "serial" {
                         let held = s.gui_active.as_ref().is_some_and(|active| active());
+                        if !held {
+                            self.generation += 1;
+                            s.generation = self.generation;
+                            s.info = Value::Null;
+                        }
                         s.driver.transport.gui_mode(true)?;
                         s.info = s
                             .driver
                             .read
                             .invoke(ReadOperation::Info, Value::Null)?
                             .json()?;
-                        if !held {
-                            self.generation += 1;
-                            s.generation = self.generation;
-                        }
                     }
                     if s.fingerprint != fingerprint {
                         return Err("INVALID_REQUEST: SSH host fingerprint does not match the connected session".into());
@@ -703,10 +713,84 @@ mod tests {
         assert!(server.current(&reference(1)).is_ok());
         // The shell logged out; the console is taken over again.
         gui.store(false, Ordering::SeqCst);
+        assert!(server.current(&reference(1)).is_err(), "the shell was lost");
         let fresh = server.call("session_connect", args).unwrap();
+        // The takeover holds the new shell (the local stand-in transport does
+        // not track GUI mode; a serial transport would now report it).
+        gui.store(true, Ordering::SeqCst);
         let generation = fresh["session"]["generation"].as_u64().unwrap();
         assert_ne!(generation, 1, "the new login kept the old generation");
         assert!(server.current(&reference(1)).is_err());
         assert!(server.current(&reference(generation)).is_ok());
+    }
+
+    /// A serial console whose takeover works but whose probe fails.
+    struct Console(Arc<std::sync::atomic::AtomicBool>);
+    impl shell_projection_core::transport::Transport for Console {
+        fn exec(
+            &self,
+            _: &str,
+            _: shell_projection_core::transport::ExecOptions,
+        ) -> Result<shell_projection_core::transport::CommandOutput> {
+            Err("test: the probe failed".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn disconnect(&self) {}
+        fn supports_gui_mode(&self) -> bool {
+            true
+        }
+        fn gui_mode(&self, value: bool) -> Result<()> {
+            self.0.store(value, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The previous login's references are stale as soon as its shell is
+    /// lost, also when the takeover of the next shell succeeds but its probe
+    /// fails (GUI mode then stays active, and a retry finds it held).
+    #[test]
+    fn a_lost_serial_login_is_stale_even_if_the_next_probe_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let args = json!({"type":"serial","path":"/dev/test-console","baudRate":115200});
+        let id = profile_id(&args).unwrap();
+        // The shell of login 1 was lost: GUI mode is off.
+        let gui = Arc::new(AtomicBool::new(false));
+        let mut server = Server {
+            generation: 1,
+            ..Server::default()
+        };
+        server.sessions.insert(
+            id.clone(),
+            Session {
+                driver: Driver::new(Arc::new(Console(gui.clone())), Platform::Linux, "serial")
+                    .unwrap(),
+                generation: 1,
+                info: json!({"hostname":"login-1"}),
+                fingerprint: None,
+                gui_active: Some({
+                    let gui = gui.clone();
+                    Arc::new(move || gui.load(Ordering::SeqCst))
+                }),
+            },
+        );
+        let login_1: SessionRef = serde_json::from_value(json!({"id":id,"generation":1})).unwrap();
+        assert!(
+            server
+                .current(&login_1)
+                .err()
+                .is_some_and(|e| e.starts_with("STALE_SESSION:")),
+            "a reference to a lost shell"
+        );
+        for _ in 0..2 {
+            let error = server.call("session_connect", args.clone()).unwrap_err();
+            assert_eq!(error, "test: the probe failed");
+            assert!(gui.load(Ordering::SeqCst), "the takeover stays active");
+            assert!(server.current(&login_1).is_err(), "login 1 is still valid");
+            assert_ne!(server.sessions[&id].generation, 1);
+            // Nothing of login 1's probe is reported for the new shell.
+            assert_eq!(server.sessions[&id].info, Value::Null);
+        }
     }
 }

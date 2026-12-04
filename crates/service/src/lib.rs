@@ -136,7 +136,7 @@ pub struct Service {
     pub(crate) sessions: Mutex<HashMap<String, Arc<crate::Session>>>,
     pub(crate) device_dirty: Mutex<HashSet<String>>,
     pub(crate) generation: AtomicU64,
-    pub(crate) connect_gate: Mutex<()>,
+    pub(crate) connect_gate: Mutex<HashSet<String>>,
     pub(crate) store: Mutex<ConnectionStore>,
     pub(crate) webapps: Mutex<shell_projection_core::webapps::WebAppStore>,
     active: AtomicUsize,
@@ -236,7 +236,7 @@ impl Service {
             sessions: Mutex::new(HashMap::new()),
             device_dirty: Mutex::new(HashSet::new()),
             generation: AtomicU64::new(0),
-            connect_gate: Mutex::new(()),
+            connect_gate: Mutex::new(HashSet::new()),
             store: Mutex::new(ConnectionStore::new(&directory)),
             webapps: Mutex::new(shell_projection_core::webapps::WebAppStore::new(&directory)),
             active: AtomicUsize::new(0),
@@ -500,9 +500,9 @@ mod tests {
                 profile: json!({"type":"ssh","label":label}),
                 info: Mutex::new(Value::Null),
                 profile_id: id.into(),
-                driver: Driver::macos().unwrap(),
+                driver: Driver::macos().unwrap().into(),
                 generation: 1,
-                writes: Mutex::new(()),
+                writes: Default::default(),
                 serial: None,
             });
             self.service
@@ -591,9 +591,9 @@ mod tests {
                 profile: json!({"type":"ssh","label":"A again"}),
                 info: Mutex::new(Value::Null),
                 profile_id: "profile-a".into(),
-                driver: Driver::macos().unwrap(),
+                driver: Driver::macos().unwrap().into(),
                 generation: 2,
-                writes: Mutex::new(()),
+                writes: Default::default(),
                 serial: None,
             });
             let start = Arc::new(std::sync::Barrier::new(2));

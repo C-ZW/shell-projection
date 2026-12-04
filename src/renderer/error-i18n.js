@@ -169,6 +169,7 @@ const errorI18nExact = new Map([
   ['內容搜尋需要 grep', 'Content search requires grep on the device.'],
   ['此 session 未提供內容搜尋（需要 grep）', 'Content search is unavailable for this session; grep is required.'],
   ['此 session 未提供此操作', 'This operation is unavailable for this session.'],
+  ['裝置尚未完成探測', 'The device has not been probed yet.'],
   ['此 target 不支援私有傳輸目錄', 'This device does not support private transfer directories.'],
   ['此 ReadSource 未實作此操作', 'This read source does not implement the operation.'],
   ['此 WriteSource 未實作此操作', 'This write source does not implement the operation.'],

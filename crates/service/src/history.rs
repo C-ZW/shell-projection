@@ -236,7 +236,7 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
         source,
         &request.operation,
         device.as_deref(),
-        current.as_ref().map(|current| &current.driver),
+        current.as_ref().map(|current| &*current.driver),
         request.input,
     )?;
     if let Some(current) = &current
@@ -459,9 +459,9 @@ mod tests {
             profile: json!({"type":"local","label":"Local"}),
             info: std::sync::Mutex::new(json!({"hostname":"test-host"})),
             profile_id: "local".into(),
-            driver,
+            driver: driver.into(),
             generation: 1,
-            writes: std::sync::Mutex::new(()),
+            writes: Default::default(),
             serial: None,
         };
         assert!(apply_to_session(&history, &current).is_none());
@@ -504,9 +504,9 @@ mod tests {
             profile: json!({"type":"local","label":"Local"}),
             info: Mutex::new(json!({"hostname":"test-host"})),
             profile_id: "local".into(),
-            driver,
+            driver: driver.into(),
             generation: 1,
-            writes: Mutex::new(()),
+            writes: Default::default(),
             serial: None,
         });
         let sessions = Mutex::new(HashMap::<String, Arc<Session>>::new());
