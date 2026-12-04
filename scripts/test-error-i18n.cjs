@@ -21,7 +21,7 @@ assert.equal(translate('LIMIT_EXCEEDED: 單檔上限 64 GiB'), 'LIMIT_EXCEEDED: 
 assert.equal(translate('命令失敗 (137)'), 'The command failed (exit status 137).');
 assert.equal(translate('INVALID_REQUEST: files.install 不接受欄位 expectedSha256'), 'INVALID_REQUEST: files.install does not accept the field expectedSha256.');
 assert.equal(translate('寫入不完整，未建立檔案'), 'The write was incomplete, so the file was not created.');
-assert.equal(translate('Serial 傳輸重試次數已用盡，已關閉連線'), 'Serial transfer retries were exhausted. The connection was closed.');
+assert.equal(translate('Serial 傳輸重試次數已用盡：Target shell 對中斷與同步探測都沒有回應（可能有程式正在讀取主控台輸入），已關閉連線'), 'Serial transfer retries were exhausted: the device shell answered neither interrupts nor synchronization probes (a program may be reading the console). The connection was closed.');
 assert.equal(translate('Target 缺少 base64、od 或 hexdump，無法啟用 Serial GUI 模式'), 'The device has none of base64, od or hexdump, so serial GUI mode cannot be enabled.');
 assert.equal(translate('Serial 命令逾時，已中斷命令'), 'The serial command timed out and was interrupted.');
 assert.equal(translate('Serial 逾時或中斷，結果未知；已關閉連線：serial link closed'), 'Serial communication timed out or was interrupted. The connection was closed; the result is unknown.\nOriginal diagnostic: serial link closed');
