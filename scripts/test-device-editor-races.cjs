@@ -636,6 +636,55 @@ const tests = {
     await r.uploadFiles();
     assert.deepEqual(h.picks, ['device-pick-files'], 'with local tools the picker opens');
   },
+  // A task that ends without setting a status of its own must not leave the footer on "Running…".
+  async 'a finished or cancelled task never leaves the status on Running'() {
+    const h = setup(), r = h.runtime;
+    r.create('files'); r.listing = { path: '/root', entries: [{ path: '/root/x', name: 'x', type: 'file' }] };
+    const status = r.tools.get('files').status;
+    status.textContent = 'before';
+    const rename = r.renameFile(r.listing.entries[0]);
+    (await h.nextAsk('rename dialog')).resolve(null); await rename;
+    assert.equal(status.textContent, 'before', 'a cancelled dialog restores the status');
+    await r.task('files', async () => 'done');
+    assert.equal(status.textContent, 'before', 'a task that returns a value restores the status');
+    await r.task('files', async () => { r.setStatus('files', 'mine'); });
+    assert.equal(status.textContent, 'mine', 'a status set by the task is kept');
+    await r.task('files', async () => { throw new Error('boom'); });
+    assert.equal(status.textContent, 'boom', 'a failure keeps its message');
+  },
+  // Delete sends the signature it read, so a file replaced after the stat is not removed.
+  async 'delete passes the stat signature of a regular file'() {
+    const h = setup(), r = h.runtime;
+    r.create('files'); r.loadFiles = async () => {};
+    r.listing = { path: '/root', entries: [{ path: '/root/f', name: 'f', type: 'file' }, { path: '/root/d', name: 'd', type: 'directory' }] };
+    r.selection = new Set(['/root/f', '/root/d']);
+    const deleting = r.deleteFiles();
+    (await h.nextAsk('delete confirmation')).resolve(true);
+    (await h.request('files.stat', 'stat f')).resolve({ type: 'file', signature: 'file:abc' });
+    const file = await h.request('files.remove', 'remove f');
+    assert.deepEqual(JSON.parse(JSON.stringify(file.input)), { path: '/root/f', directory: false, expected: 'file:abc' });
+    file.resolve(null);
+    (await h.request('files.stat', 'stat d')).resolve({ type: 'directory', signature: 'dir:abc' });
+    const dir = await h.request('files.remove', 'remove d');
+    assert.deepEqual(JSON.parse(JSON.stringify(dir.input)), { path: '/root/d', directory: true });
+    dir.resolve(null); await deleting;
+  },
+  // Without PC-side tools (web server on Linux) Open With does not offer the external editor.
+  async 'open with hides the external editor without local tools'() {
+    const h = setup(), r = h.runtime, offered = [];
+    const document = vm.runInContext('document', h.context);
+    document.documentElement = { dataset: { localTools: 'false' } };
+    h.context.chooseFileOption = async (_title, options) => { offered.push(options.map(option => option[0])); return null; };
+    await r.openWith({ path: '/root/x', name: 'x', type: 'file' });
+    assert.ok(!offered[0].includes('external'), `offered: ${offered[0]}`);
+    // A stored association of 'external' does not start the download either.
+    let started = 0; h.context.openExternalEditor = () => { started++; };
+    r.open = () => {}; r.openEntry({ path: '/root/x', name: 'x', type: 'file' }, 'external');
+    assert.equal(started, 0, 'the external editor was started');
+    document.documentElement.dataset.localTools = 'true';
+    await r.openWith({ path: '/root/x', name: 'x', type: 'file' });
+    assert.ok(offered[1].includes('external'), 'offered with local tools');
+  },
 };
 
 (async () => {
