@@ -159,7 +159,7 @@ class DeviceApp {
       if (this.pending.has(view)) { toast(t("操作執行中，請稍候","An operation is running. Please wait.")); return false; }
       if (view === 'editor' && this.dirty()) {
         if (!await ask(t("關閉 {device} 的編輯器？","Close the editor for {device}?",{device:this.entry.profile.label}), t("未儲存的內容將被放棄，裝置連線保持。","Unsaved edits will be discarded. The device will stay connected."), { danger: true, confirm: t("放棄變更","Discard Changes") })) return false;
-        this.discardDocuments(); this.editorText.value = this.file.content; this.updateEditor(); await trackDeviceDirty(this.editorId, false);
+        this.discardDocuments(); this.updateEditor(); await trackDeviceDirty(this.editorId, false);
       }
       return true;
     };

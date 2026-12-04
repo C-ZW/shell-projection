@@ -525,6 +525,31 @@ const tests = {
       assert.equal(h.picks.length, 0, `${label} opened a picker while offline`);
     }
   },
+  // Closing the editor window with unsaved text asks first; only an accepted discard resets the text,
+  // and a dirty background tab with no current file (the current document was closed) must not throw.
+  async 'closing the editor window asks before discarding and survives having no current file'() {
+    const h = setup(), r = h.runtime;
+    const close = () => vm.runInContext('windows', h.context).windows.get(r.editorId).beforeClose();
+    await h.open('/a.txt', 'one\n');
+    h.type('typed\n');
+    let closing = close();
+    (await h.nextAsk('discard prompt')).resolve(false);
+    assert.equal(await closing, false);
+    assert.equal(r.editorText.value, 'typed\n', 'a declined discard keeps the unsaved text');
+    closing = close();
+    (await h.nextAsk('discard prompt again')).resolve(true);
+    assert.equal(await closing, true);
+    assert.equal(r.editorText.value, 'one\n');
+    h.type('typed again\n');
+    await h.open('/b.txt', 'two\n');
+    r.documents.get('/a.txt').value = 'unsaved background text\n';
+    r.currentDocument = null; r.file = null; r.editorText.value = '';
+    assert.ok(r.dirty(), 'a background tab with unsaved text is dirty');
+    closing = close();
+    (await h.nextAsk('discard prompt without a current file')).resolve(true);
+    assert.equal(await closing, true);
+    assert.equal(r.documents.get('/a.txt').value, 'one\n');
+  },
 };
 
 (async () => {
