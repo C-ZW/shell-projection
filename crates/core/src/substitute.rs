@@ -375,7 +375,14 @@ else record 32; u=$((u+s)); printf 'F%s\\000%s\\n' \"$f\" \"$s\"; cat \"$f\"; e=
                     search.skipped_budget += 1;
                 }
                 b'!' => search.walk_cut = true,
-                b'U' => search.skipped_unreadable += 1,
+                // Named in the warning like the walk's unreadable folders.
+                b'U' => {
+                    search.skipped_unreadable += 1;
+                    search.stderr.push_str(&format!(
+                        "permission denied: {}\n",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
                 b'B' => search.skipped_large += 1,
                 b'F' => {
                     let parsed = (|| {

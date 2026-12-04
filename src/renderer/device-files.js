@@ -33,15 +33,21 @@ function renderJobs() {
   const list=$('#file-jobs');if(!list)return;list.replaceChildren();
   for(const job of [...fileJobs.entries.values()].reverse()) {
     const row=element('article',undefined,'webapp-row');const info=element('div',undefined,'webapp-info');
-    const title=job.kind==='search'?t("搜尋 {path}","Search {path}",{path:job.input.root}):t("{action} {count} 個項目 → {path}","{action} {count} items → {path}",{action:job.input.cut?t("移動","Move"):t("複製","Copy"),count:job.input.paths.length,path:job.input.directory});
+    const title=job.kind==='search'?t("搜尋 {path}","Search {path}",{path:job.input.root}):t("{action} {count} 個項目 → {path}","{action} {count} items → {path}",{action:job.input.cut?t("移動","Move"):t("複製","Copy"),count:job.input.paths.length+(job.input.finish?.length||0),path:job.input.directory});
     info.append(element('strong',title),element('small',`${({running:t("執行中","Running"),completed:t("完成","Completed"),failed:t("失敗","Failed"),cancelled:t("已取消","Cancelled")})[job.state]} · ${({copying:t('複製中','Copying'),verifying:t('驗證中','Verifying'),committed:t('已寫入','Written')})[job.phase]||job.phase||''}`));
     if(job.kind==='transfer') {const progress=element('progress');progress.max=job.total||1;progress.value=job.bytes||0;info.append(progress,element('small',t("{bytes} / {total} · {completed} 完成，{skipped} 略過","{bytes} / {total} · {completed} completed, {skipped} skipped",{bytes:bytes(job.bytes||0),total:bytes(job.total||0),completed:job.completedPaths.length,skipped:job.skippedPaths.length})));}
     if(job.error)info.append(element('small',localizeError(job.error,job.code)));
     const actions=element('div',undefined,'webapp-actions');
     if(job.state==='running')actions.append(button(t("取消","Cancel"),()=>work(t("取消工作…","Cancelling job…"),()=>api['device-job-cancel']({id:job.id}))));
     if(['failed','cancelled'].includes(job.state))actions.append(button(t("重試","Retry"),()=>work(t("重試工作…","Retrying job…"),async()=>{
-      const input=structuredClone(job.input);if(job.kind==='transfer')input.paths=input.paths.filter(path=>!job.completedPaths.includes(path));
-      if(job.kind==='transfer'&&!input.paths.length)return;
+      const input=structuredClone(job.input);
+      if(job.kind==='transfer'){
+        // A cut root whose copy was installed but whose source remains: Retry only finishes the removal.
+        const pending=input.cut?[...(input.finish||[]),...(job.copiedPaths||[])].filter(item=>!job.completedPaths.includes(item.path)):[];
+        input.paths=input.paths.filter(path=>!job.completedPaths.includes(path)&&!pending.some(item=>item.path===path));
+        if(pending.length)input.finish=pending;else delete input.finish;
+      }
+      if(job.kind==='transfer'&&!input.paths.length&&!input.finish)return;
       await startFileJob({kind:job.kind,source:job.source,destination:job.destination,input});
     })));
     row.append(info,actions);list.append(row);

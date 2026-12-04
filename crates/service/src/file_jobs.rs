@@ -2,7 +2,7 @@ use crate::{Event, Result, Service, devices, valid_session};
 use serde_json::{Value, json};
 use shell_projection_core::{
     api::{SessionRef, require},
-    file_jobs::{TransferOptions, transfer},
+    file_jobs::{PendingRemoval, TransferOptions, transfer_with_pending},
     operations::ReadOperation as R,
 };
 use std::{
@@ -34,6 +34,16 @@ pub(crate) fn publish(service: &Service, job: &Job, patch: Value) {
                     .as_array_mut()
                     .unwrap()
                     .push(value.clone());
+            } else if key == "copied" {
+                // Installed copies. A cut root listed here but not completed
+                // still has its source: Retry only finishes the removal.
+                if !status["copiedPaths"].is_array() {
+                    status["copiedPaths"] = json!([]);
+                }
+                status["copiedPaths"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"path":value,"target":patch["target"]}));
             } else {
                 status[key] = value.clone();
             }
@@ -109,12 +119,19 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
         ] {
             require(&caps, op)?;
         }
-        let opts: TransferOptions = serde_json::from_value(payload["input"].clone())
-            .map_err(|_| "INVALID_REQUEST: 傳輸參數格式無效")?;
+        // `finish`: cut roots whose copy an earlier job installed (Retry).
+        let mut input = payload["input"].clone();
+        let finish = match input.as_object_mut().and_then(|o| o.remove("finish")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value::<Vec<PendingRemoval>>(value)
+                .map_err(|_| "INVALID_REQUEST: 傳輸參數格式無效")?,
+        };
+        let opts: TransferOptions =
+            serde_json::from_value(input).map_err(|_| "INVALID_REQUEST: 傳輸參數格式無效")?;
         if opts.cut {
             require(&source_caps, "files.remove")?;
         }
-        Some(opts)
+        Some((opts, finish))
     } else if kind == "search" {
         require(&source_caps, "files.search")?;
         if payload["input"]["mode"] == "content" && source_caps["limits"]["searchContent"] != true {
@@ -145,7 +162,7 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
     let job = Arc::new(Job {
         cancel: AtomicBool::new(false),
         status: Mutex::new(
-            json!({"id":id,"kind":kind,"state":"running","source":payload["source"],"destination":payload["destination"],"input":payload["input"],"bytes":0,"total":0,"completedPaths":[],"skippedPaths":[]}),
+            json!({"id":id,"kind":kind,"state":"running","source":payload["source"],"destination":payload["destination"],"input":payload["input"],"bytes":0,"total":0,"completedPaths":[],"skippedPaths":[],"copiedPaths":[]}),
         ),
     });
     jobs.insert(id, job.clone());
@@ -168,7 +185,7 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
         };
         let result = (|| -> Result<Value> {
             check()?;
-            if let Some(options) = options {
+            if let Some((options, finish)) = options {
                 let dest = destination.as_ref().unwrap();
                 let _source = source
                     .writes
@@ -183,10 +200,11 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
                             .map_err(|_| "目的裝置正在修改，請稍後重試")?,
                     )
                 };
-                transfer(
+                transfer_with_pending(
                     &source.driver,
                     &dest.driver,
                     &options,
+                    &finish,
                     source.profile_id == dest.profile_id,
                     &check,
                     &|patch| publish(&handle, &job, patch),
@@ -305,19 +323,39 @@ mod tests {
 
     /// The renderer's Retry (device-files.js) re-submits the stored job:
     /// `{kind, source: job.source, destination: job.destination, input}` with the
-    /// completed roots removed from `input.paths`.
+    /// completed roots removed from `input.paths`. For a cut, roots that were
+    /// copied (or were already pending) but not completed move to
+    /// `input.finish`, so only their removal is finished.
     #[cfg(target_os = "macos")]
     fn retry_request(job: &Value) -> Value {
         let mut input = job["input"].clone();
         let completed = job["completedPaths"].as_array().unwrap().clone();
+        let pending: Vec<Value> = if input["cut"] == true {
+            input["finish"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(job["copiedPaths"].as_array().into_iter().flatten())
+                .filter(|item| !completed.contains(&item["path"]))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         input["paths"] = json!(
             input["paths"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|path| !completed.contains(path))
+                .filter(|path| !completed.contains(path)
+                    && !pending.iter().any(|item| item["path"] == **path))
                 .collect::<Vec<_>>()
         );
+        if pending.is_empty() {
+            input.as_object_mut().unwrap().remove("finish");
+        } else {
+            input["finish"] = json!(pending);
+        }
         json!({"apiVersion":1,"kind":job["kind"],"source":job["source"],"destination":job["destination"],"input":input})
     }
 
@@ -395,6 +433,75 @@ mod tests {
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, ["first.txt", "second.txt"]);
+        service.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A cut whose copy was installed but whose source could not be removed:
+    /// Retry finishes the removal; it does not copy the source a second time.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retry_of_a_cut_whose_removal_failed_only_removes_the_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "sp-service-job-cut-retry-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let data = root.join("data");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        for directory in [&data, &source, &destination] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let file = source.join("moved.txt");
+        std::fs::write(&file, "moved\n").unwrap();
+        // The source folder is read-only: the copy is installed, `rm` fails.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data,
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let local = crate::connect(&service, json!({"type":"local"})).unwrap();
+        let session = json!({"id":local["profile"]["id"],"generation":local["generation"]});
+        let input = json!({
+            "paths":[file.to_str().unwrap()],
+            "directory":destination.to_str().unwrap(),
+            "conflict":"rename",
+            "cut":true
+        });
+        let started = dispatch(
+            &service,
+            "device-job-start",
+            json!({"apiVersion":1,"kind":"transfer","source":session,"destination":session,"input":input}),
+        )
+        .unwrap();
+        let job = wait_for_end(&service, started["id"].as_u64().unwrap());
+        assert_eq!(job["state"], "failed", "{job}");
+        assert_eq!(
+            std::fs::read_to_string(destination.join("moved.txt")).unwrap(),
+            "moved\n"
+        );
+        assert!(file.exists());
+
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let retried = dispatch(&service, "device-job-start", retry_request(&job))
+            .unwrap_or_else(|error| panic!("Retry was refused: {error}"));
+        let job = wait_for_end(&service, retried["id"].as_u64().unwrap());
+        let names = std::fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["moved.txt"], "Retry copied the source again: {job}");
+        assert_eq!(job["state"], "completed", "{job}");
+        assert!(!file.exists(), "{job}");
         service.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

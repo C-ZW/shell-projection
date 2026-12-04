@@ -18,6 +18,14 @@ pub struct TransferOptions {
     #[serde(default)]
     pub cut: bool,
 }
+/// A cut root whose copy an earlier job installed (its `copied` progress
+/// event names both) but whose source it did not finish removing.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingRemoval {
+    pub path: String,
+    pub target: String,
+}
 /// Transfers compare signatures to detect conflicts and source changes, so
 /// they ask for content-strength signatures.
 fn stat(driver: &Driver, path: &str) -> Result<Value> {
@@ -62,6 +70,29 @@ fn hash(driver: &Driver, path: &str, size: u64, check: &dyn Fn() -> Result<()>) 
     }
     Ok(format!("{:x}", digest.finalize()))
 }
+/// Content of a regular file whose stat size is 0. Pseudo files (those under
+/// /proc, for example) report 0 whatever they hold, so the size cannot bound
+/// the read: `cat` reads to the end, at most 16 MiB. A really empty file
+/// costs one empty read.
+fn read_unsized(driver: &Driver, path: &str) -> Result<Vec<u8>> {
+    driver.read.invoke(R::Download, json!(path))?.bytes()
+}
+/// SHA-256 of the content of a regular file whose stat size is `size`.
+fn content_digest(
+    driver: &Driver,
+    path: &str,
+    size: u64,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<String> {
+    if size == 0 {
+        check()?;
+        Ok(format!("{:x}", Sha256::digest(read_unsized(driver, path)?)))
+    } else {
+        hash(driver, path, size, check)
+    }
+}
+/// A cut source changed after it was copied (or no longer matches the copy).
+const CUT_CHANGED: &str = "CONFLICT: 複製成功，但來源已變更；未完成剪下";
 struct Item {
     path: String,
     relative: String,
@@ -70,10 +101,10 @@ struct Item {
 }
 fn verify_source(driver: &Driver, item: &Item, check: &dyn Fn() -> Result<()>) -> Result<()> {
     if stat(driver, &item.path)?["signature"] != item.metadata["signature"] {
-        return Err("CONFLICT: 複製成功，但來源已變更；未完成剪下".into());
+        return Err(CUT_CHANGED.into());
     }
     if let Some(expected) = &item.digest {
-        let digest = hash(
+        let digest = content_digest(
             driver,
             &item.path,
             item.metadata["size"].as_u64().ok_or("檔案大小無效")?,
@@ -128,6 +159,78 @@ fn enumerate(driver: &Driver, root: &str, check: &dyn Fn() -> Result<()>) -> Res
     }
     Ok(items)
 }
+/// Remove the enumerated source tree of a cut, deepest entries first. Every
+/// original is verified before anything is deleted. Each file is verified
+/// again right before its removal (signature, and content against the copied
+/// digest) and removed with its signature as `expected`, so the removing
+/// command itself re-tests it: a file replaced after its verification is
+/// kept. The re-test and `rm` are still not an atomic compare-and-delete.
+/// Directories are removed with `rmdir`, which refuses any directory that is
+/// not empty. Their signatures are not re-tested: a directory's signature
+/// changes as its children are removed, and an empty directory holds no
+/// data. No recursive `rm` is used.
+fn remove_source(source: &Driver, items: &[Item], check: &dyn Fn() -> Result<()>) -> Result<()> {
+    for item in items {
+        check()?;
+        verify_source(source, item, check)?;
+    }
+    for item in items.iter().rev() {
+        check()?;
+        let file = item.metadata["type"] == "file";
+        let mut input = json!({"path":item.path,"directory":!file});
+        if file {
+            verify_source(source, item, check)?;
+            input["expected"] = item.metadata["signature"].clone();
+        }
+        source.write.invoke(W::Remove, input).map_err(|error| {
+            if error.starts_with("CONFLICT") {
+                CUT_CHANGED.into()
+            } else {
+                error
+            }
+        })?;
+    }
+    Ok(())
+}
+/// Finish a cut whose copy of `root` an earlier job installed at `target`:
+/// the source is removed only where every entry still matches the copy (same
+/// type; files with the same content), so the data stays at `target`. A root
+/// that no longer exists was already removed.
+fn finish_removal(
+    source: &Driver,
+    destination: &Driver,
+    root: &str,
+    target: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    if stat(source, root)?["exists"] != true {
+        return Ok(());
+    }
+    let mut items = enumerate(source, root, check)?;
+    for item in &mut items {
+        check()?;
+        let copy = if item.relative.is_empty() {
+            target.to_owned()
+        } else {
+            path_join(target, &item.relative)
+        };
+        let installed = stat(destination, &copy)?;
+        if installed["exists"] != true || installed["type"] != item.metadata["type"] {
+            return Err(CUT_CHANGED.into());
+        }
+        if item.metadata["type"] != "file" {
+            continue;
+        }
+        let size = item.metadata["size"].as_u64().ok_or("檔案大小無效")?;
+        let digest = content_digest(source, &item.path, size, check)?;
+        let copy_size = installed["size"].as_u64().ok_or("檔案大小無效")?;
+        if content_digest(destination, &copy, copy_size, check)? != digest {
+            return Err(CUT_CHANGED.into());
+        }
+        item.digest = Some(digest);
+    }
+    remove_source(source, &items, check)
+}
 pub fn transfer(
     source: &Driver,
     destination: &Driver,
@@ -136,8 +239,30 @@ pub fn transfer(
     check: &dyn Fn() -> Result<()>,
     progress: &dyn Fn(Value),
 ) -> Result<()> {
-    if options.paths.is_empty()
-        || options.paths.len() > 256
+    transfer_with_pending(
+        source,
+        destination,
+        options,
+        &[],
+        same_session,
+        check,
+        progress,
+    )
+}
+/// [`transfer`], first finishing the removal of `pending` cut roots (Retry
+/// of a cut whose copies were installed): nothing is copied again for them.
+pub fn transfer_with_pending(
+    source: &Driver,
+    destination: &Driver,
+    options: &TransferOptions,
+    pending: &[PendingRemoval],
+    same_session: bool,
+    check: &dyn Fn() -> Result<()>,
+    progress: &dyn Fn(Value),
+) -> Result<()> {
+    if (options.paths.is_empty() && pending.is_empty())
+        || options.paths.len() + pending.len() > 256
+        || (!pending.is_empty() && !options.cut)
         || !matches!(
             options.conflict.as_str(),
             "skip" | "rename" | "overwrite" | "error"
@@ -155,15 +280,36 @@ pub fn transfer(
         .iter()
         .map(|p| absolute_path(p))
         .collect::<Result<_>>()?;
-    for (i, path) in roots.iter().enumerate() {
-        if path == "/"
-            || roots
+    let pending: Vec<(String, String)> = pending
+        .iter()
+        .map(|p| Ok((absolute_path(&p.path)?, absolute_path(&p.target)?)))
+        .collect::<Result<_>>()?;
+    let all: Vec<&String> = roots.iter().chain(pending.iter().map(|(p, _)| p)).collect();
+    for (i, path) in all.iter().enumerate() {
+        if *path == "/"
+            || all
                 .iter()
                 .enumerate()
                 .any(|(j, p)| j != i && (path == p || path.starts_with(&format!("{p}/"))))
         {
             return Err("INVALID_REQUEST: 來源不能重複或包含彼此".into());
         }
+    }
+    for (root, target) in &pending {
+        // Comparing a source with itself (or its own subtree) would delete
+        // the only copy.
+        if same_session
+            && (target == root
+                || target.starts_with(&format!("{root}/"))
+                || root.starts_with(&format!("{target}/")))
+        {
+            return Err("INVALID_REQUEST: 不能貼到原位置或來源的子資料夾".into());
+        }
+    }
+    for (root, target) in pending {
+        check()?;
+        finish_removal(source, destination, &root, &target, check)?;
+        progress(json!({"completed":root,"target":target}));
     }
     for root in roots {
         check()?;
@@ -211,7 +357,7 @@ pub fn transfer(
         if existing["exists"] == true && items[0].metadata["type"] != "file" {
             return Err("CONFLICT: 不以資料夾覆寫檔案".into());
         }
-        let total: u64 = items
+        let mut total: u64 = items
             .iter()
             .filter(|i| i.metadata["type"] == "file")
             .map(|i| i.metadata["size"].as_u64().unwrap_or(0))
@@ -246,20 +392,40 @@ pub fn transfer(
                     continue;
                 }
                 let size = item.metadata["size"].as_u64().ok_or("檔案大小無效")?;
+                // A stat size of 0 does not prove a file empty (procfs): read
+                // such a file to its end and copy what was read.
+                let whole = if size == 0 {
+                    check()?;
+                    let data = read_unsized(source, &item.path)?;
+                    total += data.len() as u64;
+                    Some(data)
+                } else {
+                    None
+                };
+                let length = whole.as_ref().map_or(size, |data| data.len() as u64);
                 let mut offset = 0;
                 let mut digest = Sha256::new();
-                while offset < size {
+                while offset < length {
                     check()?;
-                    let data = source
-                        .read
-                        .invoke(
-                            R::Chunk,
-                            json!({"path":item.path,"index":offset / CHUNK as u64}),
-                        )?
-                        .bytes()?;
-                    if data.len() != (size - offset).min(CHUNK as u64) as usize {
-                        return Err("CONFLICT: 來源內容已變更".into());
-                    }
+                    let data = match &whole {
+                        Some(whole) => {
+                            let start = offset as usize;
+                            whole[start..(start + CHUNK).min(whole.len())].to_vec()
+                        }
+                        None => {
+                            let data = source
+                                .read
+                                .invoke(
+                                    R::Chunk,
+                                    json!({"path":item.path,"index":offset / CHUNK as u64}),
+                                )?
+                                .bytes()?;
+                            if data.len() != (size - offset).min(CHUNK as u64) as usize {
+                                return Err("CONFLICT: 來源內容已變更".into());
+                            }
+                            data
+                        }
+                    };
                     check()?;
                     destination.write.invoke(
                         W::Append,
@@ -279,9 +445,9 @@ pub fn transfer(
                 // A metadata-only fallback signature cannot see same-second,
                 // same-size edits; re-read the source so the copy stays content-verified.
                 if stat(source, &item.path)?["signature"] != item.metadata["signature"]
-                    || hash(destination, &path, size, check)? != expected
+                    || hash(destination, &path, length, check)? != expected
                     || (crate::substitute::weak_signature(&item.metadata["signature"])
-                        && hash(source, &item.path, size, check)? != expected)
+                        && content_digest(source, &item.path, size, check)? != expected)
                 {
                     return Err("CONFLICT: 傳輸驗證失敗，來源保留".into());
                 }
@@ -320,26 +486,7 @@ pub fn transfer(
             }
             progress(json!({"copied":root,"target":target,"phase":"committed"}));
             if options.cut {
-                // Validate every original before deleting anything. Remove only the enumerated files;
-                // rmdir refuses directories changed by another process. No recursive rm is used.
-                for item in &items {
-                    check()?;
-                    verify_source(source, item, check)?;
-                }
-                for item in items.iter().rev() {
-                    check()?;
-                    // Other files may have changed while the rest of the tree was hashed.
-                    // Recheck each file immediately before removal. This narrows the race;
-                    // the final check and rm are still not an atomic compare-and-delete.
-                    // Directory signatures change as children are removed; rmdir handles them.
-                    if item.digest.is_some() {
-                        verify_source(source, item, check)?;
-                    }
-                    source.write.invoke(
-                        W::Remove,
-                        json!({"path":item.path,"directory":item.metadata["type"]=="directory"}),
-                    )?;
-                }
+                remove_source(source, &items, check)?;
             }
             progress(json!({"completed":root,"target":target,"bytes":bytes_done,"total":total}));
             Ok(())

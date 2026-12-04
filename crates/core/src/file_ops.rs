@@ -14,6 +14,7 @@ pub const CHUNK: usize = 256 * 1024;
 const FILE_CHANGED: &str = "CONFLICT: 檔案已變更或是符號連結，請重新讀取資訊";
 const EXISTS: &str = "CONFLICT: 目的項目已存在";
 const DESTINATION_CHANGED: &str = "CONFLICT: 目的項目已變更或不是一般檔案";
+const INCOMPLETE: &str = "寫入不完整，未建立檔案";
 /// Marks the content digest inside a strong native signature.
 pub(crate) const NATIVE_DIGEST: &str = "|sha256:";
 /// Shell test that the quoted path `p` is a regular file, not a symbolic link.
@@ -199,11 +200,29 @@ impl ShellTarget {
     /// The shell prefix of [`Self::unchanged_guard`], for a signature that
     /// was already compared.
     pub(crate) fn retest(&self, path: &str, expected: &Value) -> Result<String> {
+        if !expected.as_str().is_some_and(|s| s.starts_with("file:")) {
+            return Err(FILE_CHANGED.into());
+        }
+        self.retest_entry(path, expected)
+    }
+    /// Like [`Self::retest`] for the signature of a regular file, a
+    /// directory or a special file (never a symbolic link): the prefix
+    /// re-tests the type and the signature inside the mutating command.
+    pub(crate) fn retest_entry(&self, path: &str, expected: &Value) -> Result<String> {
         let signature = expected.as_str().ok_or(FILE_CHANGED)?;
         let changed = || FILE_CHANGED.to_string();
         let p = quote(path);
-        let mut test = regular_file(&p);
-        let file = signature.strip_prefix("file:").ok_or_else(changed)?;
+        let (kind, file) = signature.split_once(':').ok_or_else(changed)?;
+        // The type test, and the type column of `ls -l` as a case pattern.
+        let (mut test, type_column) = match kind {
+            "file" => (regular_file(&p), "-"),
+            "directory" => (format!("[ -d {p} ] && [ ! -L {p} ]"), "d"),
+            "special" => (
+                format!("[ -e {p} ] && [ ! -L {p} ] && [ ! -f {p} ] && [ ! -d {p} ]"),
+                "[bcps]",
+            ),
+            _ => return Err(changed()),
+        };
         if let Some(format) = native_format(&self.plan("files.stat")?.method) {
             let (line, hex) = match file.split_once(NATIVE_DIGEST) {
                 Some((line, hex)) => (line, Some(hex)),
@@ -238,10 +257,11 @@ impl ShellTarget {
             for (index, value) in columns.iter().enumerate() {
                 let n = index + 1;
                 if value.is_empty() {
-                    // The permission column, possibly followed by an ACL marker.
+                    // The type and permission column, possibly followed by an
+                    // ACL marker.
                     test += &format!(
-                        " && case \"${n}\" in {}*) :;; *) false;; esac",
-                        quote(&format!("-{}", mode_string(mode)))
+                        " && case \"${n}\" in {type_column}{}*) :;; *) false;; esac",
+                        quote(&mode_string(mode))
                     );
                 } else if *value != "?" {
                     test += &format!(" && [ \"${n}\" = {} ]", quote(value));
@@ -268,8 +288,35 @@ impl ShellTarget {
         if content.len() > crate::target::MAX_FILE || content.contains('\0') {
             return Err("文字內容無效或超過 1 MiB".into());
         }
+        // Write a private sibling first and publish it only when it holds all
+        // of the content, so a failed write (a full filesystem) leaves nothing
+        // at the name. The name is never opened: noclobber would still write
+        // into an existing FIFO or device. `ln` claims the name only if it is
+        // free; where hard links are unavailable (no `ln`, filesystems
+        // without them) the absence test and `mv` remain, which is not atomic.
+        let p = quote(&path);
+        let temp = crate::target::join(
+            crate::target::parent(&path),
+            &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
+        );
+        let t = quote(&temp);
+        let length = if self.facts()?.has("wc") {
+            format!(
+                "n=$(wc -c < {t}) || exit 1; [ \"$n\" -eq {} ] || {{ printf '%s' {} >&2; exit 1; }}; ",
+                content.len(),
+                quote(INCOMPLETE)
+            )
+        } else {
+            String::new()
+        };
+        let script = format!(
+            "{}umask 077; (set -C; : > {t}) || exit 1; trap {} 0; cat > {t} || exit 1; {length}if ln {t} {p} 2>/dev/null; then rm -f {t}; elif [ -e {p} ] || [ -L {p} ]; then printf '%s' {} >&2; exit 1; else mv -f {t} {p} || exit 1; fi; trap - 0",
+            fail_unless(&format!("[ ! -e {p} ] && [ ! -L {p} ]"), EXISTS),
+            quote(&format!("rm -f {t}")),
+            quote(EXISTS),
+        );
         self.checked(
-            &format!("umask 077; set -C; cat > {}", quote(&path)),
+            &script,
             ExecOptions {
                 input: content.as_bytes().to_vec(),
                 ..Default::default()
@@ -293,8 +340,12 @@ impl ShellTarget {
         {
             return Err(FILE_CHANGED.into());
         }
+        // Type and signature are re-tested in the command that changes the
+        // mode, so an entry replaced (by a link, say) after the comparison
+        // above is refused instead of having its mode, or its target's, set.
+        let guard = self.retest_entry(&path, &input["signature"])?;
         self.checked(
-            &format!("chmod {mode} {}", quote(&path)),
+            &format!("{guard}chmod {mode} {}", quote(&path)),
             ExecOptions::default(),
         )?;
         self.stat_file(&json!(path))
@@ -458,12 +509,14 @@ impl ShellTarget {
                     stdout.extend_from_slice(name.as_bytes());
                     stdout.push(0);
                 }
-                // Any file left unsearched makes the result incomplete.
+                // Any file left unsearched makes the result incomplete,
+                // including one that could not be read.
                 let partial = found.exhausted
                     || found.changed
                     || found.walk_cut
                     || found.skipped_large > 0
-                    || found.skipped_budget > 0;
+                    || found.skipped_budget > 0
+                    || found.skipped_unreadable > 0;
                 return self.search_result(
                     &root,
                     query,
