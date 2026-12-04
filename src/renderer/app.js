@@ -55,13 +55,15 @@ $('#menubar-windows').onclick = event => {
 $('#menu-desktop').onclick = () => { closeMenus(); windows.showDesktop(); };
 $('#menu-connect').onclick = () => { closeMenus(); openConnect(); };
 document.addEventListener('pointerdown', event => { if (!event.target.closest('.popup-menu, #system-menu-button, #menubar-windows')) closeMenus(); });
+// In a browser tab, Cmd/Ctrl+W and F11 belong to the browser (close tab, full screen).
+const browserOwnsKeys = document.documentElement.dataset.frontend === 'web';
 document.addEventListener('keydown', event => {
   if (document.querySelector('dialog[open]')) return;
   if (event.key === 'Escape') closeMenus();
   if ((event.metaKey || event.ctrlKey) && event.key === '`') { event.preventDefault(); windows.cycle(); }
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'w' && windows.active) { event.preventDefault(); windows.close(windows.active); }
+  if (!browserOwnsKeys && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'w' && windows.active) { event.preventDefault(); windows.close(windows.active); }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'm' && windows.active) { event.preventDefault(); windows.minimize(windows.active); }
-  if (event.key === 'F11') { event.preventDefault(); windows.showDesktop(); }
+  if (!browserOwnsKeys && event.key === 'F11') { event.preventDefault(); windows.showDesktop(); }
 });
 function tickClock() { $('#clock').textContent = new Date().toLocaleString(uiLocale(), { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false }); }
 tickClock(); setInterval(tickClock, 1000);

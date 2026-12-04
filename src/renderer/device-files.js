@@ -70,7 +70,8 @@ DeviceApp.prototype.buildFilesBrowser=function(body) {
   actions.append(button(t("家目錄","Home"),()=>this.loadFiles(this.entry.info?.home||'/')),button(t("桌面","Desktop"),()=>this.loadFiles(join(this.entry.info?.home||'/','Desktop'))));
   actions.append(button(t("新增 ▾","New ▾"),event=>deviceMenu(event,[[t("新增檔案…","New File…"),()=>this.newItem(false)],[t("新增資料夾…","New Folder…"),()=>this.newItem(true)]])));
   actions.append(button(local?t("從本機其他位置加入 ▾","Add from This Mac ▾"):t("從 PC 傳入此裝置 ▾","Upload from This Computer ▾"),event=>deviceMenu(event,[[t("選擇檔案…","Choose Files…"),()=>this.uploadFiles()],[t("選擇資料夾…","Choose Folder…"),()=>this.uploadFolder()]])));
-  actions.append(button(t("檔案工作","File Jobs"),()=>jobWindow()),button(t("外部編輯副本","External Editing Copies"),()=>openExternalCopies()));
+  const externalCopiesButton=button(t("外部編輯副本","External Editing Copies"),()=>openExternalCopies());externalCopiesButton.dataset.needs='external-editor';
+  actions.append(button(t("檔案工作","File Jobs"),()=>jobWindow()),externalCopiesButton);
   const filters=element('div',undefined,'list-toolbar');this.filter=element('input');this.filter.placeholder=t("篩選目前列表…","Filter this list…");this.filter.setAttribute('aria-label',t("篩選檔名","Filter filenames"));
   this.hiddenFiles=element('input');this.hiddenFiles.type='checkbox';const hidden=element('label');hidden.append(this.hiddenFiles,document.createTextNode(t(" 顯示隱藏檔"," Show hidden files")));
   this.sortFiles=selectField([['name',t("名稱","Name")],['type',t("類型","Type")],['size',t("大小","Size")],['modified',t("修改時間","Modified")]],t("排序","Sort"));this.selectionCount=element('span','','muted');

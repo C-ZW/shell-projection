@@ -289,7 +289,8 @@ class DeviceApp {
     };
     const reveal = () => api['console-log-reveal']({ id: this.id }).catch(error => toast(error.message, true));
     const actions = element('div', undefined, 'app-toolbar');
-    actions.append(button(t("重新整理","Refresh"), refresh), button(t("清除","Clear"), clear), button(t("在 Finder 顯示","Reveal in Finder"), reveal), keepLabel);
+    const revealButton = button(t("在 Finder 顯示","Reveal in Finder"), reveal); revealButton.dataset.needs = 'reveal-in-finder';
+    actions.append(button(t("重新整理","Refresh"), refresh), button(t("清除","Clear"), clear), revealButton, keepLabel);
     panel.append(actions, path, view, note); this.consoleLog = { panel, refresh };
     return panel;
   }

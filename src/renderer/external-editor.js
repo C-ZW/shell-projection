@@ -53,6 +53,7 @@ function openExternalEditor(runtime,entry) {
     finally {if(remote)await openExternalCopies();}
   });
 }
-$('#system-menu').insertBefore(button(t("外部編輯副本…", "External editing copies…"),()=>{closeMenus();openExternalCopies();}),$('#menu-desktop'));
+const externalCopiesMenuItem=button(t("外部編輯副本…", "External editing copies…"),()=>{closeMenus();openExternalCopies();});externalCopiesMenuItem.dataset.needs='external-editor';
+$('#system-menu').insertBefore(externalCopiesMenuItem,$('#menu-desktop'));
 
 api.subscribe('devices-changed',()=>{if(windows.windows.get('external-copies')?.open)refreshExternalCopies().catch(error=>toast(error.message,true));});
