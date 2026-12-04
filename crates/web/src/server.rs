@@ -216,7 +216,7 @@ impl Handle {
     }
     #[doc(hidden)]
     pub fn host(&self) -> WebHost {
-        WebHost(self.0.page.clone())
+        WebHost::for_controller(self.0.page.clone())
     }
 }
 
@@ -243,7 +243,7 @@ impl Server {
                 #[cfg(debug_assertions)]
                 test_root: config.test_root,
             },
-            Arc::new(WebHost(page.clone())),
+            Arc::new(WebHost::events_only(page.clone())),
         );
         let loopback = Loopback::new(port);
         let csp = format!(

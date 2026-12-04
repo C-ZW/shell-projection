@@ -106,9 +106,18 @@ function historyBusy(progress, action) {
   progress.dataset.n = String(Number(progress.dataset.n || 0) + 1); progress.hidden = false;
   return action().finally(() => { const n = Number(progress.dataset.n) - 1; progress.dataset.n = String(n); progress.hidden = n > 0 ? false : true; });
 }
+const historyRecordingControls = new Set();
+function syncHistoryRecordingControls() {
+  const checked = historyRecordingOn();
+  for (const box of historyRecordingControls) { box.checked = checked; box.disabled = !desktopPrefs.ready; }
+}
+desktopPrefs.loaded.then(syncHistoryRecordingControls);
 function historyRecordingToggle() {
-  const box = element('input'); box.type = 'checkbox'; box.checked = historyRecordingOn();
-  box.onchange = () => { desktopPrefs.value.historyRecording = box.checked; storeDesktopSettings(); };
+  const box = element('input'); box.type = 'checkbox'; historyRecordingControls.add(box); syncHistoryRecordingControls();
+  box.onchange = () => {
+    if (desktopPrefs.ready) { desktopPrefs.value.historyRecording = box.checked; storeDesktopSettings(); }
+    syncHistoryRecordingControls();
+  };
   const label = element('label', undefined, 'console-log-keep'); label.title = t("關閉後，之後的寫入不會記錄，也無法還原。","When off, later writes are not recorded and restores are unavailable.");
   label.append(box, ' ', t("記錄檔案歷史","Record file history"));
   return label;

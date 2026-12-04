@@ -21,9 +21,9 @@
 //!   prompts are answered false and requests in flight were answered into the
 //!   void, which the page reports as an unknown result. The page then
 //!   reconnects and re-reads devices and jobs, as after any lost connection.
-//! - A prompt belongs to the socket it was sent on: only that socket's reply
-//!   counts, and it is answered with false when that socket closes, when it
-//!   times out (then `prompt-cancel` is sent) or at shutdown.
+//! - A prompt belongs to the socket that requested the operation. It is only
+//!   sent to that socket while it holds the lease, and it is answered with
+//!   false when that socket closes, on timeout (`prompt-cancel`) or at shutdown.
 use serde_json::{Value, json};
 use shell_projection_service::{Event, Host, Prompt, Service};
 use std::{
@@ -316,7 +316,8 @@ impl Page {
         }
     }
     pub(crate) fn is_controller(&self, conn: ConnId) -> bool {
-        self.lock().controller == Some(conn)
+        let inner = self.lock();
+        !inner.shutting_down && inner.controller == Some(conn)
     }
     pub fn has_controller(&self) -> bool {
         self.lock().controller.is_some()
@@ -324,7 +325,7 @@ impl Page {
     /// Run `f` only while `conn` holds the lease, with the lease held still.
     pub(crate) fn with_controller<R>(&self, conn: ConnId, f: impl FnOnce() -> R) -> Option<R> {
         let inner = self.lock();
-        (inner.controller == Some(conn)).then(f)
+        (!inner.shutting_down && inner.controller == Some(conn)).then(f)
     }
     /// The socket is gone: free its lease (clearing the page state) and answer
     /// its prompts with false. Idempotent.
@@ -425,28 +426,27 @@ impl Page {
         true
     }
 
-    fn confirm(&self, prompt: Prompt) -> bool {
+    pub(crate) fn confirm_for(&self, conn: ConnId, prompt: Prompt) -> bool {
         let (reply, answer) = mpsc::sync_channel(1);
         let (id, outbox) = {
             let mut inner = self.lock();
-            if inner.shutting_down {
+            if inner.shutting_down || inner.controller != Some(conn) {
                 return false;
             }
-            let Some(conn) = inner.controller else {
-                return false;
-            };
             let Some(outbox) = inner.conns.get(&conn).map(|(c, _)| c.outbox.clone()) else {
                 return false;
             };
             inner.next_prompt += 1;
             let id = inner.next_prompt;
+            if !outbox.push(frame(&json!({
+                "type":"prompt","id":id,"title":prompt.title,"message":prompt.message,
+                "accept":prompt.accept,"cancel":prompt.cancel,
+            }))) {
+                return false;
+            }
             inner.prompts.insert(id, PendingPrompt { conn, reply });
             (id, outbox)
         };
-        outbox.push(frame(&json!({
-            "type":"prompt","id":id,"title":prompt.title,"message":prompt.message,
-            "accept":prompt.accept,"cancel":prompt.cancel,
-        })));
         match answer.recv_timeout(self.prompt_timeout) {
             Ok(approved) => approved,
             Err(mpsc::RecvTimeoutError::Disconnected) => false,
@@ -463,14 +463,33 @@ impl Page {
     }
 }
 
-/// The service's front end: the controlling page.
-pub struct WebHost(pub(crate) Arc<Page>);
+/// Events go to the controller. An unscoped host cannot issue a prompt.
+pub struct WebHost {
+    page: Arc<Page>,
+    prompt_conn: Option<ConnId>,
+}
+impl WebHost {
+    pub(crate) fn events_only(page: Arc<Page>) -> Self {
+        Self {
+            page,
+            prompt_conn: None,
+        }
+    }
+
+    /// The protocol test host captures the current controller's lease rather
+    /// than looking up a replacement controller when a prompt starts.
+    pub(crate) fn for_controller(page: Arc<Page>) -> Self {
+        let prompt_conn = page.lock().controller;
+        Self { page, prompt_conn }
+    }
+}
 impl Host for WebHost {
     fn emit(&self, event: Event) -> bool {
-        self.0.emit(event)
+        self.page.emit(event)
     }
     fn confirm(&self, prompt: Prompt) -> bool {
-        self.0.confirm(prompt)
+        self.prompt_conn
+            .is_some_and(|conn| self.page.confirm_for(conn, prompt))
     }
 }
 
@@ -500,6 +519,38 @@ mod tests {
                 _ => return out,
             }
         }
+    }
+
+    #[test]
+    fn a_retired_request_cannot_prompt_the_replacement_controller() {
+        let page = Arc::new(Page::new(Duration::ZERO, 1 << 20, 1 << 30));
+        let service = Service::new(
+            shell_projection_service::ServiceConfig {
+                data_dir: std::env::temp_dir()
+                    .join(format!("sp-web-test-lease-{}", std::process::id())),
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(WebHost::events_only(page.clone())),
+        );
+        let first = page.open().unwrap();
+        page.authenticated(first.id);
+        assert!(page.claim(first.id));
+        let old_request = WebHost::for_controller(page.clone());
+        page.close(first.id, &service);
+
+        let next = page.open().unwrap();
+        page.authenticated(next.id);
+        assert!(page.claim(next.id));
+        assert!(!old_request.confirm(Prompt {
+            title: "Test prompt".into(),
+            message: "Test message".into(),
+            accept: "Yes".into(),
+            cancel: "No".into(),
+        }));
+        assert!(drain(&next.outbox).is_empty());
+        assert!(page.lock().prompts.is_empty());
     }
 
     #[test]
@@ -537,7 +588,7 @@ mod tests {
         let page = Arc::new(Page::new(Duration::from_secs(5), 1 << 20, 1 << 30));
         let conn = page.open().unwrap();
         assert!(page.claim(conn.id));
-        let host = WebHost(page.clone());
+        let host = WebHost::events_only(page.clone());
         // Every update carries the whole status, completed paths included.
         let job = |id: u64, revision: u64, state: &str| {
             json!({"id":id,"state":state,"revision":revision,

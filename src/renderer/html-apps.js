@@ -22,10 +22,13 @@ async function refreshHtmlApps() {
   if (htmlApps.refreshing) return;
   htmlApps.refreshing = true;
   try {
+    const running = new Map(htmlApps.running);
     const entries = await htmlCatalog('app_list');
-    for (const [id, runtime] of htmlApps.running) {
+    for (const [id, runtime] of running) {
+      // A catalog snapshot cannot speak for an iframe opened after the request.
+      if (htmlApps.running.get(id) !== runtime) continue;
       const next = entries.find(a => a.id === id);
-      if (!next || next.revision !== runtime.entry.revision) {
+      if (!next || next.revision > runtime.entry.revision) {
         runtime.dispose(); runtime.status.textContent = next ? t("App 已更新，請重新載入", "App updated. Please reload.") : t("App 已移除", "App removed");
       }
     }
@@ -70,23 +73,52 @@ async function createHtmlApp(id) {
   const content = element('div', undefined, 'window-content html-content'); node.append(content); $('#window-layer').append(node);
   const toolbar = element('div', undefined, 'html-toolbar'); content.append(toolbar);
   const status = element('span', t("選擇並連接資料來源", "Select and connect data sources")); toolbar.append(status);
-  runtime = {entry, node, status, channel, disposed:false, pending:0, dispose() {
-    if (this.disposed) return; this.disposed = true; this.port?.close(); this.frame?.remove(); removeEventListener('message', this.listener);
+  const bindingControls = [], savingSource = t("儲存來源…", "Saving source…");
+  const inProgress = t("操作進行中，請稍候", "An operation is in progress. Please wait.");
+  runtime = {entry, node, status, channel, disposed:false, pending:0, rebinding:false, dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const control of bindingControls) control.disabled = true;
+    this.port?.close(); this.frame?.remove(); removeEventListener('message', this.listener);
   }};
   try {
+    const reload = button(t("重新載入", "Reload"), () => work(t("載入 App…", "Loading app…"), async () => {
+      if (runtime.pending || runtime.rebinding) throw new Error(inProgress);
+      runtime.dispose(); await openHtmlApp(id);
+    }));
     for (const [alias, label] of Object.entries(entry.definition.targets)) {
       const select = element('select'); select.setAttribute('aria-label', label); select.append(new Option(t('{label}：未綁定', '{label}: Not bound', {label}), ''));
       const bound = entry.bindings[alias], choices = [...profiles]; if (bound && !choices.some(p => p.id === bound.id)) choices.push(bound);
       for (const profile of choices) select.append(new Option(profile.label, profile.id));
       select.value = bound?.id || '';
-      select.onchange = () => work(t("儲存來源…", "Saving source…"), async () => {
-        if (runtime.pending) { select.value = bound?.id || ''; throw new Error(t("操作進行中，請稍候", "An operation is in progress. Please wait.")); }
-        const bindings = {...entry.bindings}; if (select.value) bindings[alias] = choices.find(p => p.id === select.value); else delete bindings[alias];
-        await htmlCatalog('app_update', {...entry, bindings}); runtime.dispose(); await openHtmlApp(id); await refreshHtmlApps();
+      const connect = button(t("連接", "Connect"), () => { if (!runtime.disposed && !runtime.rebinding) openConnect(bound); });
+      bindingControls.push(select, connect);
+      select.onchange = () => work(savingSource, async () => {
+        const requested = select.value;
+        // The current frame and Connect button still belong to the saved binding.
+        select.value = bound?.id || '';
+        if (runtime.disposed || requested === select.value) return;
+        if (runtime.pending || runtime.rebinding) throw new Error(inProgress);
+        const bindings = {...entry.bindings};
+        if (requested) bindings[alias] = choices.find(p => p.id === requested); else delete bindings[alias];
+        const previousStatus = status.textContent;
+        runtime.rebinding = true; reload.disabled = true;
+        for (const control of bindingControls) control.disabled = true;
+        status.textContent = savingSource;
+        try {
+          await htmlCatalog('app_update', {...entry, bindings});
+          runtime.dispose(); await openHtmlApp(id); await refreshHtmlApps();
+        } finally {
+          runtime.rebinding = false; reload.disabled = false;
+          if (!runtime.disposed) {
+            for (const control of bindingControls) control.disabled = false;
+            status.textContent = previousStatus;
+          }
+        }
       });
-      toolbar.append(select, button(t("連接", "Connect"), () => openConnect(entry.bindings[alias])));
+      toolbar.append(select, connect);
     }
-    toolbar.append(button(t("重新載入", "Reload"), () => work(t("載入 App…", "Loading app…"), async () => { if (runtime.pending) throw new Error(t("操作進行中，請稍候", "An operation is in progress. Please wait.")); runtime.dispose(); await openHtmlApp(id); })));
+    toolbar.append(reload);
     const frame = element('iframe'); frame.title = entry.definition.name; frame.setAttribute('sandbox', 'allow-scripts'); runtime.frame = frame;
     const request = async event => {
       if (runtime.disposed) return;
@@ -94,6 +126,7 @@ async function createHtmlApp(id) {
       if (!Number.isSafeInteger(requestId)) return;
       const reply = data => { if (!runtime.disposed) runtime.port.postMessage({id:requestId, ...data}); };
       if (api.languageChanging()) { reply({error:{code:'OPERATION_FAILED',message:t('正在切換語言，請稍候。','Changing language. Please wait.')}}); return; }
+      if (runtime.rebinding) { reply({error:{code:'OPERATION_FAILED',message:inProgress}}); return; }
       if (!['session','operations','read','write'].includes(method) || runtime.pending >= 8) { reply({error:{code:'INVALID_REQUEST',message:'Unknown method or too many pending calls'}}); return; }
       runtime.pending++;
       try {
@@ -111,7 +144,7 @@ async function createHtmlApp(id) {
     content.append(frame); htmlApps.running.set(id, runtime);
     windows.register(`html-${id}`, entry.definition.name, 'launcher', node);
     const registered = windows.windows.get(`html-${id}`);
-    registered.beforeClose = () => { if (runtime.pending) { toast(t("操作進行中，請稍候", "An operation is in progress. Please wait.")); return false; } return true; };
+    registered.beforeClose = () => { if (runtime.pending || runtime.rebinding) { toast(inProgress); return false; } return true; };
     registered.onClose = () => runtime.dispose(); windows.open(`html-${id}`); return runtime;
   } catch (error) {
     runtime.dispose();

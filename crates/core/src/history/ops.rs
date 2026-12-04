@@ -8,16 +8,22 @@ use super::{Ancestor, History, Skipped, Snapshot, SnapshotFile, State, Version, 
 use crate::{
     Result,
     api::{SessionRef, require},
+    file_jobs::potential_path_key,
     file_ops::{CHUNK, canonical_mode},
     operation_catalog::{OperationDescriptor, SourceKind, descriptor, object, output},
     operations::{ReadOperation as R, ReadOutput, WriteOperation as W},
+    path_identity::{PathRelation, relations},
     target::{Driver, MAX_FILE, absolute_path, join, parent},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use similar::TextDiffConfig;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 /// Envelope for `history_read` / `history_write`. Exactly one device is
 /// addressed: `device`, or the id of `session` (whose generation is checked by
@@ -237,6 +243,22 @@ pub fn descriptors() -> Vec<OperationDescriptor> {
 /// History descriptors with their session requirement and, when device
 /// capabilities are supplied, availability for that session.
 pub fn operations(capabilities: Option<&Value>) -> Value {
+    operations_with_recording(capabilities, None)
+}
+
+/// Discover what this session can actually do, including the recorder that
+/// makes a restore undoable.
+pub fn operations_for_session(driver: &Driver, info: &Value) -> Value {
+    operations_with_recording(
+        Some(&driver.capabilities(info)),
+        Some(driver.write.intercepted()),
+    )
+}
+
+fn operations_with_recording(
+    capabilities: Option<&Value>,
+    recording_attached: Option<bool>,
+) -> Value {
     json!(descriptors().into_iter().map(|op| {
         let needs = needs(&op.operation).unwrap_or(Needs::Device);
         let requires = match needs {
@@ -245,8 +267,12 @@ pub fn operations(capabilities: Option<&Value>) -> Value {
             Needs::SessionForCurrent => "sessionForCurrent",
             Needs::Session => "session",
         };
-        let capability = match capabilities {
-            Some(caps) if needs != Needs::NoDevice && needs != Needs::Device => {
+        let capability = match (op.operation.as_str(), recording_attached, capabilities) {
+            ("history.restore", Some(false), _) => json!({
+                "supported":false,
+                "reason":DETACHED.strip_prefix("INVALID_REQUEST: ").unwrap_or(DETACHED),
+            }),
+            (_, _, Some(caps)) if needs != Needs::NoDevice && needs != Needs::Device => {
                 match device_requirements(&op.operation).iter().find(|r| caps["operations"][**r]["supported"] != true) {
                     Some(missing) => json!({"supported":false,"reason":format!("Session does not support {missing}")}),
                     None => json!({"supported":true,"reason":null}),
@@ -501,6 +527,7 @@ pub fn dispatch(
                         cause: format!("history.restore:{id}"),
                         require_expected: false,
                         refuse,
+                        alias_checks: Vec::new(),
                         root: None,
                         ancestors: Default::default(),
                     }]
@@ -564,6 +591,7 @@ const ENTRY_LIMIT: &str = "entry limit reached (20000)";
 const ABSENT: &str = "does not exist";
 struct Walked {
     files: Vec<WalkedFile>,
+    directories: HashSet<String>,
     skipped: Vec<Skipped>,
     truncated: bool,
     /// Paths still pending when the entry limit stopped the walk: nothing at
@@ -581,12 +609,13 @@ fn walk(
 ) -> Result<Walked> {
     let mut walked = Walked {
         files: Vec::new(),
+        directories: HashSet::new(),
         skipped: Vec::new(),
         truncated: false,
         unvisited: Vec::new(),
     };
     let mut total = 0u64;
-    let mut visited = 0usize;
+    let mut visited = HashSet::new();
     let mut pending: Vec<(String, Option<String>)> = roots
         .iter()
         .rev()
@@ -599,11 +628,19 @@ fn walk(
         })
     };
     while let Some((path, listed)) = pending.pop() {
-        visited += 1;
-        if visited > 20_000 {
+        // Explicit roots may repeat or overlap. Capture each entry only
+        // once so repeated paths cannot consume the file or byte budgets.
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        if visited.len() > 20_000 {
             walked.truncated = true;
             skip(&mut walked, &path, ENTRY_LIMIT);
-            walked.unvisited = pending.drain(..).map(|(p, _)| p).collect();
+            walked.unvisited = pending
+                .drain(..)
+                .map(|(p, _)| p)
+                .filter(|p| !visited.contains(p))
+                .collect();
             break;
         }
         // Children use the type from their directory listing; roots are stat'ed.
@@ -638,6 +675,7 @@ fn walk(
                 .and_then(ReadOutput::json)
             {
                 Ok(listing) => {
+                    walked.directories.insert(path);
                     let mut children: Vec<_> = listing["entries"]
                         .as_array()
                         .into_iter()
@@ -942,6 +980,8 @@ fn diff(
         }
         (Ref::Snapshot { snapshot: a }, Ref::Snapshot { snapshot: b }) => {
             let (a, b) = (history.snapshot(device, a)?, history.snapshot(device, b)?);
+            let coverage_a = SnapshotCoverage::new(&a);
+            let coverage_b = SnapshotCoverage::new(&b);
             let mut paths: BTreeMap<String, (Option<&SnapshotFile>, Option<&SnapshotFile>)> = BTreeMap::new();
             for f in &a.files {
                 paths.entry(f.path.clone()).or_default().0 = Some(f);
@@ -966,11 +1006,11 @@ fn diff(
                 }
                 // Captured by one side only: added or removed only if the
                 // other side covered the path.
-                let other = if x.is_none() { &a } else { &b };
+                let other = if x.is_none() { &coverage_a } else { &coverage_b };
                 if (x.is_none() || y.is_none())
-                    && let Some(why) = not_covered(other, &path)
+                    && let Some(why) = other.not_covered(&path, None)
                 {
-                    files.push(json!({"path":path,"status":"unknown","reason":format!("not covered by snapshot {} ({why})", other.id)}));
+                    files.push(json!({"path":path,"status":"unknown","reason":format!("not covered by snapshot {} ({why})", other.snapshot.id)}));
                     continue;
                 }
                 files.push(compare(&path, &side(x)?, &side(y)?, (&format!("{path}@{}", a.id), &format!("{path}@{}", b.id)), context));
@@ -979,6 +1019,7 @@ fn diff(
         }
         (Ref::Snapshot { snapshot }, Ref::Current { current: true }) => {
             let snapshot = history.snapshot(device, snapshot)?;
+            let coverage = SnapshotCoverage::new(&snapshot);
             let driver = driver.ok_or("INVALID_REQUEST: current needs a session")?;
             let recorded: BTreeMap<&str, &SnapshotFile> =
                 snapshot.files.iter().map(|f| (f.path.as_str(), f)).collect();
@@ -995,8 +1036,21 @@ fn diff(
                 // deleting them in a restore.
                 history.config.max_file_bytes.max(snapshot.max_file_bytes),
             )?;
+            // The device may resolve different spellings to the same entry.
+            // Don't turn a path seen only under another spelling into a
+            // definite absence, or offer its counterpart for deletion.
+            let mut live_spellings = BTreeMap::<String, Vec<&str>>::new();
+            for path in walked
+                .files
+                .iter()
+                .map(|(path, ..)| path)
+                .chain(&walked.directories)
+                .chain(walked.skipped.iter().filter(|s| s.reason != ABSENT).map(|s| &s.path))
+            {
+                live_spellings.entry(potential_path_key(path)).or_default().push(path);
+            }
             let mut files = Vec::new();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             for (path, _, _, bytes) in &walked.files {
                 seen.insert(path.clone());
                 let labels = (format!("{path}@{}", snapshot.id), format!("{path}@current"));
@@ -1004,7 +1058,7 @@ fn diff(
                 // Not captured, and outside its roots, below a path it
                 // skipped, or past a truncation: the snapshot knows nothing.
                 if entry.is_none()
-                    && let Some(why) = not_covered(&snapshot, path)
+                    && let Some(why) = coverage.not_covered(path, Some(driver))
                 {
                     files.push(json!({"path":path,"status":"unknown","reason":format!("not covered by the snapshot ({why})")}));
                     continue;
@@ -1040,6 +1094,13 @@ fn diff(
                     files.push(json!({"path":entry.path,"status":"unknown","reason":skip.reason}));
                 } else if walked.unvisited.iter().any(|p| under(&entry.path, p)) {
                     files.push(json!({"path":entry.path,"status":"unknown","reason":ENTRY_LIMIT}));
+                } else if walked.directories.contains(&entry.path) {
+                    files.push(json!({"path":entry.path,"status":"unknown","reason":"current path is a directory"}));
+                } else if let Some(paths) = live_spellings.get(&potential_path_key(&entry.path))
+                    && !matches!(relations(driver, &entry.path, paths), Ok(observed)
+                        if observed.iter().all(|r| *r == PathRelation::LeftMissing))
+                {
+                    files.push(json!({"path":entry.path,"status":"unknown","reason":"current path may exist under a different spelling"}));
                 } else {
                     let mut file = compare(
                         &entry.path,
@@ -1071,6 +1132,8 @@ struct Target {
     require_expected: bool,
     /// The path cannot be restored from this source; reported, never touched.
     refuse: Option<String>,
+    /// Alternate spellings to verify on the live filesystem before a delete.
+    alias_checks: Vec<AliasCheck>,
     /// Snapshot root the path was captured under: every directory from it
     /// down to the path must still be a directory (not a symbolic link).
     root: Option<String>,
@@ -1081,19 +1144,118 @@ struct Target {
 fn under(path: &str, base: &str) -> bool {
     path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/')))
 }
-/// Why `snapshot` says nothing about a path it did not capture: outside its
-/// roots, at or below a path it skipped (unreadable, symbolic link, limits),
-/// or the walk was truncated. `None` means the path did not exist then.
-fn not_covered(snapshot: &Snapshot, path: &str) -> Option<String> {
-    if !snapshot.roots.iter().any(|r| under(path, r)) {
-        return Some("outside its roots".into());
+struct SnapshotCoverage<'a> {
+    snapshot: &'a Snapshot,
+    captured: BTreeMap<String, Vec<&'a str>>,
+    skipped: BTreeMap<String, Vec<&'a Skipped>>,
+}
+struct AliasCheck {
+    /// The live path (or its ancestor, when comparing a skipped subtree).
+    path: String,
+    /// Each alternate spelling and the reason it cannot be assumed absent.
+    candidates: Vec<(String, String)>,
+}
+fn unresolved_alias<'a>(checks: &'a [AliasCheck], driver: Option<&Driver>) -> Option<&'a str> {
+    checks.iter().find_map(|check| {
+        let observed = driver.and_then(|driver| {
+            let paths: Vec<_> = check
+                .candidates
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect();
+            relations(driver, &check.path, &paths).ok()
+        });
+        check
+            .candidates
+            .iter()
+            .enumerate()
+            .find_map(|(index, (_, reason))| {
+                let relation = observed.as_ref().and_then(|observed| observed.get(index));
+                (!matches!(
+                    relation,
+                    Some(PathRelation::Separate | PathRelation::RightMissing)
+                ))
+                .then_some(reason.as_str())
+            })
+    })
+}
+impl<'a> SnapshotCoverage<'a> {
+    fn new(snapshot: &'a Snapshot) -> Self {
+        let mut captured = BTreeMap::<_, Vec<_>>::new();
+        for file in &snapshot.files {
+            captured
+                .entry(potential_path_key(&file.path))
+                .or_default()
+                .push(file.path.as_str());
+        }
+        let mut skipped = BTreeMap::<_, Vec<_>>::new();
+        for skip in &snapshot.skipped {
+            skipped
+                .entry(potential_path_key(&skip.path))
+                .or_default()
+                .push(skip);
+        }
+        Self {
+            snapshot,
+            captured,
+            skipped,
+        }
     }
-    if let Some(skip) = snapshot.skipped.iter().find(|s| under(path, &s.path)) {
-        return Some(format!("{} was skipped: {}", skip.path, skip.reason));
+    /// Check the manifest's lexical bounds first and collect alternate
+    /// spellings that need identity evidence rather than treating case folding
+    /// as filesystem equality. A skipped path also protects its descendants.
+    fn alias_checks(&self, path: &str) -> Result<Vec<AliasCheck>> {
+        if !self.snapshot.roots.iter().any(|r| under(path, r)) {
+            return Err("outside its roots".into());
+        }
+        let mut checks = Vec::new();
+        let folded = potential_path_key(path);
+        let mut key = folded.as_str();
+        let mut prefix = path;
+        loop {
+            let mut candidates = Vec::new();
+            if prefix == path {
+                for captured in self.captured.get(key).into_iter().flatten() {
+                    let reason = format!("may be the same file as captured path {captured}");
+                    if *captured == path {
+                        return Err(reason);
+                    }
+                    candidates.push((captured.to_string(), reason));
+                }
+            }
+            for skip in self.skipped.get(key).into_iter().flatten() {
+                let reason = format!("{} was skipped: {}", skip.path, skip.reason);
+                if skip.path == prefix {
+                    return Err(reason);
+                }
+                candidates.push((skip.path.clone(), reason));
+            }
+            if !candidates.is_empty() {
+                checks.push(AliasCheck {
+                    path: prefix.to_owned(),
+                    candidates,
+                });
+            }
+            if prefix == "/" {
+                break;
+            }
+            prefix = parent(prefix);
+            key = parent(key);
+        }
+        if self.snapshot.truncated {
+            Err("the snapshot was truncated".into())
+        } else {
+            Ok(checks)
+        }
     }
-    snapshot
-        .truncated
-        .then(|| "the snapshot was truncated".into())
+    /// A historical comparison has no live identity evidence; even a live
+    /// filesystem could not tell how those old spellings resolved then.
+    fn not_covered(&self, path: &str, driver: Option<&Driver>) -> Option<String> {
+        match self.alias_checks(path) {
+            Ok(checks) => unresolved_alias(&checks, driver).map(str::to_owned),
+            Err(reason) => Some(reason),
+        }
+    }
 }
 /// The outermost snapshot root containing `path`: parents are checked from
 /// it, since checking from an inner root (possibly the path itself) would
@@ -1187,12 +1349,14 @@ fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<V
         cause: cause.clone(),
         require_expected: false,
         refuse: None,
+        alias_checks: Vec::new(),
         root: root_of(snapshot, &f.path),
         ancestors: ancestors.clone(),
     };
     let Some(paths) = paths else {
         return Ok(snapshot.files.iter().map(target).collect());
     };
+    let coverage = SnapshotCoverage::new(snapshot);
     let mut targets = Vec::new();
     for path in paths {
         let path = absolute_path(&path)?;
@@ -1203,8 +1367,15 @@ fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<V
         // Inside the roots but not captured means "did not exist then" only
         // when nothing at or above the path was skipped: a skipped directory
         // (unreadable, symbolic link, limits) leaves its whole subtree unknown.
-        let refuse = not_covered(snapshot, &path)
-            .map(|why| format!("INVALID_REQUEST: {path} is not covered by the snapshot ({why})"));
+        let (refuse, alias_checks) = match coverage.alias_checks(&path) {
+            Ok(checks) => (None, checks),
+            Err(why) => (
+                Some(format!(
+                    "INVALID_REQUEST: {path} is not covered by the snapshot ({why})"
+                )),
+                Vec::new(),
+            ),
+        };
         targets.push(Target {
             root: root_of(snapshot, &path),
             path,
@@ -1214,6 +1385,7 @@ fn snapshot_targets(snapshot: &Snapshot, paths: Option<Vec<String>>) -> Result<V
             cause: cause.clone(),
             require_expected: true,
             refuse,
+            alias_checks,
             ancestors: ancestors.clone(),
         });
     }
@@ -1456,6 +1628,13 @@ fn restore_one(
             if target.require_expected && expected.is_none() {
                 return Err(format!(
                     "CONFLICT: {path} was added after the snapshot; deleting it requires its current sha256 (currentSha256 from history.diff) in expected"
+                ));
+            }
+            // A preview is not an identity precondition; resolve alternate
+            // spellings again before removing anything.
+            if let Some(why) = unresolved_alias(&target.alias_checks, Some(driver)) {
+                return Err(format!(
+                    "INVALID_REQUEST: {path} is not covered by the snapshot ({why})"
                 ));
             }
             // The undo copy history stores must be this content.
@@ -1711,4 +1890,374 @@ fn install_bytes(
         return Err("Restored content failed verification; read the file again".into());
     }
     Ok(mode_error)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        target::Platform,
+        transport::{CommandOutput, ExecOptions, LocalTransport, Transport, silent_events},
+    };
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        path::Path,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    fn local_driver() -> Driver {
+        initialize_driver(Arc::new(LocalTransport::new(silent_events())))
+    }
+
+    fn initialize_driver(transport: Arc<dyn Transport>) -> Driver {
+        let platform = if cfg!(target_os = "macos") {
+            Platform::Mac
+        } else {
+            Platform::Linux
+        };
+        let driver = Driver::new(transport, platform, "local").unwrap();
+        driver.read.invoke(R::Info, Value::Null).unwrap();
+        driver
+    }
+
+    fn snapshot(history: &History, driver: &Driver, folder: &Path) -> Value {
+        create_snapshot(
+            history,
+            "local",
+            driver,
+            "",
+            &[folder.to_str().unwrap().into()],
+            20,
+            4096,
+        )
+        .unwrap()
+    }
+
+    fn live_diff(history: &History, driver: &Driver, snapshot: &Value) -> Value {
+        dispatch(
+            history,
+            SourceKind::Read,
+            "history.diff",
+            Some("local"),
+            Some(driver),
+            json!({"from":{"snapshot":snapshot["id"]}, "to":{"current":true}}),
+        )
+        .unwrap()
+    }
+
+    fn restore_added(
+        history: &History,
+        driver: &Driver,
+        snapshot: &Value,
+        file: &Path,
+        bytes: &[u8],
+    ) -> Value {
+        let path = file.to_str().unwrap();
+        let result = dispatch(
+            history,
+            SourceKind::Write,
+            "history.restore",
+            Some("local"),
+            Some(driver),
+            json!({"snapshot":snapshot["id"], "paths":[path], "expected":{(path):sha256(bytes)}}),
+        )
+        .unwrap();
+        result["results"][0].clone()
+    }
+
+    #[test]
+    fn overlapping_snapshot_roots_only_count_each_file_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let folder = root.join("files");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a"), b"aaa").unwrap();
+        fs::write(folder.join("b"), b"bbbb").unwrap();
+        let path = |name| folder.join(name).to_str().unwrap().to_owned();
+        let roots = vec![path("a"), folder.to_str().unwrap().to_owned(), path(".")];
+        let driver = local_driver();
+
+        let history = History::open(&root.join("store")).unwrap();
+        let snapshot =
+            create_snapshot(&history, "local", &driver, "overlap", &roots, 2, 7).unwrap();
+        assert_eq!(snapshot["truncated"], false);
+        assert_eq!(snapshot["totalBytes"], 7);
+        assert_eq!(snapshot["skipped"], json!([]));
+        let id = snapshot["id"].as_str().unwrap();
+        let saved = history.snapshot("local", id).unwrap();
+        let captured: Vec<_> = saved.files.into_iter().map(|f| f.path).collect();
+        assert_eq!(captured, vec![path("a"), path("b")]);
+
+        let compared = diff(
+            &history,
+            "local",
+            Some(&driver),
+            &Ref::Snapshot {
+                snapshot: id.into(),
+            },
+            &Ref::Current { current: true },
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(compared["unchanged"], 2);
+        assert_eq!(compared["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn snapshot_diff_and_restore_verify_live_case_only_renames() {
+        struct IdentityProbe {
+            local: LocalTransport,
+            unavailable: AtomicBool,
+            checks: AtomicUsize,
+        }
+        impl Transport for IdentityProbe {
+            fn exec(&self, command: &str, options: ExecOptions) -> Result<CommandOutput> {
+                if command.contains("compare_paths() {") {
+                    self.checks.fetch_add(1, Ordering::Relaxed);
+                    if self.unavailable.load(Ordering::Relaxed) {
+                        return Ok(CommandOutput {
+                            stdout: b"unknown\n".to_vec(),
+                            stderr: Vec::new(),
+                            code: 0,
+                        });
+                    }
+                }
+                self.local.exec(command, options)
+            }
+            fn connected(&self) -> bool {
+                self.local.connected()
+            }
+            fn disconnect(&self) {
+                self.local.disconnect();
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let folder = root.join("files");
+        fs::create_dir(&folder).unwrap();
+        let captured = folder.join("report.txt");
+        let alias = folder.join("Report.txt");
+        let contents = b"the captured file\n";
+        fs::write(&captured, contents).unwrap();
+        let probe = Arc::new(IdentityProbe {
+            local: LocalTransport::new(silent_events()),
+            unavailable: AtomicBool::new(false),
+            checks: AtomicUsize::new(0),
+        });
+        let driver = initialize_driver(probe.clone());
+        let history = Arc::new(History::open(&root.join("store")).unwrap());
+        super::super::attach(&driver, history.clone(), "local", &json!({})).unwrap();
+        let before = snapshot(&history, &driver, &folder);
+        // An intermediate name makes the case-only rename unambiguous on
+        // either kind of filesystem; only the final spelling has changed.
+        let intermediate = folder.join("intermediate");
+        fs::rename(&captured, &intermediate).unwrap();
+        fs::rename(&intermediate, &alias).unwrap();
+        let same = captured.exists();
+        let after = snapshot(&history, &driver, &folder);
+        let historical = dispatch(
+            &history,
+            SourceKind::Read,
+            "history.diff",
+            Some("local"),
+            None,
+            json!({"from":{"snapshot":before["id"]}, "to":{"snapshot":after["id"]}}),
+        )
+        .unwrap();
+        assert_eq!(historical["unknown"], json!([alias, captured]));
+
+        let compared = live_diff(&history, &driver, &before);
+        if same {
+            assert_eq!(compared["unknown"], json!([alias, captured]));
+            assert!(compared["files"][0].get("currentSha256").is_none());
+        } else {
+            assert_eq!(compared["added"], json!([alias]));
+            assert_eq!(compared["removed"], json!([captured]));
+            assert_eq!(compared["files"][0]["currentSha256"], sha256(contents));
+            assert_eq!(compared["files"][1]["currentSha256"], Value::Null);
+        }
+
+        // A successful preview is not a guarantee. Recheck using the live
+        // helper when restoring; an unverified comparison cannot delete.
+        probe.unavailable.store(true, Ordering::Relaxed);
+        let uncertain = live_diff(&history, &driver, &before);
+        assert_eq!(uncertain["unknown"], json!([alias, captured]));
+        let checks = probe.checks.load(Ordering::Relaxed);
+        let blocked = restore_added(&history, &driver, &before, &alias, contents);
+        assert_eq!(blocked["outcome"], "failed", "{blocked}");
+        assert!(probe.checks.load(Ordering::Relaxed) > checks);
+        assert_eq!(fs::read(&alias).unwrap(), contents);
+
+        probe.unavailable.store(false, Ordering::Relaxed);
+        let restored = restore_added(&history, &driver, &before, &alias, contents);
+        if same {
+            assert_eq!(restored["outcome"], "failed", "{restored}");
+            assert_eq!(fs::read(&captured).unwrap(), contents);
+        } else {
+            assert_eq!(restored["outcome"], "deleted", "{restored}");
+            assert!(!alias.exists());
+        }
+    }
+
+    #[test]
+    fn snapshot_checks_every_possible_match_but_allows_distinct_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let folder = root.join("files");
+        fs::create_dir(&folder).unwrap();
+        let first = folder.join("REPORT.TXT");
+        let last = folder.join("report.txt");
+        let added = folder.join("Report.txt");
+        let contents = b"same bytes, distinct entries\n";
+        fs::write(&first, contents).unwrap();
+        if last.exists() {
+            // A case-insensitive volume cannot store this fixture's distinct
+            // entries. The case-only-rename test covers native aliases there.
+            return;
+        }
+        fs::write(&last, contents).unwrap();
+        let driver = local_driver();
+        let history = Arc::new(History::open(&root.join("store")).unwrap());
+        super::super::attach(&driver, history.clone(), "local", &json!({})).unwrap();
+        let before = snapshot(&history, &driver, &folder);
+        fs::write(&added, contents).unwrap();
+        let compared = live_diff(&history, &driver, &before);
+        assert_eq!(compared["added"], json!([added]));
+        assert_eq!(compared["unchanged"], 2);
+        let result = restore_added(&history, &driver, &before, &added, contents);
+        assert_eq!(result["outcome"], "deleted", "{result}");
+        assert_eq!(fs::read(&first).unwrap(), contents);
+        assert_eq!(fs::read(&last).unwrap(), contents);
+
+        // The two candidate histories share a folding key. The first now
+        // names the same object; a later distinct candidate must not hide it.
+        fs::hard_link(&first, &added).unwrap();
+        let compared = live_diff(&history, &driver, &before);
+        assert_eq!(compared["unknown"], json!([added]));
+        let result = restore_added(&history, &driver, &before, &added, contents);
+        assert_eq!(result["outcome"], "failed", "{result}");
+        assert_eq!(fs::read(&added).unwrap(), contents);
+    }
+
+    #[test]
+    fn snapshot_never_deletes_a_live_canonical_spelling_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let folder = root.join("files");
+        fs::create_dir(&folder).unwrap();
+        let composed = folder.join("caf\u{e9}.txt");
+        let decomposed = folder.join("cafe\u{301}.txt");
+        let contents = b"captured under one spelling\n";
+        fs::write(&composed, contents).unwrap();
+        let driver = local_driver();
+        let history = Arc::new(History::open(&root.join("store")).unwrap());
+        super::super::attach(&driver, history.clone(), "local", &json!({})).unwrap();
+        let before = snapshot(&history, &driver, &folder);
+        let manifest = history
+            .snapshot("local", before["id"].as_str().unwrap())
+            .unwrap();
+        let recorded = Path::new(&manifest.files[0].path);
+        let alias = if recorded == composed {
+            decomposed
+        } else {
+            composed
+        };
+        if !alias.exists() {
+            // On a normalization-sensitive volume, create a second name
+            // for the same temporary object to exercise positive identity.
+            fs::hard_link(recorded, &alias).unwrap();
+        }
+        let compared = dispatch(
+            &history,
+            SourceKind::Read,
+            "history.diff",
+            Some("local"),
+            Some(&driver),
+            json!({"from":{"snapshot":before["id"]},"to":{"current":true},"paths":[alias]}),
+        )
+        .unwrap();
+        assert_eq!(compared["unknown"], json!([alias]));
+        let result = restore_added(&history, &driver, &before, &alias, contents);
+        assert_eq!(result["outcome"], "failed", "{result}");
+        assert_eq!(fs::read(&alias).unwrap(), contents);
+    }
+
+    #[test]
+    fn snapshot_checks_skipped_ancestors_under_alternate_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let folder = root.join("files");
+        let other = root.join("separate");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&other).unwrap();
+        let skipped = folder.join("ignored");
+        let alternate = folder.join("Ignored");
+        symlink(&other, &skipped).unwrap();
+        let driver = local_driver();
+        let history = Arc::new(History::open(&root.join("store")).unwrap());
+        super::super::attach(&driver, history.clone(), "local", &json!({})).unwrap();
+        let before = snapshot(&history, &driver, &folder);
+        assert_eq!(before["skipped"][0]["path"], json!(skipped));
+
+        let same = alternate.exists();
+        if same {
+            // Replace the skipped symlink with a real directory. Both
+            // spellings still name that directory on this filesystem.
+            fs::remove_file(&skipped).unwrap();
+        }
+        fs::create_dir(&alternate).unwrap();
+        let added = alternate.join("new");
+        let contents = b"introduced after the snapshot\n";
+        fs::write(&added, contents).unwrap();
+        let compared = live_diff(&history, &driver, &before);
+        let result = restore_added(&history, &driver, &before, &added, contents);
+        if same {
+            assert_eq!(compared["unknown"], json!([added]));
+            assert_eq!(result["outcome"], "failed", "{result}");
+            assert_eq!(fs::read(&added).unwrap(), contents);
+        } else {
+            assert_eq!(compared["added"], json!([added]));
+            assert_eq!(result["outcome"], "deleted", "{result}");
+            assert!(!added.exists());
+        }
+    }
+
+    #[test]
+    fn snapshot_diff_does_not_mark_a_directory_as_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let folder = root.join("files");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("config");
+        fs::write(&file, "old config").unwrap();
+        let driver = local_driver();
+        let history = History::open(&root.join("store")).unwrap();
+        let snapshot = create_snapshot(
+            &history,
+            "local",
+            &driver,
+            "before directory",
+            &[folder.to_str().unwrap().into()],
+            20,
+            4096,
+        )
+        .unwrap();
+        fs::rename(&file, root.join("previous config")).unwrap();
+        fs::create_dir(&file).unwrap();
+        let compared = dispatch(
+            &history,
+            SourceKind::Read,
+            "history.diff",
+            Some("local"),
+            Some(&driver),
+            json!({"from":{"snapshot":snapshot["id"]}, "to":{"current":true}}),
+        )
+        .unwrap();
+        assert_eq!(compared["removed"], json!([]));
+        assert_eq!(compared["unknown"], json!([file]));
+        assert!(compared["files"][0].get("currentSha256").is_none());
+    }
 }

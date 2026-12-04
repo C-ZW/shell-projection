@@ -18,7 +18,7 @@ mod session;
 pub mod smoke;
 pub mod webapps;
 use serde_json::{Value, json};
-pub use session::{Session, connect, dispatch_session, valid_session};
+pub use session::{Session, connect, connect_with_prompt, dispatch_session, valid_session};
 pub use shell_projection_core::Result;
 use shell_projection_core::{
     store::ConnectionStore,
@@ -156,6 +156,7 @@ impl Drop for Admission {
 
 /// Requests admitted at the same time, across the whole front end.
 pub const MAX_ACTIVE_REQUESTS: usize = 16;
+pub(crate) const CLOSING: &str = "程式正在結束";
 
 pub(crate) fn input_text<'a>(input: &'a Value, field: &str, max: usize) -> Result<&'a str> {
     let value = input.get(field).and_then(Value::as_str).unwrap_or("");
@@ -301,11 +302,18 @@ impl Service {
 
     /// Admit one front-end request; at most [`MAX_ACTIVE_REQUESTS`] at a time.
     pub fn admit(self: &Arc<Self>) -> Result<Admission> {
+        if self.closing() {
+            return Err(CLOSING.into());
+        }
         if self.active.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIVE_REQUESTS {
             self.active.fetch_sub(1, Ordering::SeqCst);
             return Err("操作過多，請稍候".into());
         }
-        Ok(Admission(self.clone()))
+        let admission = Admission(self.clone());
+        if self.closing() {
+            return Err(CLOSING.into());
+        }
+        Ok(admission)
     }
 
     pub fn language(&self) -> locale::Language {
@@ -395,20 +403,21 @@ impl Service {
         if *payload != true {
             return Err("使用設定尚未保存，已取消結束程式".into());
         }
-        self.closing.store(true, Ordering::SeqCst);
+        self.mark_closing();
         let _ = devices::disconnect_all(self);
         Ok(())
     }
     pub fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
     }
-    /// Mark the service as closing (no new connections) before an exit that
-    /// skips the flush handshake.
+    /// Stop new requests and session registration before draining the registry.
     pub fn mark_closing(&self) {
+        let _sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         self.closing.store(true, Ordering::SeqCst);
     }
     /// Stop everything at process exit: cancel jobs, close sessions.
     pub fn shutdown(&self) {
+        self.mark_closing();
         file_jobs::cancel_all(self);
         self.custom_local.disconnect();
         let _ = devices::disconnect_all(self);
@@ -804,6 +813,7 @@ mod tests {
             "使用設定尚未保存，已取消結束程式"
         );
         assert!(!service.closing());
+        assert!(service.admit().is_ok(), "the desktop cancelled its exit");
         assert_eq!(
             service.finish_exit(&json!(true)).unwrap_err(),
             "未要求結束程式"
@@ -814,6 +824,7 @@ mod tests {
         assert!(service.begin_exit_flush());
         service.finish_exit(&json!(true)).unwrap();
         assert!(service.closing());
+        assert!(service.admit().is_err());
         assert!(!service.needs_exit_confirmation());
         assert_eq!(
             fixture.events(),

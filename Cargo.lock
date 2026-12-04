@@ -3041,6 +3041,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "crc",
+ "icu_normalizer",
  "libc",
  "md-5",
  "serde",

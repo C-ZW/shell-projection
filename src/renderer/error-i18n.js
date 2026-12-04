@@ -294,6 +294,24 @@ const errorI18nPatterns = [
   [/^([A-Za-z][A-Za-z0-9_]*) 數值無效$/, (_, field) => `Invalid numeric value for ${field}.`],
   [/^([A-Za-z][A-Za-z0-9_]*) 無效$/, (_, field) => `Invalid ${field}.`],
 ];
+// These transfer errors are emitted in English by the core. Translate only
+// the known wrappers; paths and unknown transport details stay verbatim.
+const errorI18nTransferZhExact = new Map([
+  ['the source home directory could not be determined', '無法判定來源裝置的家目錄。'],
+  ['Could not compare path identities on the device', '無法在裝置上判定這些路徑是否指向同一個項目。'],
+  ['Invalid path identity response', '裝置回傳的路徑比對結果無效。'],
+  ['Incomplete path identity response', '裝置回傳的路徑比對結果不完整。'],
+]);
+const transferDetailZh = detail => errorI18nTransferZhExact.get(detail) ?? detail;
+const errorI18nTransferZhPatterns = [
+  [/^the installed copy at (\/[\s\S]*) is missing or no longer a file or directory$/, (_, target) => `找不到先前寫入的副本，或該路徑已不是檔案或資料夾：\n${target}`],
+  [/^Could not confirm (installation at|separate destinations for) (\/[\s\S]*?)\. The source at (\/[\s\S]*?) was not removed\. Inspect both paths before trying again: ([\s\S]*)$/, (_, reason, target, root, detail) => {
+    const unverified = reason === 'installation at' ? '無法確認副本是否已寫入目的地。' : '無法確認此目的地與其他傳輸目的地是不同位置。';
+    return `${unverified}來源未刪除。請先檢查下列兩個路徑，再決定是否重試。\n目的地：${target}\n來源：${root}\n詳細資訊：${transferDetailZh(detail)}`;
+  }],
+  [/^The copy was installed at (\/[\s\S]*?), but its final permissions are not verified\. The source at (\/[\s\S]*?) was not removed: ([\s\S]*)$/, (_, target, root, detail) =>
+    `副本已寫入，但無法確認最終權限。來源未刪除。\n目的地：${target}\n來源：${root}\n詳細資訊：${transferDetailZh(detail)}`],
+];
 // These leading phrases also make a second error boundary idempotent when a
 // translated message contains a Chinese filename or an untranslated diagnostic.
 const errorI18nEnglishPrefixes = [
@@ -304,13 +322,26 @@ const errorI18nEnglishPrefixes = [
   'The device lacks the required tool ', 'The device has no grep; content search runs on the PC',
   'Cannot write to the device staging folder', 'The serial lock folder is not private:', 'History: ',
   'setuid was not kept', 'setgid was not kept', 'The copy did not get all of its permissions',
+  'the installed copy at ',
+  'Could not confirm installation at ', 'Could not confirm separate destinations for ', 'The copy was installed at ',
 ];
 function localizeError(message, code) {
   const original = String(message ?? '');
-  if (typeof uiLocale !== 'function' || !/^en(?:-|$)/i.test(uiLocale())) return original;
+  if (typeof uiLocale !== 'function') return original;
+  const locale = uiLocale();
+  const english = /^en(?:-|$)/i.test(locale);
+  if (!english && !/^zh(?:-|$)/i.test(locale)) return original;
   // Keep the stable error prefix, if present. The caller owns the Error.code field.
   const prefix = /^(CONFLICT|STALE_SESSION|UNSUPPORTED_OPERATION|INVALID_REQUEST|LIMIT_EXCEEDED|CANCELLED|TIMEOUT|OPERATION_FAILED):\s*/.exec(original);
   const body = prefix ? original.slice(prefix[0].length) : original;
+  if (!english) {
+    const exact = errorI18nTransferZhExact.get(body);
+    if (exact) return `${prefix?.[0] || ''}${exact}`;
+    for (const [pattern, replacement] of errorI18nTransferZhPatterns) {
+      if (pattern.test(body)) return `${prefix?.[0] || ''}${body.replace(pattern, replacement)}`;
+    }
+    return original;
+  }
   const effectiveCode = code || prefix?.[1] || 'OPERATION_FAILED';
   const translate = text => {
     if (errorI18nExact.has(text)) return errorI18nExact.get(text);

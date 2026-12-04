@@ -11,18 +11,32 @@ use shell_projection_core::{
     transport::{SerialTransport, SshConfig, SshTransport, silent_events},
 };
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     io::{self, BufRead, Read, Write},
     sync::Arc,
 };
+type GuiActive = Arc<dyn Fn() -> bool + Send + Sync>;
+
 struct Session {
     driver: Driver,
     generation: u64,
     info: Value,
     fingerprint: Option<String>,
+    recording: Result<()>,
     /// Serial sessions: whether the shell taken over at connect is still the one
     /// in use (false once the transport fell back to its console).
-    gui_active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    gui_active: Option<GuiActive>,
+}
+impl Session {
+    fn connect_result(&self, id: &str) -> Value {
+        let mut result = describe(id, self);
+        result["history"] = match &self.recording {
+            Ok(()) => json!({"enabled":true,"device":id}),
+            Err(reason) => json!({"enabled":false,"reason":reason}),
+        };
+        result
+    }
 }
 #[derive(Default)]
 struct Server {
@@ -126,7 +140,7 @@ fn tools() -> Value {
         ),
         (
             "files_transfer",
-            "Copy or cut files/directories between explicit sessions. Verify destination bytes before removing cut sources. Conflict: error, skip, rename, overwrite (files only).",
+            "Copy or cut files/directories between explicit sessions. Verify destination bytes before removing cut sources. Conflict: error, skip, rename, overwrite (files only). Reports completed and skipped source paths separately.",
             schema(
                 json!({"source":reference,"destination":reference,"input":schema(json!({"paths":{"type":"array","items":{"type":"string"}},"directory":{"type":"string"},"conflict":{"enum":["error","skip","rename","overwrite"]},"cut":{"type":"boolean"}}),&["paths","directory","conflict"])}),
                 &["source", "destination", "input"],
@@ -187,6 +201,40 @@ impl Server {
         self.history = Some(history.clone());
         Ok(history)
     }
+    fn register_session(
+        &mut self,
+        id: String,
+        args: &Value,
+        driver: Driver,
+        info: Value,
+        fingerprint: Option<String>,
+        gui_active: Option<GuiActive>,
+    ) -> Value {
+        // Device writes made through this session record PC-side history
+        // under the stable endpoint id, so it survives reconnects.
+        let mut identity = serde_json::Map::new();
+        for key in ["type", "host", "port", "username", "path", "baudRate"] {
+            if let Some(value) = args.get(key) {
+                identity.insert(key.into(), value.clone());
+            }
+        }
+        identity.insert("hostname".into(), info["hostname"].clone());
+        let recording = self
+            .history()
+            .and_then(|history| history::attach(&driver, history, &id, &Value::Object(identity)));
+        self.generation += 1;
+        let session = Session {
+            driver,
+            generation: self.generation,
+            info,
+            fingerprint,
+            recording,
+            gui_active,
+        };
+        let result = session.connect_result(&id);
+        self.sessions.insert(id, session);
+        result
+    }
     fn current(&self, reference: &SessionRef) -> Result<&Session> {
         let session = self
             .sessions
@@ -245,18 +293,31 @@ impl Server {
                     Surface::Mcp,
                     query.include_unsupported,
                 );
+                let mut history = history::operations_for_session(&session.driver, &session.info);
                 if let Some(id) = query.operation {
-                    if !catalog::builtins().iter().any(|op| op.operation == id) {
+                    if catalog::builtins().iter().any(|op| op.operation == id) {
+                        result["operations"]
+                            .as_array_mut()
+                            .unwrap()
+                            .retain(|op| op["descriptor"]["operation"] == id);
+                    } else if history
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|op| op["descriptor"]["operation"] == id)
+                    {
+                        result["operations"] = json!([]);
+                        history.as_array_mut().unwrap().retain(|op| {
+                            op["descriptor"]["operation"] == id
+                                && (query.include_unsupported
+                                    || op["capability"]["supported"] == true)
+                        });
+                    } else {
                         return Err("UNSUPPORTED_OPERATION: Unknown operation ID".into());
                     }
-                    result["operations"]
-                        .as_array_mut()
-                        .unwrap()
-                        .retain(|op| op["descriptor"]["operation"] == id);
                 }
                 result["session"] = json!(query.session);
-                result["history"] =
-                    history::operations(Some(&session.driver.capabilities(&session.info)));
+                result["history"] = history;
                 Ok(result)
             }
             "app_describe" => {
@@ -328,14 +389,14 @@ impl Server {
                     if s.fingerprint != fingerprint {
                         return Err("INVALID_REQUEST: SSH host fingerprint does not match the connected session".into());
                     }
-                    return Ok(describe(&id, s));
+                    return Ok(s.connect_result(&id));
                 }
                 self.sessions.remove(&id);
                 if self.sessions.len() >= 16 {
                     return Err("LIMIT_EXCEEDED: At most 16 sessions".into());
                 }
                 let text = |key: &str| args[key].as_str().unwrap_or("").to_owned();
-                let mut gui_active: Option<Arc<dyn Fn() -> bool + Send + Sync>> = None;
+                let mut gui_active: Option<GuiActive> = None;
                 let driver = match args["type"].as_str() {
                     Some("local") => local_driver(cfg!(target_os = "macos"))?,
                     Some("ssh") => {
@@ -378,31 +439,7 @@ impl Server {
                     .read
                     .invoke(ReadOperation::Info, Value::Null)?
                     .json()?;
-                // Device writes made through this session record PC-side history
-                // under the stable endpoint id, so it survives reconnects.
-                let mut identity = serde_json::Map::new();
-                for key in ["type", "host", "port", "username", "path", "baudRate"] {
-                    if let Some(value) = args.get(key) {
-                        identity.insert(key.into(), value.clone());
-                    }
-                }
-                identity.insert("hostname".into(), info["hostname"].clone());
-                let history = self.history().and_then(|history| {
-                    history::attach(&driver, history, &id, &Value::Object(identity))
-                });
-                self.generation += 1;
-                let result = json!({"session":{"id":id,"generation":self.generation},"info":info,"capabilities":catalog::capabilities(&driver, &info, Surface::Mcp),"history":match history {Ok(()) => json!({"enabled":true,"device":id}), Err(error) => json!({"enabled":false,"reason":error})}});
-                self.sessions.insert(
-                    id,
-                    Session {
-                        driver,
-                        generation: self.generation,
-                        info,
-                        fingerprint,
-                        gui_active,
-                    },
-                );
-                Ok(result)
+                Ok(self.register_session(id, &args, driver, info, fingerprint, gui_active))
             }
             "session_disconnect" => {
                 let reference: SessionRef = serde_json::from_value(args["session"].clone())
@@ -513,15 +550,28 @@ impl Server {
                 if options.cut {
                     require(&s.driver.capabilities(&s.info), "files.remove")?;
                 }
+                let completed_paths = RefCell::new(Vec::new());
+                let skipped_paths = RefCell::new(Vec::new());
                 shell_projection_core::file_jobs::transfer(
                     &s.driver,
                     &d.driver,
                     &options,
                     source.id == destination.id,
                     &|| Ok(()),
-                    &|_| {},
+                    &|progress| {
+                        if let Some(path) = progress["completed"].as_str() {
+                            completed_paths.borrow_mut().push(path.to_owned());
+                        }
+                        if let Some(path) = progress["skipped"].as_str() {
+                            skipped_paths.borrow_mut().push(path.to_owned());
+                        }
+                    },
                 )?;
-                Ok(json!({"completed":true}))
+                Ok(json!({
+                    "completed":true,
+                    "completedPaths":completed_paths.into_inner(),
+                    "skippedPaths":skipped_paths.into_inner(),
+                }))
             }
             _ => Err("UNSUPPORTED_OPERATION: Unknown tool".into()),
         }
@@ -617,6 +667,73 @@ impl ParseOptions for shell_projection_core::file_jobs::TransferOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::{fs, path::PathBuf};
+
+    #[cfg(unix)]
+    struct Fixture(PathBuf);
+    #[cfg(unix)]
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sp-mcp-{name}-{}-{}",
+                std::process::id(),
+                shell_projection_core::now(),
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn fixture_driver() -> (Driver, Value) {
+        let platform = if cfg!(target_os = "macos") {
+            Platform::Mac
+        } else {
+            Platform::Linux
+        };
+        let driver = Driver::new(
+            Arc::new(shell_projection_core::transport::LocalTransport::new(
+                silent_events(),
+            )),
+            platform,
+            "local",
+        )
+        .unwrap();
+        let info = driver
+            .read
+            .invoke(ReadOperation::Info, Value::Null)
+            .unwrap()
+            .json()
+            .unwrap();
+        (driver, info)
+    }
+
+    #[cfg(unix)]
+    fn fixture_connection(fixture: &Fixture, block_history_attach: bool) -> (Server, Value) {
+        let args = json!({"type":"local"});
+        let id = profile_id(&args).unwrap();
+        let store = History::open(&fixture.0).unwrap();
+        if block_history_attach {
+            // The history store can be opened, but the device path is not a directory.
+            fs::create_dir(store.root()).unwrap();
+            fs::write(store.root().join(&id), "fixture obstructs device directory").unwrap();
+        }
+        let mut server = Server {
+            history: Some(Arc::new(store)),
+            ..Server::default()
+        };
+        let (driver, info) = fixture_driver();
+        let result = server.register_session(id, &args, driver, info, None, None);
+        (server, result)
+    }
+
     #[test]
     fn invalid_connection_numbers_are_rejected_before_connecting() {
         for (key, kind, maximum) in [
@@ -663,10 +780,172 @@ mod tests {
         assert!(error.contains("missing field `apiVersion`"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn active_connect_keeps_the_history_attachment_result() {
+        for (enabled, label) in [(true, "history-on"), (false, "history-error")] {
+            let fixture = Fixture::new(label);
+            let (mut server, first) = fixture_connection(&fixture, !enabled);
+            assert_eq!(first["history"]["enabled"], enabled);
+            if enabled {
+                assert_eq!(first["history"]["device"], first["session"]["id"]);
+            } else {
+                assert!(first["history"]["reason"].is_string());
+            }
+            let reused = server
+                .call("session_connect", json!({"type":"local"}))
+                .unwrap();
+            assert_eq!(reused, first);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operations_list_can_select_a_history_id_without_changing_builtin_queries() {
+        let fixture = Fixture::new("history-discovery");
+        let (mut server, connected) = fixture_connection(&fixture, false);
+        let session = connected["session"].clone();
+        let full = server
+            .call("operations_list", json!({"session":session}))
+            .unwrap();
+        let version = full["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["descriptor"]["operation"] == "history.versions")
+            .unwrap();
+        let exact = server
+            .call(
+                "operations_list",
+                json!({"session":session,"operation":"history.versions"}),
+            )
+            .unwrap();
+        assert_eq!(exact["operations"], json!([]));
+        assert_eq!(exact["history"], json!([version]));
+        assert_eq!(exact["session"], session);
+        assert_eq!(exact["limits"], full["limits"]);
+
+        let builtin = server
+            .call(
+                "operations_list",
+                json!({"session":session,"operation":"system.info"}),
+            )
+            .unwrap();
+        let operations = builtin["operations"].as_array().unwrap();
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0]["descriptor"]["operation"], "system.info");
+        assert_eq!(builtin["history"], full["history"]);
+        assert!(
+            server
+                .call(
+                    "operations_list",
+                    json!({"session":session,"operation":"history.unknown"})
+                )
+                .unwrap_err()
+                .starts_with("UNSUPPORTED_OPERATION:")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_discovery_reports_unavailable_without_history_recording() {
+        let fixture = Fixture::new("restore-discovery");
+        let (mut server, connected) = fixture_connection(&fixture, false);
+        let session = connected["session"].clone();
+        let query =
+            json!({"session":session,"operation":"history.restore","includeUnsupported":true});
+        let supported = server.call("operations_list", query.clone()).unwrap();
+        assert_eq!(supported["history"][0]["capability"]["supported"], true);
+
+        // An attached store and ordinary file capabilities alone aren't enough.
+        server.sessions[session["id"].as_str().unwrap()]
+            .driver
+            .write
+            .set_interceptor(None);
+        let detached = server.call("operations_list", query).unwrap();
+        assert_eq!(detached["history"][0]["capability"]["supported"], false);
+        assert!(
+            detached["history"][0]["capability"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("History recording is not attached")
+        );
+        let supported_only = server
+            .call(
+                "operations_list",
+                json!({"session":session,"operation":"history.restore"}),
+            )
+            .unwrap();
+        assert_eq!(supported_only["history"], json!([]));
+        let snapshots = server
+            .call(
+                "operations_list",
+                json!({"session":session,"operation":"history.snapshots"}),
+            )
+            .unwrap();
+        assert_eq!(snapshots["history"][0]["capability"]["supported"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_transfer_distinguishes_skipped_and_completed_cuts() {
+        let fixture = Fixture::new("transfer");
+        let root = fixture.0.canonicalize().unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let skipped = source.join("skipped.txt");
+        let completed = source.join("completed.txt");
+        fs::write(&skipped, "original skipped source").unwrap();
+        fs::write(&completed, "new contents").unwrap();
+        fs::write(destination.join("skipped.txt"), "existing destination").unwrap();
+
+        let (driver, info) = fixture_driver();
+        let mut server = Server::default();
+        server.sessions.insert(
+            "fixture".into(),
+            Session {
+                driver,
+                generation: 1,
+                info,
+                fingerprint: None,
+                recording: Err("Not attached in the transfer fixture".into()),
+                gui_active: None,
+            },
+        );
+        let reference = json!({"id":"fixture","generation":1});
+        let outcome = server.call("files_transfer", json!({
+            "source":reference, "destination":reference,
+            "input":{"paths":[skipped,completed],"directory":destination,"conflict":"skip","cut":true},
+        })).unwrap();
+        assert_eq!(
+            outcome,
+            json!({"completed":true,"completedPaths":[completed],"skippedPaths":[skipped]})
+        );
+        assert_eq!(
+            fs::read_to_string(&skipped).unwrap(),
+            "original skipped source"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("skipped.txt")).unwrap(),
+            "existing destination"
+        );
+        assert!(!completed.exists());
+        assert_eq!(
+            fs::read_to_string(destination.join("completed.txt")).unwrap(),
+            "new contents"
+        );
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn reconnect_and_disconnect_recover_dead_sessions_without_retargeting() {
-        let mut server = Server::default();
+        let fixture = Fixture::new("reconnect");
+        let mut server = Server {
+            history: Some(Arc::new(History::open(&fixture.0).unwrap())),
+            ..Server::default()
+        };
         let first = server
             .call("session_connect", json!({"type":"local"}))
             .unwrap();
@@ -781,6 +1060,7 @@ mod tests {
                 generation: 1,
                 info: json!({}),
                 fingerprint: None,
+                recording: Err("Not attached in the serial fixture".into()),
                 gui_active: Some({
                     let gui = gui.clone();
                     Arc::new(move || gui.load(Ordering::SeqCst))
@@ -848,6 +1128,7 @@ mod tests {
                 generation: 1,
                 info: json!({"hostname":"login-1","home":"/root"}),
                 fingerprint: None,
+                recording: Err("Not attached in the serial fixture".into()),
                 gui_active: Some({
                     let gui = gui.clone();
                     Arc::new(move || gui.load(Ordering::SeqCst))
@@ -895,6 +1176,7 @@ mod tests {
                 generation: 1,
                 info: json!({"hostname":"login-1"}),
                 fingerprint: None,
+                recording: Err("Not attached in the serial fixture".into()),
                 gui_active: Some({
                     let gui = gui.clone();
                     Arc::new(move || gui.load(Ordering::SeqCst))
@@ -909,6 +1191,7 @@ mod tests {
                 .is_some_and(|e| e.starts_with("STALE_SESSION:")),
             "a reference to a lost shell"
         );
+        let mut reserved = None;
         for _ in 0..2 {
             let error = server.call("session_connect", args.clone()).unwrap_err();
             assert_eq!(error, "test: the probe failed");
@@ -917,6 +1200,13 @@ mod tests {
             assert_ne!(server.sessions[&id].generation, 1);
             // Nothing of login 1's probe is reported for the new shell.
             assert_eq!(server.sessions[&id].info, Value::Null);
+            let list = server.list();
+            let waiting = &list[0];
+            assert_eq!(waiting["state"], "serial-login");
+            assert_eq!(waiting["info"], Value::Null);
+            assert_eq!(waiting["capabilities"]["limits"]["searchContent"], false);
+            let generation = server.sessions[&id].generation;
+            assert_eq!(*reserved.get_or_insert(generation), generation);
         }
     }
 }

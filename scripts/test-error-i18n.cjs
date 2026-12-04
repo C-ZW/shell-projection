@@ -113,5 +113,28 @@ locale = 'en-US';
 assert.equal(translate('找不到工作'), 'The job was not found.');
 locale = 'zh-TW';
 assert.equal(translate(copyFailure, 'CONFLICT'), copyFailure, 'locale switching must not reuse English output');
+// Uncertain transfer outcomes preserve their paths and any native diagnostics.
+const transferDestination = '/裝置/檔案:一\n附註';
+const transferSource = '/本機/來源：二';
+const transferDiagnostic = 'I/O error: /裝置/診斷 (5)';
+const identityError = 'Could not compare path identities on the device';
+const localizedIdentity = '無法在裝置上判定這些路徑是否指向同一個項目。';
+const transferErrors = [
+  ['INVALID_REQUEST: the source home directory could not be determined', 'INVALID_REQUEST: 無法判定來源裝置的家目錄。'],
+  [identityError, localizedIdentity],
+  ['Invalid path identity response', '裝置回傳的路徑比對結果無效。'],
+  ['Incomplete path identity response', '裝置回傳的路徑比對結果不完整。'],
+  [`CONFLICT: the installed copy at ${transferDestination} is missing or no longer a file or directory`, `CONFLICT: 找不到先前寫入的副本，或該路徑已不是檔案或資料夾：\n${transferDestination}`],
+  [`Could not confirm installation at ${transferDestination}. The source at ${transferSource} was not removed. Inspect both paths before trying again: ${transferDiagnostic}`, `無法確認副本是否已寫入目的地。來源未刪除。請先檢查下列兩個路徑，再決定是否重試。\n目的地：${transferDestination}\n來源：${transferSource}\n詳細資訊：${transferDiagnostic}`],
+  [`The copy was installed at ${transferDestination}, but its final permissions are not verified. The source at ${transferSource} was not removed: ${transferDiagnostic}`, `副本已寫入，但無法確認最終權限。來源未刪除。\n目的地：${transferDestination}\n來源：${transferSource}\n詳細資訊：${transferDiagnostic}`],
+  [`Could not confirm separate destinations for ${transferDestination}. The source at ${transferSource} was not removed. Inspect both paths before trying again: ${identityError}`, `無法確認此目的地與其他傳輸目的地是不同位置。來源未刪除。請先檢查下列兩個路徑，再決定是否重試。\n目的地：${transferDestination}\n來源：${transferSource}\n詳細資訊：${localizedIdentity}`],
+];
+for (const [raw, localized] of transferErrors) {
+  assert.equal(translate(raw), localized);
+  assert.equal(translate(localized), localized, 'already localized transfer errors are unchanged');
+}
+assert.equal(translate(transferDiagnostic), transferDiagnostic, 'unknown diagnostics stay unchanged in Chinese');
+locale = 'en';
+for (const [raw] of transferErrors) assert.equal(translate(raw), raw, 'English transfer diagnostics are preserved even with a Chinese path');
 // No DOM, successful response traversal, Error mutation, or translation service is required.
 console.log('Error i18n passed: locale switching, stable codes, anchored templates, preserved paths/details, idempotence, and native diagnostic fallback');

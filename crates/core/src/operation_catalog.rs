@@ -392,10 +392,8 @@ pub fn surface_reason(op: &OperationDescriptor, surface: Surface) -> Option<&'st
             Some("This adapter does not return binary bytes. Use files_transfer.")
         }
         Surface::Desktop
-            if matches!(
-                op.operation.as_str(),
-                "files.chunk" | "files.append" | "files.install"
-            ) =>
+            if op.result_kind == ResultKind::Bytes
+                || matches!(op.operation.as_str(), "files.append" | "files.install") =>
         {
             Some("Use device-job-start for file transfers.")
         }

@@ -1,5 +1,5 @@
 'use strict';
-const customApps = { entries: [], runtimes: new Map(), revision: 0, editing: null, preview: null, baseline: '', busy: false };
+const customApps = { entries: [], runtimes: new Map(), revision: 0, editing: null, preview: null, previewRevision: 0, baseline: '', busy: false };
 let customExecuting = false;
 const preferenceWriters = new Set();
 function rememberCustomField(field) { return field.remember !== false && !field.sensitive && field.kind !== 'password' && !['password', 'passphrase', 'token', 'secret', 'api_key', 'apikey', 'credential'].some(word => field.id.toLowerCase().includes(word)); }
@@ -31,9 +31,12 @@ function customSetDirty() {
   window.customDraftDirty = $('#custom-json').value !== customApps.baseline;
   $('#custom-dirty').textContent = window.customDraftDirty ? t("尚未儲存", "Unsaved") : t("已儲存", "Saved"); api['custom-dirty'](window.customDraftDirty).catch(error => toast(error.message, true));
 }
+function customClearPreview() {
+  customApps.previewRevision++; customApps.preview?.dispose(); customApps.preview = null;
+}
 function customDraftChanged() {
   customSetDirty();
-  customApps.preview?.dispose(); customApps.preview = null;
+  customClearPreview();
   $('#custom-preview-body').replaceChildren(element('p', t("定義已變更，按「套用預覽」檢查畫面。", "Definition changed. Click “Apply preview” to check the layout."), 'muted'));
 }
 function customShowDefinition(definition) {
@@ -43,24 +46,26 @@ function customShowDefinition(definition) {
 async function customOpenEditor(entry = null, definition = null) {
   if (customApps.busy || customApps.preview?.busy) { toast(t("試跑或儲存中，請稍候", "Testing or saving. Please wait.")); return; }
   if (window.customDraftDirty && !await ask(t("放棄目前的 App 變更？", "Discard current app changes?"), t("尚未儲存的定義將會遺失。", "Unsaved definition changes will be lost."), { danger: true, confirm: t("放棄", "Discard"), scope: t("自訂 App", "Custom app") })) return;
-  customApps.preview?.dispose(); customApps.preview = null; customApps.editing = entry;
+  customClearPreview(); customApps.editing = entry;
   customShowDefinition(definition || entry?.definition || structuredClone(customTemplates.log));
   customApps.baseline = entry ? $('#custom-json').value : '';
   customSetDirty(); $('#custom-builder-error').textContent = '';
   showView('appbuilder'); await customApplyPreview();
 }
 async function customApplyPreview() {
-  if (customApps.preview?.busy) { toast(t("正在試跑，請稍候", "Test run in progress. Please wait.")); return; }
+  if (customApps.busy || customApps.preview?.busy) { toast(t("試跑或儲存中，請稍候", "Testing or saving. Please wait.")); return; }
+  const revision = ++customApps.previewRevision;
+  const draft = $('#custom-json').value;
+  const current = () => revision === customApps.previewRevision && draft === $('#custom-json').value;
   $('#custom-builder-error').textContent = '';
   try {
-    const draft = $('#custom-json').value;
     const definition = await api['custom-validate'](JSON.parse(draft));
-    if (draft !== $('#custom-json').value) return;
+    if (!current() || customApps.busy || customApps.preview?.busy) return;
     customApps.preview?.dispose();
     $('#custom-name').value = definition.name; $('#custom-icon').value = definition.icon;
     const runtime = new CustomRuntime(definition, null, $('#custom-preview-body'), true);
     customApps.preview = runtime; await runtime.mount();
-  } catch (error) { $('#custom-builder-error').textContent = error.message; }
+  } catch (error) { if (current()) $('#custom-builder-error').textContent = error.message; }
 }
 // While a preview runs, the App builder's definition and the controls that would replace the preview are locked.
 function customLockBuilder(locked) { $('#custom-json').readOnly = locked; for (const id of ['custom-name', 'custom-icon', 'custom-save', 'custom-preview', 'custom-use-template']) $(`#${id}`).disabled = locked; }
@@ -103,25 +108,45 @@ function customRenderLibrary() {
 }
 async function customOpenApp(entry) {
   const id = `custom-${entry.id}`;
-  if (customApps.runtimes.has(entry.id)) {
-    const runtime = customApps.runtimes.get(entry.id), reopening = !windows.windows.get(id).open;
-    windows.open(id); if (reopening) { runtime.stopped = false; await runtime.loadContext(); runtime.resumeReads(); }
+  const existing = customApps.runtimes.get(entry.id);
+  if (existing?.mountFailed) {
+    // The form was never enabled. Retry opening rather than reusing a half-initialized window.
+    existing.dispose(); windows.unregister(id); customApps.runtimes.delete(entry.id);
+  } else if (existing) {
+    const reopening = !windows.windows.get(id).open;
+    windows.open(id);
+    if (reopening) {
+      existing.stopped = false;
+      if (existing.preferencesReady) { await existing.loadContext(); existing.resumeReads(); }
+    }
     return;
   }
   const node = element('section', undefined, 'app-window'); node.id = `view-${id}`; node.hidden = true; node.setAttribute('role', 'dialog'); node.setAttribute('aria-label', entry.definition.name);
   const content = element('div', undefined, 'window-content custom-runtime-window'); node.append(content); $('#window-layer').append(node);
   windows.register(id, entry.definition.name, entry.definition.icon, node);
   const runtime = new CustomRuntime(entry.definition, entry, content, false); customApps.runtimes.set(entry.id, runtime);
-  const frame = windows.windows.get(id); frame.beforeClose = async () => { if (runtime.busy) { toast(t("操作執行中，請等待結果後關閉", "An operation is running. Wait for the result before closing.")); return false; } try { await runtime.flushPreferences(); return true; } catch (error) { toast(error.message, true); return false; } };
-  frame.onClose = () => runtime.stop(); windows.open(id);
-  try { await runtime.mount(); } catch (error) { runtime.status.textContent = error.message; toast(error.message, true); }
+  const frame = windows.windows.get(id);
+  const unlock = () => { runtime.busy = false; if (runtime.preferencesReady && !runtime.disposed) runtime.setControlsDisabled(false); };
+  frame.beforeClose = async () => {
+    if (runtime.busy) { toast(t("操作執行中，請等待結果後關閉", "An operation is running. Wait for the result before closing.")); return false; }
+    runtime.busy = true; clearTimeout(runtime.timer);
+    if (runtime.preferencesReady) runtime.setControlsDisabled(true);
+    try { await runtime.flushPreferences(); return true; }
+    catch (error) { unlock(); runtime.schedule(); toast(error.message, true); return false; }
+  };
+  frame.onClose = () => { runtime.stop(); unlock(); }; windows.open(id);
+  try { await runtime.mount(); } catch (error) {
+    runtime.mountFailed = true;
+    if (runtime.status) runtime.status.textContent = error.message;
+    toast(error.message, true);
+  }
 }
 class CustomRuntime {
   constructor(definition, saved, root, preview) {
     this.definition = definition; this.saved = saved; this.root = root; this.preview = preview;
     this.inputs = new Map(); this.bindings = new Map(); this.outputs = new Map(); this.sequence = 0; this.busy = false; this.disposed = false; this.stopped = false; this.context = null; this.timer = null;
     this.contextRequest = 0; this.saveChain = Promise.resolve(); this.saveNumber = 0; this.saveError = null; this.preferencesReady = false; this.pauseAuto = false; this.initialBindings = {};
-    if (!preview) preferenceWriters.add(this);
+    this.mountFailed = false; this.resettingPreferences = false;
   }
   async mount() {
     this.root.replaceChildren();
@@ -185,15 +210,18 @@ class CustomRuntime {
     if (this.disposed) return;
     if (!this.context) throw new Error(t("無法載入裝置設定，已保留原使用設定。", "Could not load device settings. Existing preferences were preserved."));
     this.preferencesReady = true;
-    this.setControlsDisabled(false);
-    if (!changed) this.resumeReads();
+    if (!this.preview) preferenceWriters.add(this);
+    if (!this.busy) {
+      this.setControlsDisabled(false);
+      if (!changed) this.resumeReads();
+    }
   }
   setControlsDisabled(disabled) { for (const control of this.form.querySelectorAll('input, textarea, select, button')) control.disabled = disabled; }
   preferenceSnapshot() {
     return { bindings: Object.fromEntries([...this.bindings].filter(([,input]) => input.value).map(([id,input]) => [id,input.value])), parameters: Object.fromEntries(this.definition.inputs.filter(rememberCustomField).map(field => [field.id,this.inputs.get(field.id).value])), auto_refresh: this.auto.checked, refresh_seconds: Number(this.interval.value) };
   }
   persistPreferences() {
-    if (this.preview || !this.preferencesReady || this.disposed) return this.saveChain;
+    if (this.preview || !this.preferencesReady || this.disposed || this.resettingPreferences) return this.saveChain;
     const snapshot = this.preferenceSnapshot(), number = ++this.saveNumber;
     this.preferenceStatus.textContent = t("正在儲存使用設定…", "Saving preferences…");
     this.saveChain = this.saveChain.then(() => api['custom-state-save']({ id: this.saved.id, revision: this.saved.revision, preferences: snapshot })).then(() => {
@@ -207,15 +235,23 @@ class CustomRuntime {
     if (this.saveError) { await this.persistPreferences(); if (this.saveError) throw this.saveError; }
   }
   async resetPreferences() {
-    if (this.preview || this.busy) return;
-    try {
-      await this.flushPreferences();
+    if (this.preview || this.busy || !this.preferencesReady || this.disposed) return;
+    this.busy = true; this.resettingPreferences = true; clearTimeout(this.timer); this.setControlsDisabled(true);
+    // Serialize reset after prior saves; don't let new form saves undo it while it is in flight.
+    this.saveChain = this.saveChain.then(async () => {
       await api['custom-state-reset']({ id: this.saved.id, revision: this.saved.revision });
+      this.saveError = null;
+      if (this.disposed) return;
       this.initialBindings = {}; for (const select of this.bindings.values()) select.value = '';
       for (const field of this.definition.inputs) this.inputs.get(field.id).value = field.default;
       this.auto.checked = false; this.interval.value = Math.max(5, this.definition.refresh_seconds); this.pauseAuto = true;
       this.invalidate(t("已恢復預設值，請重新選擇裝置。", "Defaults restored. Select devices again.")); this.preferenceStatus.textContent = t("已清除記住的使用設定", "Saved preferences cleared");
-    } catch (error) { toast(error.message, true); }
+    }).catch(error => toast(error.message, true));
+    try { await this.saveChain; }
+    finally {
+      this.busy = false; this.resettingPreferences = false;
+      if (!this.disposed) { this.setControlsDisabled(false); this.schedule(); }
+    }
   }
   async loadContext() {
     const request = ++this.contextRequest;
@@ -350,7 +386,11 @@ $('#custom-save').addEventListener('click', async () => {
 windows.windows.get('appbuilder').beforeClose = async () => {
   if (customApps.busy || customApps.preview?.busy) { toast(t("操作執行中，請稍候", "An operation is running. Please wait.")); return false; }
   if (window.customDraftDirty && !await ask(t("放棄 App 的未儲存變更？", "Discard unsaved app changes?"), t("App 定義尚未保存。", "The app definition has not been saved."), { danger: true, confirm: t("放棄", "Discard"), scope: t("自訂 App", "Custom app") })) return false;
-  window.customDraftDirty = false; await api['custom-dirty'](false); customApps.preview?.dispose(); customApps.preview = null; return true;
+  customApps.previewRevision++; customApps.busy = true; customLockBuilder(true);
+  try {
+    await api['custom-dirty'](false); window.customDraftDirty = false; customClearPreview(); return true;
+  } catch (error) { toast(error.message, true); return false; }
+  finally { customApps.busy = false; customLockBuilder(false); }
 };
 api.subscribe('custom-changed', () => customRefresh().catch(error => toast(error.message, true)));
 api.subscribe('devices-changed', () => { customApps.preview?.connectionChanged(); for (const runtime of customApps.runtimes.values()) runtime.connectionChanged(); });

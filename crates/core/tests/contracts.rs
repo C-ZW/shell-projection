@@ -113,6 +113,51 @@ fn host_pins_follow_the_profile_identity_not_the_spelling_of_the_host() {
     assert!(!store.known_host("[ROUTER]:2222", "SHA256:first").unwrap());
 }
 #[test]
+fn previously_saved_mixed_case_host_pins_still_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("connections.json");
+    let legacy = json!({"profiles":[],"hosts":{"[Router.Example]:22":"SHA256:first","[Router.Example]:2222":"SHA256:second"}});
+    std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let store = ConnectionStore::new(dir.path());
+    assert!(
+        store
+            .known_host("[router.example]:22", "SHA256:first")
+            .unwrap()
+    );
+    assert!(
+        store
+            .known_host("[ROUTER.EXAMPLE]:2222", "SHA256:second")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .known_host("[router.example]:2200", "SHA256:first")
+            .unwrap()
+    );
+
+    store
+        .trust_host("[router.example]:22", "SHA256:first")
+        .unwrap();
+    let pins = store.read().unwrap().hosts;
+    assert_eq!(pins["[router.example]:22"], "SHA256:first");
+    assert!(!pins.contains_key("[Router.Example]:22"));
+    assert_eq!(pins["[Router.Example]:2222"], "SHA256:second");
+}
+#[test]
+fn conflicting_old_pin_spellings_are_not_accepted_or_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("connections.json");
+    let legacy = json!({"profiles":[],"hosts":{"[Router.Example]:22":"SHA256:first","[router.example]:22":"SHA256:second"}});
+    let original = serde_json::to_vec(&legacy).unwrap();
+    std::fs::write(&file, &original).unwrap();
+    let store = ConnectionStore::new(dir.path());
+    for candidate in ["SHA256:first", "SHA256:second"] {
+        assert!(store.known_host("[router.example]:22", candidate).is_err());
+        assert!(store.trust_host("[router.example]:22", candidate).is_err());
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+}
+#[test]
 fn credentials_never_persist_and_changed_host_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConnectionStore::new(dir.path());

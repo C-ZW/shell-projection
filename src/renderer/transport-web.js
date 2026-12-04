@@ -287,7 +287,7 @@
     if (chooserOpen) return Promise.resolve(cancelled());
     chooserOpen = true;
     return new Promise(resolve => {
-      const state = {path: null, parent: null, entries: [], selected: new Set(), sequence: 0, replace: null};
+      const state = {path: null, parent: null, entries: [], selected: new Set(), sequence: 0, replace: null, loading: false};
       const node = make('dialog', {className: 'web-path-chooser', hook: 'chooser'}); node.dataset.mode = modeName;
       const form = make('form');
       const up = make('button', {text: '↑', hook: 'chooser-up', type: 'button'}); up.setAttribute('aria-label', t('上一層', 'Up one level'));
@@ -319,7 +319,7 @@
       const confirmLabel = () => mode.pick === 'save' ? (state.replace ? t('取代', 'Replace') : t('儲存', 'Save')) : mode.pick === 'folder' ? t('選擇此資料夾', 'Choose This Folder') : t('選擇', 'Choose');
       const update = () => {
         confirm.textContent = confirmLabel();
-        const ready = state.path !== null;
+        const ready = state.path !== null && !state.loading;
         confirm.disabled = !ready || ((mode.pick === 'file' || mode.pick === 'files') && !state.selected.size) || (mode.pick === 'save' && !nameInput.value.trim());
         up.disabled = !state.parent;
         summary.textContent = mode.pick === 'files' && state.selected.size ? t('已選取 {count} 個檔案', state.selected.size === 1 ? '{count} file selected' : '{count} files selected', {count: state.selected.size}) : '';
@@ -360,6 +360,8 @@
       };
       const load = async path => {
         const sequence = ++state.sequence; error.textContent = '';
+        // The old listing remains visible during navigation, but cannot be submitted.
+        state.loading = true; update();
         try {
           const listing = await request('pc-list', {path});
           if (sequence !== state.sequence) return;
@@ -372,7 +374,8 @@
           if (sequence !== state.sequence) return;
           error.textContent = localizeError(failure?.message || String(failure), failure?.code);
           pathInput.value = state.path ?? (typeof path === 'string' ? path : '');
-          update();
+        } finally {
+          if (sequence === state.sequence) { state.loading = false; update(); }
         }
       };
       const submit = () => {

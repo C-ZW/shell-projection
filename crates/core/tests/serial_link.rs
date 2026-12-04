@@ -3467,6 +3467,46 @@ fn serial_gui_console_gui_round_trip() {
     assert_eq!(out.stdout, b"gui-again\n");
 }
 
+#[test]
+fn serial_takeover_waiting_for_release_keeps_gui_active() {
+    use std::sync::mpsc;
+
+    let r = build(Opts::default());
+    let (restore_started, waiting) = mpsc::channel();
+    let (resume, resume_rx) = mpsc::channel();
+    // Pause the release at its first link write, with the protocol lock held.
+    *r.faults.on_write.lock().unwrap() = Some((
+        |_| true,
+        Box::new(move || {
+            restore_started.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }),
+    ));
+    std::thread::scope(|scope| {
+        let release = scope.spawn(|| r.transport.gui_mode(false));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (entering, enter_rx) = mpsc::channel();
+        let transport = &r.transport;
+        let enable = scope.spawn(move || {
+            entering.send(()).unwrap();
+            transport.gui_mode(true)
+        });
+        enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Give the competing caller time to reach the locked protocol.
+        std::thread::sleep(Duration::from_millis(50));
+        resume.send(()).unwrap();
+        release.join().unwrap().unwrap();
+        enable.join().unwrap().unwrap();
+    });
+    assert!(r.transport.gui_active());
+    assert!(r.transport.terminal_write("echo console\r").is_err());
+    let out = r
+        .transport
+        .exec("echo GUI", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"GUI\n");
+}
+
 // ---- long silent commands -------------------------------------------------
 
 /// A healthy foreground command that prints nothing until it ends (the

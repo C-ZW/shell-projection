@@ -433,10 +433,18 @@ const outcome = async promise => { try { return { ok: true, value: plain(await p
   // device-pick-folder: the current folder; null when cancelled. Files cannot be picked.
   picked = p.api['device-pick-folder'](); await listing('/Users/u', '/Users', home);
   assert.equal(entry('notes.txt').disabled, true);
-  entry('Documents').click(); await listing('/Users/u/Documents', '/Users/u', [{ name: 'Reports', dir: true }]);
+  entry('Documents').click();
+  assert.equal(oneHook(chooser(), 'chooser-confirm').disabled, true, 'cannot choose the old folder while navigating');
+  confirm();
+  assert.equal(chooser().open, true, 'submitting during navigation does not close the chooser');
+  await listing('/Users/u/Documents', '/Users/u', [{ name: 'Reports', dir: true }]);
   oneHook(chooser(), 'chooser-up').click();
   assert.deepEqual(await listing('/Users/u', '/Users', home), { path: '/Users/u' }, 'Up lists the parent');
+  oneHook(chooser(), 'chooser-path').value = '/Volumes/other'; oneHook(chooser(), 'chooser-go').click();
+  const superseded = lastRequest(ws, 'pc-list');
   oneHook(chooser(), 'chooser-path').value = '/Volumes/data'; oneHook(chooser(), 'chooser-go').click();
+  respond(ws, superseded, { path: '/Volumes/other', parent: '/Volumes', entries: [] }); await settle();
+  assert.equal(oneHook(chooser(), 'chooser-confirm').disabled, true, 'a superseded response does not enable confirmation');
   assert.deepEqual(await listing('/Volumes/data', '/Volumes', []), { path: '/Volumes/data' }, 'a typed path is listed');
   confirm();
   assert.equal(await picked, '/Volumes/data');
