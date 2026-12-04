@@ -659,8 +659,10 @@ mod tests {
         let args = json!({"type":"serial","path":"/dev/test-console","baudRate":115200});
         let id = profile_id(&args).unwrap();
         let gui = Arc::new(AtomicBool::new(true));
-        let mut server = Server::default();
-        server.generation = 1;
+        let mut server = Server {
+            generation: 1,
+            ..Server::default()
+        };
         server.sessions.insert(
             id.clone(),
             Session {
