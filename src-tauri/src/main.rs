@@ -14,7 +14,7 @@ use shell_projection_core::{
     Result,
     operations::{ReadOperation as R, WriteOperation as W},
     store::ConnectionStore,
-    target::{Driver, Platform, absolute_path},
+    target::{Driver, Platform},
     transport::*,
 };
 #[cfg(debug_assertions)]
@@ -456,34 +456,6 @@ fn dispatch_session(
                     Err(e)
                 }
             }
-        }
-        "download" => {
-            let path = absolute_path(payload.as_str().ok_or("路徑無效")?)?;
-            let name = path.rsplit('/').next().unwrap_or("download");
-            let Some(destination) = app
-                .dialog()
-                .file()
-                .set_title(locale::tr(
-                    app,
-                    "下載檔案（上限 16 MiB）",
-                    "Download file (16 MiB limit)",
-                ))
-                .set_file_name(name)
-                .blocking_save_file()
-            else {
-                return Ok(json!(false));
-            };
-            if !valid_session(app, current) {
-                return Err("連線已變更，請重新下載".into());
-            }
-            let bytes = current
-                .driver
-                .read
-                .invoke(R::Download, json!(path))?
-                .bytes()?;
-            std::fs::write(destination.into_path().map_err(|e| e.to_string())?, bytes)
-                .map_err(|e| e.to_string())?;
-            Ok(json!(true))
         }
         "terminal-open" => {
             current.driver.transport.terminal_open()?;
