@@ -420,9 +420,9 @@ mod tests {
                 profile: json!({"type":"local","label":id}),
                 info: Mutex::new(info),
                 profile_id: id.into(),
-                driver,
+                driver: Arc::new(driver),
                 generation,
-                writes: Mutex::new(()),
+                writes: Arc::new(Mutex::new(())),
                 serial: None,
             }),
         );
