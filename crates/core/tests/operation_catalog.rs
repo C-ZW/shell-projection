@@ -142,3 +142,19 @@ fn discovery_honors_adapter_boundaries_and_missing_driver_capabilities() {
             .contains("files_transfer")
     );
 }
+
+/// The catalog states the modes files.chmod accepts: three octal digits, or
+/// four with setuid/setgid/sticky.
+#[test]
+fn chmod_descriptor_admits_four_digit_modes() {
+    let catalog = catalog::builtins();
+    let chmod = catalog
+        .iter()
+        .find(|op| op.operation == "files.chmod")
+        .unwrap();
+    assert_eq!(
+        chmod.input_schema["properties"]["mode"]["pattern"],
+        "^[0-7]{3,4}$"
+    );
+    assert!(chmod.description.contains("four"), "{}", chmod.description);
+}
