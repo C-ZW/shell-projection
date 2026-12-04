@@ -26,6 +26,7 @@ assert.equal(translate('INVALID_REQUEST: 請輸入三位八進位權限（含 se
 assert.equal(translate('Serial 傳輸錯誤過多，操作未完成也未執行命令；連線仍可使用，請重試'), 'Too many serial transfer errors. The operation did not complete and no command ran. The connection is still usable; try again.');
 assert.equal(translate('Serial 傳輸錯誤過多，命令結果未知；連線仍可使用，請先查證再重試'), 'Too many serial transfer errors. The command result is unknown. The connection is still usable; check the device before retrying.');
 assert.equal(translate('Serial 命令已執行，但輸出未能完整取回；連線仍可使用'), 'The serial command ran, but its output could not be retrieved completely. The connection is still usable.');
+assert.equal(translate('Serial 命令的執行紀錄在 Target 上遺失，結果未知，未重新執行；已返回主控台模式，請先查證再重試'), 'The record of whether the serial command ran was lost on the device. The result is unknown and the command was not sent again. Returned to console mode; check the device before retrying.');
 assert.equal(translate('Target shell 已登出或被取代，已返回主控台模式；請重新登入後再啟用 Serial GUI'), 'The device shell was logged out or replaced. Returned to console mode; log in again, then enable serial GUI mode.');
 assert.equal(translate('Target 暫存目錄無法寫入執行編號，命令未執行；連線仍可使用'), 'The device staging directory could not record the run ID, so the command did not run. The connection is still usable.');
 assert.equal(translate('Target 正在開機，未送出任何輸入；請等開機完成並登入 shell 後再啟用 Serial GUI'), 'The device is still booting, so nothing was sent to it. Wait for the boot to finish and log in to the shell, then enable serial GUI mode.');

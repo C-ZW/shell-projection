@@ -95,6 +95,9 @@ impl SerialTransport {
             this.events.clone(),
         );
         thread::spawn(move || {
+            // An incomplete UTF-8 sequence at the end of a read, completed
+            // by the next one.
+            let mut pending: Vec<u8> = Vec::new();
             while live.load(Ordering::SeqCst) {
                 if !gui.load(Ordering::SeqCst)
                     && !closing.load(Ordering::SeqCst)
@@ -102,9 +105,13 @@ impl SerialTransport {
                     && !gui.load(Ordering::SeqCst)
                 {
                     match proto.read_raw(Duration::from_millis(50)) {
-                        Ok(bytes) if !bytes.is_empty() => events(TransportEvent::Terminal(
-                            String::from_utf8_lossy(&bytes).into_owned(),
-                        )),
+                        Ok(bytes) if !bytes.is_empty() => {
+                            pending.extend_from_slice(&bytes);
+                            let text = take_utf8(&mut pending);
+                            if !text.is_empty() {
+                                events(TransportEvent::Terminal(text));
+                            }
+                        }
                         Ok(_) => {}
                         Err(e) => {
                             if live.swap(false, Ordering::SeqCst) {
@@ -278,8 +285,57 @@ impl Transport for SerialTransport {
     }
 }
 
+/// Decodes the complete part of `buffer` as UTF-8 and leaves an incomplete
+/// sequence at its end in `buffer` for the next read (as the SSH terminal
+/// does). Invalid bytes become U+FFFD.
+fn take_utf8(buffer: &mut Vec<u8>) -> String {
+    let mut text = String::new();
+    loop {
+        match std::str::from_utf8(buffer) {
+            Ok(valid) => {
+                text.push_str(valid);
+                buffer.clear();
+                return text;
+            }
+            Err(error) => {
+                let good = error.valid_up_to();
+                text.push_str(&String::from_utf8_lossy(&buffer[..good]));
+                match error.error_len() {
+                    Some(bad) => {
+                        text.push('\u{FFFD}');
+                        buffer.drain(..good + bad);
+                    }
+                    None => {
+                        buffer.drain(..good);
+                        return text;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Drop for SerialTransport {
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_utf8;
+
+    #[test]
+    fn split_characters_wait_for_their_rest() {
+        let mut buffer = b"A\xe4\xb8".to_vec();
+        assert_eq!(take_utf8(&mut buffer), "A");
+        assert_eq!(buffer, b"\xe4\xb8");
+        buffer.extend_from_slice(b"\xadB");
+        assert_eq!(take_utf8(&mut buffer), "中B");
+        assert!(buffer.is_empty());
+        // Invalid bytes are replaced, the rest still decodes.
+        let mut buffer = b"a\xffb\xe4\xb8".to_vec();
+        assert_eq!(take_utf8(&mut buffer), "a\u{FFFD}b");
+        assert_eq!(buffer, b"\xe4\xb8");
     }
 }
