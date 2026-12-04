@@ -80,6 +80,9 @@ Settings are stored on the computer in Tauri's application-data directory. On ma
 | `app-state.json` | Per-app target bindings, ordinary form values, and refresh preferences |
 | `desktop-settings.json` | Window geometry, file-extension associations, and the history and console-log switches |
 | `html-apps.json` | HTML App catalog |
+| `front-end.lock` | Held while a Shell Projection front end uses this directory; records which one (and its process ID) |
+
+Only one front end uses a data directory at a time. While one runs, starting another on the same directory shows a message naming the one that is running, and the second one exits without reading or writing the profile. The lock is released when the application exits, including after a crash. The MCP server does not take this lock; it shares only the history store, which it locks per device.
 
 To migrate custom apps together with their preferences, close the application and copy `custom-apps.json`, `app-state.json`, and `connections.json` together. Copy `web-apps.json` to move website entries and `desktop-settings.json` to move window geometry and file associations as well. These files may contain private paths and form values; keep backups private.
 

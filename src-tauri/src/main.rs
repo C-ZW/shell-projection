@@ -5,7 +5,11 @@ mod webapp_windows;
 use serde_json::{Value, json};
 #[cfg(debug_assertions)]
 use shell_projection_service::smoke;
-use shell_projection_service::{Event, Host, Prompt, Result, Service, ServiceConfig, locale};
+use shell_projection_service::{
+    Event, Host, Prompt, Result, Service, ServiceConfig, locale,
+    locale::Language,
+    lock::{FrontEnd, FrontEndLock, LockError},
+};
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
 use std::sync::{
@@ -21,10 +25,31 @@ use webapp_windows::TauriWindows;
 struct Desktop {
     service: Arc<Service>,
     confirming: AtomicBool,
+    /// This profile's front-end lock, held until the process ends.
+    _lock: FrontEndLock,
 }
-/// `None` only while the app is being set up.
+/// `None` while the app is being set up, and for good when another front end
+/// holds the profile (the app then only shows why and exits).
 fn desktop(app: &tauri::AppHandle) -> Option<tauri::State<'_, Desktop>> {
     app.try_state::<Desktop>()
+}
+/// Another front end uses this profile: say so in both languages (the UI
+/// language is not known yet) and exit without touching the profile.
+fn refuse_to_start(app: &tauri::App, error: &LockError) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    let handle = app.handle().clone();
+    app.dialog()
+        .message(format!(
+            "{}\n\n{}",
+            error.message(Language::TraditionalChinese),
+            error.message(Language::English)
+        ))
+        .title("Shell Projection")
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::Ok)
+        .show(move |_| handle.exit(1));
 }
 
 /// Events go to the main window; the SSH host-key question is a native dialog.
@@ -313,6 +338,13 @@ fn main() {
                 .as_ref()
                 .map(|r| r.join("profile"))
                 .unwrap_or(directory);
+            let lock = match FrontEndLock::acquire(&directory, FrontEnd::Desktop) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    refuse_to_start(app, &error);
+                    return Ok(());
+                }
+            };
             let service = Service::new(
                 ServiceConfig {
                     data_dir: directory,
@@ -325,6 +357,7 @@ fn main() {
             app.manage(Desktop {
                 service,
                 confirming: AtomicBool::new(false),
+                _lock: lock,
             });
             #[cfg(debug_assertions)]
             if let Some(root) = &smoke {

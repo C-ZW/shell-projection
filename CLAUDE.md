@@ -6,7 +6,8 @@ A PC supplies operations an embedded Linux device cannot do itself (file manager
 
 - `crates/core`: operations, capability probing and substitution (`capability.rs`, `substitute.rs`), file operations (`file_ops.rs`, `target.rs`), history (`history/`), transports (`transport/`, serial protocol in `transport/serial/proto.rs`).
 - `crates/mcp`: stdio MCP server over the same operations.
-- `src-tauri`: desktop app (Rust side). `smoke_*.js` are GUI test scenarios injected into a debug build.
+- `crates/service`: the front-end-neutral desktop backend (no Tauri): `Service` state and the shared command router (`lib.rs`), `connect` and `dispatch_session` (`session.rs`; `scripts/operation-names.cjs` parses its match arms), devices, file jobs, history, console log, preferences, custom/HTML/web-app stores, external editor, the front-end lock (`lock.rs`) and the smoke scenario builder (`smoke.rs`). It reaches its front end only through the `Host` trait (emit an event, ask a yes/no question).
+- `src-tauri`: desktop app (Rust side): `TauriHost`, the router for native commands (pickers in `dialogs.rs`, menu in `menu.rs`, web-app windows in `webapp_windows.rs`, exit confirmation), the `htmlapp:` scheme and smoke hooks; every other command goes to `Service::dispatch`. `smoke_*.js` are GUI test scenarios injected into a debug build.
 - `src/renderer`: vanilla JS, loaded as plain scripts in the order given in `index.html`. `DeviceApp` is defined in `device-apps.js` and extended through `DeviceApp.prototype.x = …` in `device-files.js` and `device-history.js`; a later assignment replaces an earlier one, so find every definition of a method before editing it.
 - Core error messages are Traditional Chinese strings; `src/renderer/error-i18n.js` maps them to English by pattern. Changing a message means changing its pattern and `scripts/test-error-i18n.cjs`.
 

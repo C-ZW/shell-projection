@@ -11,6 +11,7 @@ pub mod file_jobs;
 pub mod history;
 pub mod html_apps;
 pub mod locale;
+pub mod lock;
 pub mod preferences;
 mod session;
 #[cfg(debug_assertions)]
