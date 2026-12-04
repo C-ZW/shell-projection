@@ -331,6 +331,18 @@ impl Caps {
             }
         }
     }
+    /// Shell text setting `$1` to the digest of file `f`, or to `-` without
+    /// a checksum tool.
+    fn digest_of(&self, f: &str) -> String {
+        match self.tool {
+            Some(t) => format!("set -- $({}<{f});", t.name()),
+            None => "set -- -;".into(),
+        }
+    }
+    /// Downloads read whole files: `base64` cannot read a range without `dd`.
+    fn whole_files(&self) -> bool {
+        !self.dd && self.down == Down::Base64
+    }
     /// Command appending file `src` to `dst`.
     fn append(&self, src: &str, dst: &str) -> String {
         if self.cat {
@@ -477,16 +489,15 @@ fn status_line(caps: &Caps, tag: &str, xid: u64) -> String {
     } else {
         "lo=0;le=0;[ -s $x.o ]&&lo=-;[ -s $x.e ]&&le=-;"
     };
-    let (digs, dig_q) = match caps.tool {
-        Some(t) => {
-            let t = t.name();
-            (
-                format!("set -- $({t}<$x.o);po=$1;set -- $({t}<$x.e);pe=$1;"),
-                format!("set -- $({t}<${{_spd}}/q);"),
-            )
-        }
-        None => ("po=-;pe=-;".to_string(), "set -- -;".to_string()),
+    let digs = match caps.tool {
+        Some(_) => format!(
+            "{}po=$1;{}pe=$1;",
+            caps.digest_of("$x.o"),
+            caps.digest_of("$x.e")
+        ),
+        None => "po=-;pe=-;".to_string(),
     };
+    let dig_q = caps.digest_of("${_spd}/q");
     format!(
         r"x=${{_spd:?}}/{xid};if [ -f $x.r ];then c=;read c<$x.r;{lens}{digs}printf done:%s:%s:%s:%s:%s ${{c:-e}} ${{lo:-x}} ${{po:-x}} ${{le:-x}} ${{pe:-x}};elif [ -f $x.b ];then printf started;else printf none;fi>${{_spd}}/q;{dig_q}v=;read v<${{_spd}}/q;printf \\036S%s:%s:%s:%s\\037 {tag} {xid} $1 $v;"
     )
@@ -1614,10 +1625,7 @@ impl Proto {
         });
         // Save tty settings (verified like any other reply).
         if has("stty") {
-            let dig = caps
-                .tool
-                .map(|t| format!("set -- $({}<${{_spd}}/y);", t.name()))
-                .unwrap_or_else(|| "set -- -;".into());
+            let dig = caps.digest_of("${_spd}/y");
             let saved = self.confirmed(
                 700,
                 |tag| {
@@ -1913,10 +1921,7 @@ printf '\036K%s\037' {tag}
             }
             let append = caps.append("$x.$i", "$x");
             let whole = caps.tool.map(|t| t.digest(data));
-            let report = match caps.tool {
-                Some(t) => format!(r"set -- $({}<$x);", t.name()),
-                None => "set -- -;".into(),
-            };
+            let report = caps.digest_of("$x");
             // Assembly runs one `cat` per part: allow for it.
             let (written, ok) = self.request_slow(
                 64,
@@ -1966,10 +1971,7 @@ printf '\036K%s\037' {tag}
         let tag = self.tag();
         let digest_ok = caps.tool.is_some() && caps.dd;
         let line = if caps.dd {
-            let report = match caps.tool {
-                Some(t) => format!("set -- $({}<$x/p);", t.name()),
-                None => "set -- -;".into(),
-            };
+            let report = caps.digest_of("$x/p");
             format!(
                 r"o={offset};n={count};x=${{_spd:?}};rm -f $x/p;dd if=$x/{name} bs={BLOCK} skip=$o count=$n 2>/dev/null >$x/p&&{report}printf \\036D%s:%s:%s: {tag} $o $1;{};printf \\037;{}",
                 caps.enc("$x/p"),
@@ -2031,12 +2033,32 @@ printf '\036K%s\037' {tag}
     }
 
     fn block_count(&self) -> usize {
-        let caps = self.caps();
-        if !caps.dd && caps.down == Down::Base64 {
+        if self.caps().whole_files() {
             1 << 18
         } else {
             self.pull_blocks
         }
+    }
+
+    /// Grows the download block count after a good read, shrinks it after a
+    /// bad one.
+    fn adapt_blocks(&mut self, good: bool) {
+        self.pull_blocks = if good {
+            (self.pull_blocks * 2).min(self.max_pull_blocks)
+        } else {
+            (self.pull_blocks / 2).max(1)
+        };
+    }
+
+    /// Counts a block read that brought nothing usable; fails after too
+    /// many in a row.
+    fn fetch_failed(&mut self, failures: &mut usize) -> Result<(), Fail> {
+        self.adapt_blocks(false);
+        *failures += 1;
+        if *failures > TRIES * 2 {
+            return Err(self.exhausted());
+        }
+        Ok(())
     }
 
     /// Reads a staging file of unknown or known length, verified per block
@@ -2070,21 +2092,15 @@ printf '\036K%s\037' {tag}
                     let short = data.len() < count.saturating_mul(BLOCK);
                     out.extend_from_slice(&data);
                     failures = 0;
-                    self.pull_blocks = (self.pull_blocks * 2).min(self.max_pull_blocks);
+                    self.adapt_blocks(true);
                     if out.len() > max {
                         return Err(Fail::Soft(E_OUTPUT.into()));
                     }
-                    if short || (!self.caps().dd && self.caps().down == Down::Base64) {
+                    if short || self.caps().whole_files() {
                         return Ok(out);
                     }
                 }
-                None => {
-                    self.pull_blocks = (self.pull_blocks / 2).max(1);
-                    failures += 1;
-                    if failures > TRIES * 2 {
-                        return Err(self.exhausted());
-                    }
-                }
+                None => self.fetch_failed(&mut failures)?,
             }
         }
     }
@@ -2100,7 +2116,7 @@ printf '\036K%s\037' {tag}
         // Whole-file reads (base64 without dd) see any extra bytes directly;
         // block reads end with a read just past the expected end, which must
         // come back empty (a longer file is not a match).
-        let whole = !self.caps().dd && self.caps().down == Down::Base64;
+        let whole = self.caps().whole_files();
         let blocks = expected.len().div_ceil(BLOCK);
         let eof_probe = !whole && expected.len().is_multiple_of(BLOCK);
         let last = if eof_probe { blocks + 1 } else { blocks.max(1) };
@@ -2119,7 +2135,7 @@ printf '\036K%s\037' {tag}
                     mismatches = 0;
                     failures = 0;
                     wrong = None;
-                    self.pull_blocks = (self.pull_blocks * 2).min(self.max_pull_blocks);
+                    self.adapt_blocks(true);
                     if whole {
                         return Ok(true);
                     }
@@ -2127,7 +2143,7 @@ printf '\036K%s\037' {tag}
                 Some((data, _)) => {
                     mismatches += 1;
                     self.retries += 1;
-                    self.pull_blocks = (self.pull_blocks / 2).max(1);
+                    self.adapt_blocks(false);
                     // Blocks shrink after a mismatch, so compare the overlap.
                     let repeated = wrong
                         .as_ref()
@@ -2137,13 +2153,7 @@ printf '\036K%s\037' {tag}
                     }
                     wrong = Some(data);
                 }
-                None => {
-                    self.pull_blocks = (self.pull_blocks / 2).max(1);
-                    failures += 1;
-                    if failures > TRIES * 2 {
-                        return Err(self.exhausted());
-                    }
-                }
+                None => self.fetch_failed(&mut failures)?,
             }
         }
         Ok(true)
