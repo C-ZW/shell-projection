@@ -67,8 +67,8 @@ class FakeElement {
   closest() { return null; }
 }
 
-function load() {
-  const backend = { requests: [], history: [], handlers: {} };
+function load({ loading = false } = {}) {
+  const backend = { requests: [], history: [], handlers: {}, deviceLists: 0 };
   const asks = [], toasts = [], picks = [];
   const windowsStub = {
     windows: new Map(),
@@ -81,13 +81,13 @@ function load() {
   const api = new Proxy({}, { get(_target, name) {
     if (name === 'subscribe') return () => {};
     if (name === 'preferences-load') return async () => ({ version: 1, windows: {}, associations: {} });
-    if (name === 'device-list') return async () => [];
+    if (name === 'device-list') return async () => { backend.deviceLists++; return []; };
     if (name === 'device-request') return envelope => pending(backend.requests, { operation: envelope.operation, input: envelope.input, generation: envelope.session.generation });
     if (typeof name === 'string' && name.startsWith('device-pick')) return async () => { picks.push(name); return null; };
     if (name === 'history-read' || name === 'history-write') return envelope => pending(backend.history, { kind: name, operation: envelope.operation, input: envelope.input, generation: envelope.session?.generation ?? null });
     return async () => null;
   } });
-  const document = { createElement: tag => new FakeElement(tag), createTextNode: text => text, querySelector: () => new FakeElement('div'), querySelectorAll: () => [], body: new FakeElement('body') };
+  const loaded = []; const document = { readyState: loading ? 'loading' : 'complete', addEventListener: (type, listener) => { if (type === 'DOMContentLoaded') loaded.push(listener); }, createElement: tag => new FakeElement(tag), createTextNode: text => text, querySelector: () => new FakeElement('div'), querySelectorAll: () => [], body: new FakeElement('body') };
   const $ = () => { const node = new FakeElement('div'); node.parentElement = new FakeElement('div'); return node; };
   const context = vm.createContext({
     console, setTimeout, clearTimeout, setImmediate, queueMicrotask, structuredClone, Promise, Map, Set, Uint32Array,
@@ -112,7 +112,7 @@ function load() {
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} },
   });
   for (const file of ['device-apps.js', 'device-files.js', 'device-history.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer', file), 'utf8'), context, { filename: file });
-  return { context, backend, asks, toasts, picks, automatic };
+  return { context, backend, asks, toasts, picks, automatic, finishLoading: () => loaded.splice(0).forEach(listener => listener()) };
 }
 
 function setup() {
@@ -148,6 +148,19 @@ function setup() {
 const version = file => ({ id: 'ver-1', path: file, state: 'present', timestamp: 0, operation: 'files.write', phase: 'after' });
 
 const tests = {
+  // DeviceApp is completed by device-files.js and device-history.js: nothing may load the device
+  // list (and so render shortcuts or open device windows) before every renderer script has run.
+  async 'device list waits for every renderer script'() {
+    const h = load({ loading: true });
+    const early = vm.runInContext('refreshDevices()', h.context);
+    for (let i = 0; i < 10; i++) await tick();
+    assert.equal(h.backend.deviceLists, 0, 'the device list was requested while scripts were still loading');
+    h.finishLoading(); await early;
+    assert.equal(h.backend.deviceLists, 2, 'startup and explicit refresh both load the list once scripts have run');
+    const after = load();
+    await vm.runInContext('refreshDevices()', after.context);
+    assert.equal(after.backend.deviceLists, 2, 'after loading, refresh is not delayed');
+  },
   // A1: text typed while the restore confirmation is open is not overwritten.
   async 'history restore keeps text typed during the confirmation'() {
     const h = setup(), r = h.runtime;
