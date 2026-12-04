@@ -2,7 +2,7 @@
 // Reads the operation names from the three places that must agree, straight from their sources:
 //   renderer  src/renderer/device-apps.js     deviceOperationNames: short name -> canonical name
 //   core      crates/core/src/api.rs          command(): canonical name -> short command
-//   desktop   src-tauri/src/main.rs           dispatch_session(): the short commands it handles
+//   desktop   src-tauri/src/session.rs        dispatch_session(): the short commands it handles
 // A renderer call rpc('save', ...) is sent as operation deviceOperationNames['save'] || 'save'
 // (src/renderer/device-apps.js), api::command turns it back into a short command, and
 // dispatch_session runs it. The parsers rely on the formatting `cargo fmt` enforces and fail
@@ -58,12 +58,13 @@ function coreCommands() {
 }
 
 // Short commands matched by the arms of dispatch_session (indented eight spaces by rustfmt).
+const sessionSource = 'src-tauri/src/session.rs';
 function desktopCommands() {
-  const source = read('src-tauri/src/main.rs');
+  const source = read(sessionSource);
   const start = source.indexOf('fn dispatch_session(');
   const end = source.indexOf('\n}\n', start);
-  if (start < 0 || end < 0) throw new Error('src-tauri/src/main.rs: `fn dispatch_session(` not found');
+  if (start < 0 || end < 0) throw new Error(`${sessionSource}: \`fn dispatch_session(\` not found`);
   return new Set([...source.slice(start, end).matchAll(/^ {8}"([a-z][a-z-]*)"(?: if [^\n]*?)? =>/gm)].map(match => match[1]));
 }
 
-module.exports = { rendererMap, rendererCommands, coreCommands, desktopCommands };
+module.exports = { rendererMap, rendererCommands, coreCommands, desktopCommands, sessionSource };

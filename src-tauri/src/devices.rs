@@ -1,11 +1,10 @@
 //! PC-owned device sessions. Window focus never selects a command's target.
-use crate::{DesktopState, Result, Session, dispatch_session, input_text};
+use crate::{Event, Result, Service, Session, dispatch_session, input_text};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tauri::{Emitter, Manager};
 
-pub fn session(app: &tauri::AppHandle, id: &str) -> Result<Arc<Session>> {
-    app.state::<DesktopState>()
+pub fn session(service: &Service, id: &str) -> Result<Arc<Session>> {
+    service
         .sessions
         .lock()
         .map_err(|_| "連線鎖錯誤")?
@@ -20,18 +19,17 @@ pub fn describe(current: &Session) -> Result<Value> {
         json!({"profile":current.profile,"info":info,"generation":current.generation,"capabilities":current.driver.capabilities(&info),"state":if !current.driver.transport.connected() {"disconnected"} else if info.is_null() || current.serial_console() {"serial-login"} else {"connected"}}),
     )
 }
-pub fn disconnect(app: &tauri::AppHandle, id: &str) -> Result<()> {
-    let state = app.state::<DesktopState>();
+pub fn disconnect(service: &Service, id: &str) -> Result<()> {
+    let state = service;
     let previous = state.sessions.lock().map_err(|_| "連線鎖錯誤")?.remove(id);
     if let Some(current) = previous {
         current.driver.disconnect();
     }
-    let _ = app.emit_to("main", "devices-changed", ());
+    state.emit(Event::DevicesChanged);
     Ok(())
 }
-pub fn disconnect_all(app: &tauri::AppHandle) -> Result<()> {
-    let ids: Vec<_> = app
-        .state::<DesktopState>()
+pub fn disconnect_all(service: &Service) -> Result<()> {
+    let ids: Vec<_> = service
         .sessions
         .lock()
         .map_err(|_| "連線鎖錯誤")?
@@ -39,7 +37,7 @@ pub fn disconnect_all(app: &tauri::AppHandle) -> Result<()> {
         .cloned()
         .collect();
     for id in ids {
-        disconnect(app, &id)?;
+        disconnect(service, &id)?;
     }
     Ok(())
 }
@@ -51,11 +49,11 @@ fn parse_request(payload: Value) -> Result<shell_projection_core::api::DeviceReq
     }
     Ok(request)
 }
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
-    let state = app.state::<DesktopState>();
+pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result<Value> {
+    let state = service;
     let payload = if command == "device-request" {
         let request = parse_request(payload)?;
-        let current = session(app, &request.session.id)?;
+        let current = session(service, &request.session.id)?;
         if current.generation != request.session.generation {
             return Err("STALE_SESSION: 裝置連線已變更".into());
         }
@@ -81,7 +79,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             }
             let query: Query =
                 serde_json::from_value(payload).map_err(|e| format!("INVALID_REQUEST: {e}"))?;
-            let current = session(app, &query.session.id)?;
+            let current = session(service, &query.session.id)?;
             if current.generation != query.session.generation {
                 return Err("STALE_SESSION: Obtain a fresh session reference".into());
             }
@@ -108,14 +106,16 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
                 .profiles;
             let mut entries = Vec::new();
             for profile in profiles {
-                entries.push(match session(app, profile["id"].as_str().unwrap_or("")) {
-                    Ok(s) => describe(&s)?,
-                    Err(_) => json!({"profile":profile,"state":"disconnected"}),
-                });
+                entries.push(
+                    match session(service, profile["id"].as_str().unwrap_or("")) {
+                        Ok(s) => describe(&s)?,
+                        Err(_) => json!({"profile":profile,"state":"disconnected"}),
+                    },
+                );
             }
             Ok(json!(entries))
         }
-        "device-connect" => crate::connect(app, payload),
+        "device-connect" => crate::connect(service, payload),
         "device-dirty" => {
             let id = input_text(&payload, "id", 160)?;
             if !id.starts_with("device-") {
@@ -132,17 +132,18 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         }
         "device-disconnect" | "device-request" => {
             let id = input_text(&payload, "id", 80)?;
-            let current = session(app, id)?;
+            let current = session(service, id)?;
             if payload["generation"].as_u64() != Some(current.generation) {
                 return Err("STALE_SESSION: 裝置連線已變更，請重新操作".into());
             }
             if command == "device-disconnect" {
-                disconnect(app, id)?;
+                disconnect(service, id)?;
                 return Ok(Value::Null);
             }
             let operation = input_text(&payload, "command", 32)?;
-            let result = dispatch_session(app, &current, operation, payload["payload"].clone())?;
-            if !crate::valid_session(app, &current) {
+            let result =
+                dispatch_session(service, &current, operation, payload["payload"].clone())?;
+            if !crate::valid_session(service, &current) {
                 return Err("STALE_SESSION: 執行期間裝置已斷線；結果未知，請重新查證".into());
             }
             Ok(result)

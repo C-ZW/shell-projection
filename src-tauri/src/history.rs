@@ -4,7 +4,7 @@
 //! decides where the store lives, attaches the recorder to every desktop
 //! session, and routes the renderer's `history-read` / `history-write` commands
 //! to the core's operation envelope (the same one MCP exposes).
-use crate::{DesktopState, Result, Session, devices};
+use crate::{Event, Result, Service, Session, devices};
 use serde_json::Value;
 use shell_projection_core::{
     history::{self, History, HistoryRequest},
@@ -17,7 +17,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering},
 };
-use tauri::{Emitter, Manager};
 
 pub struct DesktopHistory {
     directory: PathBuf,
@@ -136,40 +135,38 @@ fn register_with(
 
 /// Show the warning of an attach, if any, as a notice. A failure never blocks
 /// the session.
-pub fn report_attach(app: &tauri::AppHandle, current: &Session, warning: Option<String>) {
+pub fn report_attach(service: &Service, current: &Session, warning: Option<String>) {
     if let Some(warning) = warning {
         notice(
-            app,
+            service,
             current,
             &format!(
                 "{} {warning}",
-                crate::locale::tr(
-                    app,
-                    "無法記錄檔案歷史：",
-                    "File history could not be recorded:"
-                )
+                service.tr("無法記錄檔案歷史：", "File history could not be recorded:")
             ),
         );
     }
 }
 
 /// Re-apply the preference to every connected session (after a preference change).
-pub fn apply_preference(app: &tauri::AppHandle) {
-    let sessions: Vec<Arc<Session>> = app
-        .state::<DesktopState>()
+pub fn apply_preference(service: &Service) {
+    let sessions: Vec<Arc<Session>> = service
         .sessions
         .lock()
         .map(|sessions| sessions.values().cloned().collect())
         .unwrap_or_default();
-    let state = app.state::<DesktopState>();
     for current in sessions {
-        report_attach(app, &current, apply_to_session(&state.history, &current));
+        report_attach(
+            service,
+            &current,
+            apply_to_session(&service.history, &current),
+        );
     }
 }
 
-fn notice(app: &tauri::AppHandle, current: &Session, message: &str) {
+fn notice(service: &Service, current: &Session, message: &str) {
     let label = current.profile["label"].as_str().unwrap_or("Device");
-    let _ = app.emit_to("main", "notice", format!("{label}: {message}"));
+    service.emit(Event::Notice(format!("{label}: {message}")));
 }
 
 /// The extracted warning of a write result, if the write could not be fully recorded.
@@ -178,15 +175,14 @@ pub fn warning_of(result: &Value) -> Option<&str> {
 }
 
 /// Surface `historyWarning` from a write result as a non-blocking notice.
-pub fn notify_warning(app: &tauri::AppHandle, current: &Session, result: &Value) {
+pub fn notify_warning(service: &Service, current: &Session, result: &Value) {
     if let Some(warning) = warning_of(result) {
         notice(
-            app,
+            service,
             current,
             &format!(
                 "{} {warning}",
-                crate::locale::tr(
-                    app,
+                service.tr(
                     "已寫入裝置，但歷史紀錄不完整：",
                     "Saved to the device, but its history is incomplete:"
                 )
@@ -206,7 +202,7 @@ pub fn parse_request(payload: Value) -> Result<(HistoryRequest, Option<String>)>
     Ok((request, device))
 }
 
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
+pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Value> {
     let source = match command {
         "history-read" => SourceKind::Read,
         "history-write" => SourceKind::Write,
@@ -214,10 +210,10 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
     };
     let (request, device) = parse_request(payload)?;
     // PC-side reads and snapshot deletion need only the store, not a session.
-    let store = app.state::<DesktopState>().history.open()?;
+    let store = service.history.open()?;
     let current = match &request.session {
         Some(reference) => {
-            let current = devices::session(app, &reference.id)?;
+            let current = devices::session(service, &reference.id)?;
             if current.generation != reference.generation {
                 return Err("STALE_SESSION: The device connection has changed".into());
             }
@@ -244,7 +240,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         request.input,
     )?;
     if let Some(current) = &current
-        && !crate::valid_session(app, current)
+        && !crate::valid_session(service, current)
     {
         return Err(
             "STALE_SESSION: The device disconnected during the operation; the result is unknown, check the device before retrying"

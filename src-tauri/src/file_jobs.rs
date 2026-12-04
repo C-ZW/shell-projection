@@ -1,4 +1,4 @@
-use crate::{DesktopState, Result, devices, valid_session};
+use crate::{Event, Result, Service, devices, valid_session};
 use serde_json::{Value, json};
 use shell_projection_core::{
     api::{SessionRef, require},
@@ -12,8 +12,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use tauri::{Emitter, Manager};
-use tauri_plugin_dialog::DialogExt;
 pub struct Job {
     pub cancel: AtomicBool,
     pub status: Mutex<Value>,
@@ -23,7 +21,7 @@ pub struct Jobs {
     pub entries: Mutex<BTreeMap<u64, Arc<Job>>>,
     next: AtomicU64,
 }
-fn publish(app: &tauri::AppHandle, job: &Job, patch: Value) {
+pub(crate) fn publish(service: &Service, job: &Job, patch: Value) {
     if let Ok(mut status) = job.status.lock() {
         for (key, value) in patch.as_object().into_iter().flatten() {
             if key == "completed" || key == "skipped" {
@@ -36,57 +34,21 @@ fn publish(app: &tauri::AppHandle, job: &Job, patch: Value) {
             }
         }
         status["revision"] = json!(status["revision"].as_u64().unwrap_or(0) + 1);
-        let _ = app.emit_to("main", "device-job", status.clone());
+        service.emit(Event::Job(status.clone()));
     }
 }
-fn current(app: &tauri::AppHandle, value: &Value) -> Result<Arc<crate::Session>> {
+fn current(service: &Service, value: &Value) -> Result<Arc<crate::Session>> {
     let reference: SessionRef = serde_json::from_value(value.clone())
         .map_err(|_| "INVALID_REQUEST: 缺少 session id / generation")?;
-    let s = devices::session(app, &reference.id)?;
+    let s = devices::session(service, &reference.id)?;
     if s.generation != reference.generation {
         return Err("STALE_SESSION: 裝置連線已變更".into());
     }
     Ok(s)
 }
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
-    let state = app.state::<DesktopState>();
+pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result<Value> {
+    let state = service;
     match command {
-        "device-pick-files" => {
-            return Ok(json!(
-                app.dialog()
-                    .file()
-                    .set_title(crate::locale::tr(
-                        app,
-                        "選擇要上傳的檔案",
-                        "Choose files to upload"
-                    ))
-                    .blocking_pick_files()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| p
-                        .into_path()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .map_err(|e| e.to_string()))
-                    .collect::<Result<Vec<_>>>()?
-            ));
-        }
-        "device-pick-folder" => {
-            return Ok(
-                match app
-                    .dialog()
-                    .file()
-                    .set_title(crate::locale::tr(app, "選擇資料夾", "Choose folder"))
-                    .blocking_pick_folder()
-                {
-                    Some(path) => json!(
-                        path.into_path()
-                            .map_err(|e| e.to_string())?
-                            .to_string_lossy()
-                    ),
-                    None => Value::Null,
-                },
-            );
-        }
         "device-job-list" => {
             return Ok(json!(
                 state
@@ -113,12 +75,12 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         return Err("INVALID_REQUEST: 不支援的 API 版本".into());
     }
     let kind = payload["kind"].as_str().ok_or("工作類型無效")?.to_string();
-    let source = current(app, &payload["source"])?;
+    let source = current(service, &payload["source"])?;
     let source_caps = source
         .driver
         .capabilities(&*source.info.lock().map_err(|_| "裝置資訊鎖錯誤")?);
     let destination = if kind == "transfer" {
-        Some(current(app, &payload["destination"])?)
+        Some(current(service, &payload["destination"])?)
     } else {
         None
     };
@@ -183,9 +145,9 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
     });
     jobs.insert(id, job.clone());
     drop(jobs);
-    let handle = app.clone();
+    let handle = service.clone();
     let input = payload["input"].clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    std::thread::spawn(move || {
         let check = || {
             if job.cancel.load(Ordering::SeqCst) {
                 return Err("CANCELLED: 使用者取消工作".into());
@@ -245,8 +207,8 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
     });
     Ok(json!({"id":id}))
 }
-pub fn active(app: &tauri::AppHandle) -> bool {
-    app.state::<DesktopState>()
+pub fn active(service: &Service) -> bool {
+    service
         .jobs
         .entries
         .lock()
@@ -256,8 +218,8 @@ pub fn active(app: &tauri::AppHandle) -> bool {
         })
         .unwrap_or(true)
 }
-pub fn cancel_all(app: &tauri::AppHandle) {
-    if let Ok(jobs) = app.state::<DesktopState>().jobs.entries.lock() {
+pub fn cancel_all(service: &Service) {
+    if let Ok(jobs) = service.jobs.entries.lock() {
         for job in jobs.values() {
             job.cancel.store(true, Ordering::SeqCst);
         }

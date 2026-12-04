@@ -1,19 +1,52 @@
-use crate::{DesktopState, Result, input_text};
+use crate::{Event, Result, Service, input_text};
 use serde_json::{Value, json};
 use shell_projection_core::custom_apps::*;
 use std::{
     collections::BTreeMap,
     io::Read,
+    path::Path,
     sync::{Arc, atomic::Ordering},
 };
-use tauri::{Emitter, Manager};
-use tauri_plugin_dialog::DialogExt;
 
 fn definition(input: &Value) -> Result<AppDefinition> {
     parse_definition(&serde_json::to_vec(input).map_err(|e| e.to_string())?)
 }
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
-    let state = app.state::<DesktopState>();
+/// `custom-import`: the definition in the bytes of a chosen file.
+pub fn import_bytes(bytes: &[u8]) -> Result<Value> {
+    Ok(json!(parse_definition(bytes)?))
+}
+/// `custom-import` of a chosen PC file; reads one byte past the parser's limit.
+pub fn import_file(path: &Path) -> Result<Value> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(256 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    import_bytes(&bytes)
+}
+/// `custom-export {id}`: the saved definition, looked up before any picker opens.
+pub fn export_definition(service: &Service, payload: &Value) -> Result<AppDefinition> {
+    let id = input_text(payload, "id", 36)?;
+    let entry = service
+        .custom_apps
+        .lock()
+        .map_err(|_| "App 設定鎖錯誤")?
+        .read()?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or("找不到 App")?;
+    Ok(entry.definition)
+}
+/// Write an exported definition (pretty JSON) to a chosen PC file.
+pub fn write_definition(definition: &AppDefinition, path: &Path) -> Result<()> {
+    std::fs::write(
+        path,
+        serde_json::to_vec_pretty(definition).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Value> {
+    let state = service;
     match command {
         "custom-dirty" => {
             state.custom_dirty.store(
@@ -78,65 +111,6 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         }
         "custom-operations" => return Ok(definition(&payload)?.describe_operations()),
         "custom-validate" => return Ok(json!(definition(&payload)?)),
-        "custom-import" => {
-            let Some(file) = app
-                .dialog()
-                .file()
-                .set_title(crate::locale::tr(
-                    app,
-                    "匯入 App 定義",
-                    "Import App definition",
-                ))
-                .add_filter(
-                    crate::locale::tr(app, "App 定義", "App definition"),
-                    &["json"],
-                )
-                .blocking_pick_file()
-            else {
-                return Ok(Value::Null);
-            };
-            let file = std::fs::File::open(file.into_path().map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-            let mut bytes = Vec::new();
-            file.take(256 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
-            return Ok(json!(parse_definition(&bytes)?));
-        }
-        "custom-export" => {
-            let id = input_text(&payload, "id", 36)?;
-            let entry = state
-                .custom_apps
-                .lock()
-                .map_err(|_| "App 設定鎖錯誤")?
-                .read()?
-                .into_iter()
-                .find(|a| a.id == id)
-                .ok_or("找不到 App")?;
-            let Some(file) = app
-                .dialog()
-                .file()
-                .set_title(crate::locale::tr(
-                    app,
-                    "匯出 App 定義",
-                    "Export App definition",
-                ))
-                .set_file_name("custom-app.json")
-                .add_filter(
-                    crate::locale::tr(app, "App 定義", "App definition"),
-                    &["json"],
-                )
-                .blocking_save_file()
-            else {
-                return Ok(json!(false));
-            };
-            std::fs::write(
-                file.into_path().map_err(|e| e.to_string())?,
-                serde_json::to_vec_pretty(&entry.definition).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(json!(true));
-        }
         "custom-save" | "custom-remove" => {
             let _gate = state
                 .custom_execution
@@ -167,7 +141,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
                 store.remove(id, revision)?;
                 Value::Null
             };
-            let _ = app.emit_to("main", "custom-changed", ());
+            state.emit(Event::CustomChanged);
             return Ok(result);
         }
         "custom-read" | "custom-write" | "custom-preview-read" | "custom-preview-write" => {}
@@ -212,7 +186,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
     .ok_or("操作不屬於此 source")?;
     let destination = mappings.get(&binding.target).ok_or("請選擇操作的裝置")?;
     let current = if destination.starts_with("profile-") {
-        Some(crate::devices::session(app, destination)?)
+        Some(crate::devices::session(service, destination)?)
     } else {
         None
     };
@@ -221,7 +195,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         destination if destination.starts_with("profile-") => {
             let session = current.as_ref().unwrap();
             shell_projection_core::app_state::require_profile(destination, &session.profile_id)?;
-            if expected != Some(session.generation) || !crate::valid_session(app, session) {
+            if expected != Some(session.generation) || !crate::valid_session(service, session) {
                 return Err("裝置連線已變更，請重新選擇 target".into());
             }
             Arc::new(ShellCommandTarget(session.driver.transport.clone()))
@@ -245,7 +219,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
     };
     // Recheck after acquiring the write guard; never silently follow a new session.
     if let Some(current) = &current
-        && !crate::valid_session(app, current)
+        && !crate::valid_session(service, current)
     {
         return Err("裝置連線已變更".into());
     }
@@ -264,7 +238,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         .invoke(operation, &parameters)
     }?;
     if let Some(current) = &current
-        && !crate::valid_session(app, current)
+        && !crate::valid_session(service, current)
     {
         return Err("執行期間裝置連線已變更；結果未知，請重新查證".into());
     }

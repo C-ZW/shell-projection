@@ -5,7 +5,7 @@
 //! the writer records the loss in the log. The stream is stored as received (ANSI escape
 //! sequences are kept); the only additions are session header lines, a UTC timestamp at
 //! the start of each output line, and drop markers.
-use crate::{DesktopState, Result};
+use crate::{Result, Service};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, SyncSender, TrySendError, channel, sync_channel};
-use tauri::Manager;
 
 pub const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 pub const TAIL_BYTES: u64 = 256 * 1024;
@@ -407,8 +406,8 @@ impl ConsoleLog {
     }
 }
 
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
-    let log = &app.state::<DesktopState>().console_log;
+pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Value> {
+    let log = &service.console_log;
     let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
     match command {
         "console-log-info" => log.info(id),

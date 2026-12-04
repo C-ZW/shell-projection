@@ -1,5 +1,5 @@
 //! Native-only external text editing. Remote copies remain recoverable until explicitly untracked.
-use crate::{DesktopState, Result, Session, devices, valid_session};
+use crate::{Event, Result, Service, Session, devices, valid_session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shell_projection_core::{
@@ -13,7 +13,6 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-use tauri::{Emitter, Manager};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 fn identifier() -> String {
@@ -120,9 +119,9 @@ fn copy_content(path: &Path) -> Result<String> {
     }
     String::from_utf8(bytes).map_err(|_| "外部編輯副本不是 UTF-8，請另存為 UTF-8 純文字".into())
 }
-fn launch(app: &tauri::AppHandle, path: &Path) -> Result<()> {
+fn launch(service: &Service, path: &Path) -> Result<()> {
     #[cfg(debug_assertions)]
-    if let Some(root) = &app.state::<DesktopState>().smoke
+    if let Some(root) = &service.test_root
         && !root.join("demo-mode").exists()
     {
         return fs::write(
@@ -132,7 +131,7 @@ fn launch(app: &tauri::AppHandle, path: &Path) -> Result<()> {
         .map_err(|e| e.to_string());
     }
     #[cfg(not(debug_assertions))]
-    let _ = app;
+    let _ = service;
     #[cfg(target_os = "macos")]
     {
         let output = std::process::Command::new("/usr/bin/open")
@@ -368,12 +367,12 @@ struct OpenRequest {
 struct IdRequest {
     id: String,
 }
-pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
-    let state = app.state::<DesktopState>();
+pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Value> {
+    let state = service;
     if command == "external-editor-open" {
         let request: OpenRequest =
             serde_json::from_value(payload).map_err(|_| "INVALID_REQUEST: 外部編輯參數無效")?;
-        let current = devices::session(app, &request.session.id)?;
+        let current = devices::session(service, &request.session.id)?;
         if current.generation != request.session.generation {
             return Err("STALE_SESSION: 裝置連線已變更".into());
         }
@@ -381,11 +380,11 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         let info = current.info.lock().map_err(|_| "裝置資訊鎖錯誤")?.clone();
         shell_projection_core::api::require(&current.driver.capabilities(&info), "files.read")?;
         let document = current.driver.read.invoke(R::Read, json!(path))?.json()?;
-        if !valid_session(app, &current) {
+        if !valid_session(service, &current) {
             return Err("STALE_SESSION: 讀取期间連線已變更".into());
         }
         if current.profile["type"] == "local" {
-            launch(app, Path::new(&path))?;
+            launch(service, Path::new(&path))?;
             let now = shell_projection_core::now();
             return Ok(
                 json!({"id":identifier(),"deviceLabel":current.profile["label"],"path":path,"localPath":path,"remote":false,"session":request.session,"version":document["version"],"createdAt":now,"updatedAt":now,"status":"opened"}),
@@ -394,7 +393,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         shell_projection_core::api::require(&current.driver.capabilities(&info), "files.write")?;
         let store = state.external_editor.lock().map_err(|_| "外部編輯鎖錯誤")?;
         let mut record = store.create(&current, &path, &document)?;
-        if let Err(error) = launch(app, Path::new(&record.local_path)) {
+        if let Err(error) = launch(service, Path::new(&record.local_path)) {
             store.status(&mut record, "launch_failed")?;
             return Err(format!("{error}；本機副本已保留：{}", record.local_path));
         }
@@ -407,11 +406,11 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         }
         let (mut records, warnings) = store.scan()?;
         if !warnings.is_empty() {
-            let _ = app.emit_to("main", "notice", warnings.join("\n"));
+            state.emit(Event::Notice(warnings.join("\n")));
         }
         for record in &mut records {
             if record.status != "missing"
-                && !devices::session(app, &record.session.id)
+                && !devices::session(service, &record.session.id)
                     .is_ok_and(|session| session.generation == record.session.generation)
             {
                 record.status = "stale_session".into();
@@ -427,14 +426,14 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
         "external-editor-reopen" => {
             let record = store.read(&request.id)?;
             copy_content(Path::new(&record.local_path))?;
-            launch(app, Path::new(&record.local_path))?;
+            launch(service, Path::new(&record.local_path))?;
             Ok(record.public())
         }
         "external-editor-save" => {
             let record = store.read(&request.id)?;
-            let current = devices::session(app, &record.session.id)?;
+            let current = devices::session(service, &record.session.id)?;
             store
-                .save(&request.id, &current, || valid_session(app, &current))
+                .save(&request.id, &current, || valid_session(service, &current))
                 .map(|record| record.public())
         }
         "external-editor-remove" => {
