@@ -29,8 +29,8 @@
     const renewed=await api['device-connect']({...fixture.remote,trust:true});check(renewed.generation!==old.generation,'Fresh generation');
     rejected=false;try{await api['html-read']({id:runtime.entry.id,revision:runtime.entry.revision,session:old,operation:'system.info',input:null});}catch(e){rejected=e.code==='STALE_SESSION';}check(rejected,'Old generation rejected after reconnect');
     removeEventListener('message',listener);
-    await window.__TAURI__.core.invoke('smoke_report',{result:{ok:true,tests:['Agent-installed HTML/CSS/JS executes in native WebView','Fresh local and SSH data rendered','Refresh reads changed data','Saved explicit bindings','No automatic startup connection','Stale generation rejected','Desktop and Dock entries']}});
+    await window.__smokeReport({ok:true,tests:['Agent-installed HTML/CSS/JS executes in native WebView','Fresh local and SSH data rendered','Refresh reads changed data','Saved explicit bindings','No automatic startup connection','Stale generation rejected','Desktop and Dock entries']});
   } catch(error) {
-    await window.__TAURI__.core.invoke('smoke_report',{result:{ok:false,error:`${error.message}\n${error.stack||''}`}});
+    await window.__smokeReport({ok:false,error:`${error.message}\n${error.stack||''}`});
   }
 })();

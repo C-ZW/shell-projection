@@ -45,6 +45,6 @@
     check(!document.querySelector(`${selector} [data-custom-auto]`).checked, 'reset stops auto refresh');
     await api['custom-remove']({ id: log.id, revision: log.revision }); await api['custom-remove']({ id: notes.id, revision: notes.revision });
     await wait(() => !document.querySelector('#custom-shortcuts button'), 'remove app and state');
-    await window.__TAURI__.core.invoke('smoke_report', { result: { ok: true, tests: ['process restart restores preferences', 'sensitive values excluded', 'fresh read after restart', 'offline binding preserved', 'stable profile reconnect', 'wrong profile rejected', 'reset user preferences', 'exit flushes pending saves'] } });
-  } catch (error) { await window.__TAURI__.core.invoke('smoke_report', { result: { ok: false, error: error.stack || String(error) } }); }
+    await window.__smokeReport({ ok: true, tests: ['process restart restores preferences', 'sensitive values excluded', 'fresh read after restart', 'offline binding preserved', 'stable profile reconnect', 'wrong profile rejected', 'reset user preferences', 'exit flushes pending saves'] });
+  } catch (error) { await window.__smokeReport({ ok: false, error: error.stack || String(error) }); }
 })();
