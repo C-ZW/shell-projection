@@ -67,7 +67,7 @@ async function startFileJob(request,callback) {
 }
 api.subscribe('device-job',updateFileJob);
 const jobsButton=button(t("檔案工作","File Jobs"),()=>{jobWindow();api['device-job-list']().then(jobs=>jobs.forEach(updateFileJob));},'profile');$('#profiles').parentElement.append(jobsButton);
-DeviceApp.prototype.buildFiles=function(body) {
+DeviceApp.prototype.buildFilesBrowser=function(body) {
   this.selection=new Set();this.selectionAnchor=null;this.searchJob=null;this.searchSequence=null;
   const bar=element('form',undefined,'pathbar');this.path=element('input');this.path.setAttribute('aria-label',t("裝置目錄","Device folder"));this.path.value=this.entry.info?.home||'/';
   bar.append(button('↑',()=>this.loadFiles(parent(this.path.value))),this.path,button(t("前往","Go"),()=>this.loadFiles(this.path.value)),button('↻',()=>this.loadFiles(this.path.value)));
@@ -92,6 +92,7 @@ DeviceApp.prototype.buildFiles=function(body) {
   this.files.onkeydown=event=>{if(event.target.matches('input,textarea,select'))return;const key=event.key.toLowerCase();if(event.metaKey||event.ctrlKey){if(['a','c','x','v'].includes(key)){event.preventDefault();event.stopPropagation();if(key==='a'){this.visibleEntries.forEach(entry=>this.selection.add(entry.path));this.renderFiles();}else if(key==='v')this.pasteFiles();else this.copyFiles(key==='x');}}else if(key==='delete'||key==='backspace'){event.preventDefault();this.deleteFiles();}};
   filters.hidden=true;search.hidden=true;
   const searchToggle=button(t("搜尋與篩選","Search and Filter"),()=>{filters.hidden=!filters.hidden;search.hidden=filters.hidden;searchToggle.setAttribute('aria-expanded',String(!search.hidden));if(!search.hidden)this.searchQuery.focus();});searchToggle.setAttribute('aria-expanded','false');actions.append(searchToggle);
+  this.fileActions=actions;
   body.append(bar,actions,filters,search,this.searchScope,this.files);
 };
 DeviceApp.prototype.cancelSearch=function(){
@@ -183,16 +184,14 @@ DeviceApp.prototype.openWith=async function(entry){
 };
 
 // Multiple documents share one editor window, with independent text/history/version.
-const baseBuildEditor=DeviceApp.prototype.buildEditor;
-DeviceApp.prototype.buildEditor=function(body){
-  this.documents=new Map();this.currentDocument=null;this.restoringDocument=false;
-  baseBuildEditor.call(this,body);
+DeviceApp.prototype.initEditorDocuments=function(){this.documents=new Map();this.currentDocument=null;this.restoringDocument=false;};
+DeviceApp.prototype.buildEditorTabs=function(body){
   this.tabs=element('div',undefined,'app-toolbar editor-tabs');body.insertBefore(this.tabs,this.editorPath);
   const actions=element('div',undefined,'app-toolbar file-tools');
   actions.append(button(t("另存新檔","Save As"),()=>this.saveAs()),button(t("復原","Undo"),()=>this.undoEdit(-1)),button(t("重做","Redo"),()=>this.undoEdit(1)),button(t("關閉此檔","Close File"),()=>this.closeDocument()));
   const find=element('input');find.placeholder=t("搜尋文字","Find text");find.setAttribute('aria-label',t("搜尋編輯內容","Search editor contents"));const replacement=element('input');replacement.placeholder=t("取代文字","Replace with");replacement.setAttribute('aria-label',t("取代文字","Replace with"));
   actions.append(find,replacement,button(t("下一個","Find Next"),()=>this.findText(find.value)),button(t("取代","Replace"),()=>this.replaceText(find.value,replacement.value,false)),button(t("全部取代","Replace All"),()=>this.replaceText(find.value,replacement.value,true)));
-  body.insertBefore(actions,this.editorText);
+  body.insertBefore(actions,this.editorText);this.editorActions=actions;
   this.editorText.addEventListener('input',()=>{if(this.restoringDocument||!this.currentDocument)return;this.recordDocument();});
   this.editorText.addEventListener('keydown',event=>{
     if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='z'){event.preventDefault();event.stopPropagation();this.undoEdit(event.shiftKey?1:-1);}
@@ -214,9 +213,7 @@ DeviceApp.prototype.dirty=function(){
   if(this.file&&this.editorText&&this.file.content!==this.editorText.value)return true;
   return Boolean(this.documents&&[...this.documents].some(([path,doc])=>path!==this.currentDocument&&doc.value!==doc.file.content));
 };
-const baseUpdateEditor=DeviceApp.prototype.updateEditor;
-DeviceApp.prototype.updateEditor=function(){
-  baseUpdateEditor.call(this);if(!this.editorText)return;
+DeviceApp.prototype.updateEditorDocuments=function(){
   this.save.disabled=!this.online||!this.entry.info?.writable||!this.file||this.file.content===this.editorText.value||this.pending.has('editor');
   this.captureDocument();this.renderTabs();
 };
@@ -265,16 +262,13 @@ DeviceApp.prototype.saveAs=function(){if(this.offlineRefused())return;return thi
   if(generation!==this.entry.generation)return;this.captureDocument();this.documents.set(result.path,{file:result,value:content,history:[content],index:0});this.currentDocument=result.path;this.file=result;this.editorText.value=content;this.updateEditor();this.tools.get('editor').status.textContent=t("已另存新檔","Saved as a new file");
 });};
 // Refresh really rereads the current file instead of selecting its existing tab.
-const buildEditorWithTabs=DeviceApp.prototype.buildEditor;
-DeviceApp.prototype.buildEditor=function(body){buildEditorWithTabs.call(this,body);const reload=[...body.querySelectorAll('button')].find(b=>b.textContent===t("重新讀取","Reload"));reload.replaceWith(button(t("重新讀取","Reload"),()=>this.offlineRefused()||this.task('editor',async(rpc,generation)=>{
+DeviceApp.prototype.reloadEditorFile=function(){return this.offlineRefused()||this.task('editor',async(rpc,generation)=>{
   if(!this.file)return false;const path=this.file.path;if(this.file.content!==this.editorText.value&&!await ask(t("放棄目前檔案的變更？","Discard changes to the current file?"),path,{danger:true,confirm:t("重新讀取","Reload")}))return false;
   const file=await rpc('read',path);if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,{file,value:file.content,history:[file.content],index:0});this.updateEditor();this.tools.get('editor').status.textContent=t("已重新讀取裝置內容","Device content reloaded");
-})));};
+});};
 
 DeviceApp.prototype.updateSelection=function(){for(const row of this.files.children){const selected=this.selection.has(row.dataset.path);row.classList.toggle('selected',selected);row.setAttribute('aria-selected',String(selected));}this.selectionCount.textContent=t("{count} 已選取","{count} selected",{count:this.selection.size});};
-const buildFilesWithTools=DeviceApp.prototype.buildFiles;
-DeviceApp.prototype.buildFiles=function(body){
-  buildFilesWithTools.call(this,body);
+DeviceApp.prototype.buildFilesContextMenu=function(){
   this.files.oncontextmenu=event=>{
     event.preventDefault();const row=event.target.closest('[data-path]');const entry=this.listing?.entries.find(e=>e.path===row?.dataset.path);
     if(entry&&!this.selection.has(entry.path)){this.selection.clear();this.selection.add(entry.path);this.updateSelection();}

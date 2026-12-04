@@ -96,6 +96,7 @@ class DeviceApp {
     }
     this.updateTerminalLogin();
     this.updateEditor();
+    this.updateHistory(entry);
   }
   rpc(command, payload, generation = this.entry.generation) {
     return api['device-request']({ apiVersion: 1, session: { id: this.id, generation }, operation: deviceOperationNames[command] || command, input: payload ?? null });
@@ -153,6 +154,8 @@ class DeviceApp {
     if (view === 'launcher') this.buildLauncher(body);
     if (view === 'processes') this.buildProcesses(body);
     if (view === 'terminal') this.buildTerminal(body);
+    if (view === 'history') body.append(this.buildHistory());
+    if (view === 'snapshots') body.append(this.buildSnapshots());
     body.append(status); return result;
   }
   open(view) {
@@ -160,6 +163,8 @@ class DeviceApp {
     const tool = this.tools.get(view) || this.create(view); windows.open(tool.id);
     if (view === 'files' && !this.listing && this.online) this.loadFiles(this.entry.info.home);
     if (view === 'terminal') requestAnimationFrame(() => this.fit?.fit());
+    if (view === 'history') this.historyOpened();
+    if (view === 'snapshots') this.snapshotsOpened();
   }
   async disconnect() {
     const generation = this.entry.generation;
@@ -173,7 +178,19 @@ class DeviceApp {
     this.open('terminal');
     await this.task('terminal', async rpc => { await rpc('serial-probe', false); await refreshDevices(); this.fit?.fit(); });
   }
+  // Each step lives in the file that owns that feature; the order here is the order they run.
+  buildFiles(body) {
+    this.buildFilesBrowser(body); // device-files.js
+    this.buildFilesContextMenu(); // device-files.js
+    this.buildFilesHistory(); // device-history.js
+  }
   buildEditor(body) {
+    this.initEditorDocuments(); // device-files.js: before the base, whose last step calls updateEditor
+    this.buildEditorBase(body);
+    this.buildEditorTabs(body); // device-files.js
+    this.buildEditorHistory(); // device-history.js
+  }
+  buildEditorBase(body) {
     const bar = element('div', undefined, 'app-toolbar');
     this.save = button(t("儲存","Save"), () => this.task('editor', async (rpc, generation) => {
       if (!this.file) return; const content = this.editorText.value;
@@ -181,7 +198,7 @@ class DeviceApp {
       if (generation !== this.entry.generation) return;
       this.file = saved; this.tools.get('editor').status.textContent = t("已寫入並驗證","Saved and verified");
     }), 'primary');
-    bar.append(this.save, button(t("重新讀取","Reload"), () => { if (this.file) this.openEntry({ path: this.file.path, type: 'file' }); }));
+    bar.append(this.save, button(t("重新讀取","Reload"), () => this.reloadEditorFile())); // device-files.js
     this.editorPath = element('div', t("從這台裝置的檔案管理器開啟文字檔。","Open a text file from this device’s file manager."), 'editor-head');
     this.editorText = element('textarea', undefined, 'editor'); this.editorText.disabled = true; this.editorText.spellcheck = false; this.editorText.setAttribute('aria-label', t("裝置文字檔內容","Device text file contents"));
     this.editorText.addEventListener('input', () => this.updateEditor());
@@ -192,8 +209,8 @@ class DeviceApp {
     if (!this.editorText) return;
     const changed = this.dirty();
     if (changed !== this.lastDirty) { this.lastDirty = changed; trackDeviceDirty(this.editorId, changed); }
-    this.save.disabled = !this.online || !this.entry.info?.writable || !changed || this.pending.has('editor');
     this.editorPath.textContent = `${this.file?.path || t("尚未開啟檔案","No file open")}${changed ? t(" · 尚未儲存"," · Unsaved") : ''}`;
+    this.updateEditorDocuments(); // device-files.js: Save button and tabs
   }
   buildLauncher(body) {
     const form = element('form', undefined, 'command-form');

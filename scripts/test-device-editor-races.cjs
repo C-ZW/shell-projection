@@ -161,6 +161,29 @@ const tests = {
     await vm.runInContext('refreshDevices()', after.context);
     assert.equal(after.backend.deviceLists, 2, 'after loading, refresh is not delayed');
   },
+  // buildEditor and buildFiles run their steps in a fixed order (device-apps.js); the History
+  // controls and the Reload button must end up in the toolbars the earlier steps built.
+  async 'editor and file windows keep their controls in the right toolbars'() {
+    const h = setup(), r = h.runtime;
+    const labels = node => node.children.map(child => child.textContent);
+    const editor = r.tools.get('editor').body;
+    assert.deepEqual(editor.children.map(child => child.className), ['app-toolbar device-toolbar', 'app-toolbar', 'app-toolbar editor-tabs', 'editor-head', 'app-toolbar file-tools', 'editor', 'fetch-time device-status']);
+    assert.deepEqual(labels(editor.children[1]), ['儲存', '重新讀取']);
+    assert.equal(editor.children[4], r.editorActions);
+    assert.equal(labels(r.editorActions).at(-1), '歷史版本');
+    assert.equal(r.historyButton, r.editorActions.children.at(-1));
+    await h.open('/a.txt', 'one\n');
+    editor.children[1].children[1].click();
+    (await h.request('read', 'reload rereads the file')).resolve({ path: '/a.txt', content: 'two\n', version: 'v-two' });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.equal(r.editorText.value, 'two\n');
+    assert.equal(r.tools.get('editor').status.textContent, '已重新讀取裝置內容');
+    const files = r.create('files').body;
+    assert.deepEqual(files.children.map(child => child.className), ['app-toolbar device-toolbar', 'pathbar', 'app-toolbar file-tools', 'list-toolbar', 'pathbar', 'fetch-time', 'file-list device-files', 'fetch-time device-status']);
+    assert.equal(files.children[2], r.fileActions);
+    assert.deepEqual(labels(r.fileActions).slice(-2), ['搜尋與篩選', '歷史版本']);
+    assert.equal(typeof r.files.oncontextmenu, 'function');
+  },
   // A1: text typed while the restore confirmation is open is not overwritten.
   async 'history restore keeps text typed during the confirmation'() {
     const h = setup(), r = h.runtime;
