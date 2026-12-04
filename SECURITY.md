@@ -12,6 +12,14 @@ Include the affected version or commit, host and target environment, reproductio
 
 The application runs commands with the connected account's permissions. Connect only to devices you are authorized to manage, verify SSH fingerprints, and review custom or HTML app commands before use. Capability declarations are not an operating-system sandbox for shell commands. See the [README](README.md) and [HTML app documentation](docs/html-apps.md) for boundaries and known limitations.
 
+## Scope
+
+Shell Projection is built for one person using their own PC to manage devices they control. That sets what the code defends against:
+
+- **In scope:** losing or corrupting data through ordinary use (a cut, a save, a restore, a retry after an error, a device that reboots or a serial line with noise), and acting on the wrong connection or login.
+- **Best effort, not guaranteed:** something else changing the same file or directory on the device while an operation runs. Preconditions are re-tested in the device command that makes the change, but a shell has no atomic check-and-write; the window is documented where it exists.
+- **Out of scope:** a hostile user or process on the PC or on the device (deliberately planted files, races or names crafted to defeat a check, exhausting local resources), and hostile content in a custom or HTML app, whose author is trusted.
+
 ## Web front end
 
 `shell-projection-web` serves the UI to a browser on the same PC. It listens on `127.0.0.1` only, accepts only the Host `127.0.0.1:PORT` (and, for the WebSocket, the matching Origin), sets no cookies, and protects the WebSocket with a random access token that is printed once in an address (`#token=...`) and moves from the URL fragment into the tab's `sessionStorage`. The full model, with the Content-Security-Policy, is in [web front end](docs/web.md#security-model). In short:
