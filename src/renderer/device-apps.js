@@ -118,6 +118,8 @@ class DeviceApp {
     this.pending.add(tool);
     try { await run(); } finally { this.pending.delete(tool); this.updateEditor(); }
   }
+  // Refuses, with a notice, while the editor lock is held.
+  editorBusy() { if (!this.pending.has('editor')) return false; toast(t("正在處理編輯器操作","An editor operation is running.")); return true; }
   // The editor lock: while action runs no other editor task starts and the text cannot be typed into.
   // Editor tasks hold it, and so do history and snapshot restores (device-history.js) while they reread files.
   async lockEditor(action) {

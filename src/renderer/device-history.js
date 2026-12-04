@@ -273,7 +273,7 @@ DeviceApp.prototype.historyRestore = function() {
   if (version.state === 'skipped') return toast(t("此版本未保存內容，無法還原。","This version did not capture the content and cannot be restored."), true);
   if (!this.online) return toast(t("裝置離線；還原需要連線。","The device is offline. Restoring needs a connection."), true);
   if (!historyRecordingOn()) return toast(t("檔案歷史記錄已關閉。請先開啟「記錄檔案歷史」，還原本身也會被記錄。","File history recording is off. Turn on “Record file history” first; restores are recorded too."), true);
-  if (this.pending.has('editor')) return toast(t("正在處理編輯器操作","An editor operation is running."));
+  if (this.editorBusy()) return;
   const path = version.path;
   return this.task('history', async (_rpc, generation) => {
     // The unsaved text the user agrees to discard; anything typed after that cancels the restore.
@@ -281,7 +281,7 @@ DeviceApp.prototype.historyRestore = function() {
     if (discarded !== null && !await ask(t("放棄未儲存的變更？","Discard unsaved changes?"), t("{path} 在編輯器中有尚未儲存的變更，還原後會被取代。","{path} has unsaved changes in the editor. Restoring replaces them.",{path}), { danger: true, confirm: t("放棄變更","Discard Changes") })) return false;
     const effect = version.state === 'absent' ? t("此版本代表檔案不存在；還原會刪除裝置上的這個檔案。","This version means the file did not exist. Restoring deletes it from the device.") : t("裝置上的檔案會換成這個版本的內容。還原本身也會被記錄，可以再還原回來。","The file on the device is replaced with this version. The restore is recorded too and can be undone.");
     if (!await ask(t("還原此版本？","Restore this version?"), t("{device}\n{path}\n版本：{time} · {operation} · {phase}\n{effect}","{device}\n{path}\nVersion: {time} · {operation} · {phase}\n{effect}",{device:this.entry.profile.label,path,time:historyStamp(version.timestamp),operation:historyOperationLabel(version),phase:version.phase === 'before' ? t("變更前","Before") : t("變更後","After"),effect}), { danger: true, confirm: t("還原","Restore"), scope: t("歷史版本","History") })) return false;
-    if (this.pending.has('editor')) { toast(t("正在處理編輯器操作","An editor operation is running.")); return false; }
+    if (this.editorBusy()) return false;
     if (this.historyEditorDirtyText(path) !== discarded) { toast(t("確認期間編輯器內容有變更，未還原。","The editor text changed while you were confirming, so nothing was restored."), true); return false; }
     const input = { version: version.id };
     // A diff against the device taken in this window guards against a concurrent change.
@@ -498,7 +498,7 @@ DeviceApp.prototype.snapshotRestore = function() {
     if (!await ask(t("還原 {count} 個檔案？","Restore {count} files?",{count:paths.length}), t("{device}\n快照：{name}\n已變更的檔案會換回快照內容，已刪除的會重新建立，新增的會被刪除。還原會被記錄，可以再還原回來。\n\n{paths}","{device}\nSnapshot: {name}\nChanged files return to the snapshot content, removed files are recreated and added files are deleted. The restore is recorded and can be undone.\n\n{paths}",{device:this.entry.profile.label,name:item.name || item.id,paths:listed}), { danger: true, confirm: t("還原","Restore"), scope: t("快照","Snapshots") })) return false;
     // Recheck after the dialog: the connection, the editor and the comparison may have changed.
     if (ui.diff?.generation !== generation) { toast(stale, true); return false; }
-    if (this.pending.has('editor')) { toast(t("正在處理編輯器操作","An editor operation is running.")); return false; }
+    if (this.editorBusy()) return false;
     if (this.editorDirtyUnder(paths)) { toast(dirty, true); return false; }
     // Open files are reloaded afterwards; the editor stays locked until then.
     let result, failed = 0, warned = 0;

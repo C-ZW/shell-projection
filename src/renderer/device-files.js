@@ -202,7 +202,7 @@ DeviceApp.prototype.recordDocument=function(){
   this.renderTabs();this.updateEditor();
 };
 DeviceApp.prototype.switchDocument=function(path){
-  if(this.pending.has('editor'))return toast(t("正在處理編輯器操作","An editor operation is running."));this.captureDocument();const doc=this.documents.get(path);if(!doc)return;
+  if(this.editorBusy())return;this.captureDocument();const doc=this.documents.get(path);if(!doc)return;
   this.currentDocument=path;this.file=doc.file;this.editorText.value=doc.value;this.editorText.disabled=false;this.renderTabs();this.updateEditor();
 };
 DeviceApp.prototype.renderTabs=function(){if(!this.tabs)return;this.tabs.replaceChildren();for(const [path,doc] of this.documents){const title=`${path.split('/').pop()}${doc.value!==doc.file.content?' •':''}`;const b=button(title,()=>this.switchDocument(path),path===this.currentDocument?'primary':'');b.title=path;this.tabs.append(b);}};
