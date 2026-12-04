@@ -121,9 +121,6 @@ DeviceApp.prototype.hist = function(kind, operation, input = null, generation = 
   if (generation === null) envelope.device = this.id; else envelope.session = { id: this.id, generation };
   return api[`history-${kind}`](envelope);
 };
-DeviceApp.prototype.historyStatus = function(tool, text) { const status = this.tools.get(tool)?.status; if (status) status.textContent = text; };
-// Fatal errors use the shared error display; status text keeps the last message visible.
-DeviceApp.prototype.historyFail = function(tool, error) { this.historyStatus(tool, error.message); toast(`${this.entry.profile.label}: ${error.message}`, true); };
 
 // Called from DeviceApp.open and DeviceApp.update (device-apps.js).
 DeviceApp.prototype.historyOpened = function() {
@@ -181,8 +178,8 @@ DeviceApp.prototype.historyLoadFiles = async function() {
   try {
     const result = await historyBusy(ui.progress, () => this.hist('read', 'history.files', {}));
     ui.files = result.files; this.historyRenderFiles();
-    this.historyStatus('history', ui.files.length ? t("{count} 個檔案有歷史紀錄","{count} files have history",{count:ui.files.length}) : t("這台裝置尚無歷史紀錄。檔案寫入後才會開始記錄。","No history for this device yet. Writes are recorded from now on."));
-  } catch (error) { this.historyFail('history', error); }
+    this.setStatus('history', ui.files.length ? t("{count} 個檔案有歷史紀錄","{count} files have history",{count:ui.files.length}) : t("這台裝置尚無歷史紀錄。檔案寫入後才會開始記錄。","No history for this device yet. Writes are recorded from now on."));
+  } catch (error) { this.fail('history', error); }
 };
 DeviceApp.prototype.historyRenderFiles = function() {
   const ui = this.historyUi; ui.filesBox.replaceChildren();
@@ -208,10 +205,10 @@ DeviceApp.prototype.historySelectFile = async function(path, keepVersion) {
     const result = await historyBusy(ui.progress, () => this.hist('read', 'history.versions', { path }));
     if (seq !== ui.seq) return;
     ui.versions = result.versions; this.historyRenderVersions();
-    this.historyStatus('history', ui.versions.length ? t("{count} 個版本 · {path}","{count} versions · {path}",{count:ui.versions.length,path}) : t("此檔案沒有歷史紀錄：{path}","No history for this file: {path}",{path}));
+    this.setStatus('history', ui.versions.length ? t("{count} 個版本 · {path}","{count} versions · {path}",{count:ui.versions.length,path}) : t("此檔案沒有歷史紀錄：{path}","No history for this file: {path}",{path}));
     const keep = keepVersion && ui.versions.find(version => version.id === keepVersion);
     if (keep) this.historySelectVersion(keep);
-  } catch (error) { if (seq === ui.seq) this.historyFail('history', error); }
+  } catch (error) { if (seq === ui.seq) this.fail('history', error); }
   ui.refreshState();
 };
 DeviceApp.prototype.historyRenderVersions = function() {
@@ -272,7 +269,7 @@ DeviceApp.prototype.historyShowVersionDiff = async function() {
       }
     });
   } catch (error) {
-    if (seq === ui.seq) { historyShowText(ui.diffView, error.message); this.historyFail('history', error); }
+    if (seq === ui.seq) { historyShowText(ui.diffView, error.message); this.fail('history', error); }
   }
 };
 // Restoring replaces the file on the device and in the editor, so it is guarded like Reload and Save As.
@@ -306,12 +303,12 @@ DeviceApp.prototype.historyRestore = function() {
       // A failed reread (for example a binary file) does not undo the restore on the device.
       if (generation === this.entry.generation) await this.historyReloadDocument(path, outcome === 'partial' ? 'restored' : outcome, generation).catch(error => { reloadError = error; });
     });
-    if (reloadError) this.historyStatus('editor', t("裝置上的檔案已還原，但無法重新讀取到編輯器：{error}","The file was restored on the device but could not be reloaded into the editor: {error}",{error:reloadError.message}));
-    this.historyStatus('history', ({ restored: t("已還原","Restored"), deleted: t("已刪除裝置上的檔案","Deleted the file on the device"), unchanged: t("內容已相同，未變更","Already identical; nothing changed"), partial: t("內容已還原，但權限未還原：{error}","Content restored, but permissions were not restored: {error}",{error:modeError}) })[outcome] || outcome);
+    if (reloadError) this.setStatus('editor', t("裝置上的檔案已還原，但無法重新讀取到編輯器：{error}","The file was restored on the device but could not be reloaded into the editor: {error}",{error:reloadError.message}));
+    this.setStatus('history', ({ restored: t("已還原","Restored"), deleted: t("已刪除裝置上的檔案","Deleted the file on the device"), unchanged: t("內容已相同，未變更","Already identical; nothing changed"), partial: t("內容已還原，但權限未還原：{error}","Content restored, but permissions were not restored: {error}",{error:modeError}) })[outcome] || outcome);
     const warned = warning ? t("歷史記錄警告：{warning}","History warning: {warning}",{warning}) : '';
     toast(warned ? `${this.tools.get('history').status.textContent} · ${warned}` : this.tools.get('history').status.textContent, outcome === 'partial' || !!warned);
     await this.historyLoadFiles(); await this.historySelectFile(path, version.id);
-    if (warned) this.historyStatus('history', warned);
+    if (warned) this.setStatus('history', warned);
   }).finally(() => this.historyUi?.refreshState());
 };
 // Bring the editor in line with the device after a restore.
@@ -333,7 +330,7 @@ DeviceApp.prototype.historyReloadDocument = async function(path, outcome, genera
   // Decide after the read which tab is visible: the content only ever goes to its own tab.
   if (this.currentDocument === path) { this.file = file; this.editorText.value = file.content; }
   this.updateEditor();
-  this.historyStatus('editor', t("已從歷史版本還原並重新讀取","Restored from history and reloaded"));
+  this.setStatus('editor', t("已從歷史版本還原並重新讀取","Restored from history and reloaded"));
 };
 
 // Editor: a History control for the open file, added to the editor's tools toolbar.
@@ -415,8 +412,8 @@ DeviceApp.prototype.snapshotsReload = async function() {
     ui.list = result.snapshots.slice().sort((a, b) => b.createdAt - a.createdAt);
     if (ui.selected && !ui.list.some(item => item.id === ui.selected.id)) { ui.selected = null; ui.manifest = null; ui.diff = null; ui.checked.clear(); }
     this.snapshotRenderList(); this.snapshotRenderHead(); this.snapshotRenderDiff();
-    this.historyStatus('snapshots', t("{count} 個快照","{count} snapshots",{count:ui.list.length}));
-  } catch (error) { this.historyFail('snapshots', error); }
+    this.setStatus('snapshots', t("{count} 個快照","{count} snapshots",{count:ui.list.length}));
+  } catch (error) { this.fail('snapshots', error); }
   ui.refreshState();
 };
 DeviceApp.prototype.snapshotRenderList = function() {
@@ -436,7 +433,7 @@ DeviceApp.prototype.snapshotSelect = async function(id) {
     const manifest = await historyBusy(ui.progress, () => this.hist('read', 'history.snapshot.get', { snapshot: id }));
     if (seq !== ui.seq) return;
     ui.manifest = manifest; this.snapshotRenderHead(); this.snapshotRenderDiff();
-  } catch (error) { if (seq === ui.seq) this.historyFail('snapshots', error); }
+  } catch (error) { if (seq === ui.seq) this.fail('snapshots', error); }
 };
 DeviceApp.prototype.snapshotRenderHead = function() {
   const ui = this.snapshotsUi; ui.head.replaceChildren();
@@ -476,7 +473,7 @@ DeviceApp.prototype.snapshotCreate = function() {
       const skipped = historySkippedList(result.skipped); skipped.open = true;
       ui.results.append(skipped);
     }
-    this.historyStatus('snapshots', t("已建立快照 · {files} 個檔案，略過 {skipped}","Snapshot created · {files} files, {skipped} skipped",{files:result.files,skipped:result.skipped.length}));
+    this.setStatus('snapshots', t("已建立快照 · {files} 個檔案，略過 {skipped}","Snapshot created · {files} files, {skipped} skipped",{files:result.files,skipped:result.skipped.length}));
   });
 };
 DeviceApp.prototype.snapshotCompare = function() {
@@ -486,7 +483,7 @@ DeviceApp.prototype.snapshotCompare = function() {
     if (ui.selected?.id !== id || generation !== this.entry.generation || !this.online) return;
     ui.diff = { snapshot: id, generation, files: result.files, skipped: result.skipped }; ui.checked.clear();
     this.snapshotRenderDiff(); historyShowText(ui.diffView, t("選擇一個已變更的檔案以顯示差異。","Select a changed file to show its diff."));
-    this.historyStatus('snapshots', t("比較完成 · {changed} 已變更，{removed} 已刪除，{added} 新增","Comparison complete · {changed} changed, {removed} removed, {added} added",{changed:result.changed.length,removed:result.removed.length,added:result.added.length}));
+    this.setStatus('snapshots', t("比較完成 · {changed} 已變更，{removed} 已刪除，{added} 新增","Comparison complete · {changed} changed, {removed} removed, {added} added",{changed:result.changed.length,removed:result.removed.length,added:result.added.length}));
   });
 };
 DeviceApp.prototype.snapshotRestore = function() {
@@ -529,7 +526,7 @@ DeviceApp.prototype.snapshotRestore = function() {
     if (locked === false) return false;
     const message = t("還原完成：{ok} 成功，{failed} 失敗","Restore finished: {ok} succeeded, {failed} failed",{ok:result.results.length - failed,failed});
     const shown = warned ? `${message} · ${t("{count} 個項目有歷史記錄警告，詳見還原結果","{count} with history warnings; see the restore results",{count:warned})}` : message;
-    this.historyStatus('snapshots', shown); toast(shown, failed > 0 || warned > 0);
+    this.setStatus('snapshots', shown); toast(shown, failed > 0 || warned > 0);
     const again = await this.hist('read', 'history.diff', { from: { snapshot: item.id }, to: { current: true } }, generation);
     if (ui.selected?.id === item.id && generation === this.entry.generation && this.online) { ui.diff = { snapshot: item.id, generation, files: again.files, skipped: again.skipped }; ui.checked.clear(); this.snapshotRenderDiff(); }
   });
@@ -541,6 +538,6 @@ DeviceApp.prototype.snapshotDelete = function() {
     if (!await ask(t("刪除快照？","Delete this snapshot?"), t("{name}\n只會刪除 PC 上的快照紀錄；裝置上的檔案不受影響。","{name}\nThis removes the snapshot from this computer only. Files on the device are not changed.",{name:item.name || item.id}), { danger: true, confirm: t("刪除","Delete"), scope: t("快照","Snapshots") })) return false;
     await this.hist('write', 'history.snapshot.delete', { snapshot: item.id });
     ui.selected = null; ui.manifest = null; ui.diff = null; ui.checked.clear(); ui.results.hidden = true;
-    await this.snapshotsReload(); this.historyStatus('snapshots', t("已刪除快照","Snapshot deleted"));
+    await this.snapshotsReload(); this.setStatus('snapshots', t("已刪除快照","Snapshot deleted"));
   });
 };

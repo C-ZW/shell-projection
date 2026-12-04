@@ -112,12 +112,15 @@ class DeviceApp {
       try {
         const result = await action((command, payload) => this.rpc(command, payload, generation), generation);
         if (result === false && status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
-      } catch (error) { if (status) status.textContent = error.message; toast(`${this.entry.profile.label}: ${error.message}`, true); }
+      } catch (error) { this.fail(tool, error); }
     };
     if (tool === 'editor') return this.lockEditor(run);
     this.pending.add(tool);
     try { await run(); } finally { this.pending.delete(tool); this.updateEditor(); }
   }
+  setStatus(tool, text) { const status = this.tools.get(tool)?.status; if (status) status.textContent = text; }
+  // A failed operation: the tool's status line keeps the message and the shared error display shows it.
+  fail(tool, error) { this.setStatus(tool, error.message); toast(`${this.entry.profile.label}: ${error.message}`, true); }
   // Refuses, with a notice, while the editor lock is held.
   editorBusy() { if (!this.pending.has('editor')) return false; toast(t("正在處理編輯器操作","An editor operation is running.")); return true; }
   // The editor lock: while action runs no other editor task starts and the text cannot be typed into.
