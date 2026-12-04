@@ -42,6 +42,12 @@ function historySkipReason(reason) {
   for (const [english, text] of prefixes) if (reason.startsWith(english)) return `${text}${reason.slice(english.length)}`;
   return reason;
 }
+// The files a snapshot skipped, with the reason for each, as a collapsible list.
+function historySkippedList(skipped) {
+  const list = element('details'); list.append(element('summary', t("略過的檔案（{count}）","Skipped files ({count})",{count:skipped.length})));
+  for (const entry of skipped) list.append(element('small', `${entry.path} — ${historySkipReason(entry.reason)}`, 'history-skip'));
+  return list;
+}
 // Minimal line diff for comparing a version with unsaved editor text (the core only
 // compares recorded content and the device's current content).
 function historyLineDiff(oldText, newText, labels, context = 3) {
@@ -435,9 +441,7 @@ DeviceApp.prototype.snapshotRenderHead = function() {
   if (!item) { ui.head.append(element('p', t("選擇左側的快照，或建立新快照。","Select a snapshot on the left, or create one."), 'muted')); return; }
   ui.head.append(element('strong', item.name || t("（未命名）","(unnamed)")), element('small', `${historyStamp(item.createdAt)} · ${item.roots.join(', ')} · ${t("{count} 個檔案","{count} files",{count:item.files})} · ${bytes(item.totalBytes)}${item.truncated ? ` · ${t("已達上限，內容不完整","limit reached; incomplete")}` : ''}`));
   if (m?.skipped?.length) {
-    const skipped = element('details'); skipped.append(element('summary', t("略過的檔案（{count}）","Skipped files ({count})",{count:m.skipped.length})));
-    for (const entry of m.skipped) skipped.append(element('small', `${entry.path} — ${historySkipReason(entry.reason)}`, 'history-skip'));
-    ui.head.append(skipped);
+    ui.head.append(historySkippedList(m.skipped));
   }
 };
 DeviceApp.prototype.snapshotRenderDiff = function() {
@@ -466,8 +470,7 @@ DeviceApp.prototype.snapshotCreate = function() {
     await this.snapshotsReload(); await this.snapshotSelect(result.id);
     ui.results.hidden = false; ui.results.replaceChildren(element('strong', t("已建立快照：{files} 個檔案 · {size}{truncated}","Snapshot created: {files} files · {size}{truncated}",{files:result.files,size:bytes(result.totalBytes),truncated:result.truncated ? t(" · 已達上限，內容不完整"," · limit reached; incomplete") : ''})));
     if (result.skipped.length) {
-      const skipped = element('details'); skipped.open = true; skipped.append(element('summary', t("略過的檔案（{count}）","Skipped files ({count})",{count:result.skipped.length})));
-      for (const entry of result.skipped) skipped.append(element('small', `${entry.path} — ${historySkipReason(entry.reason)}`, 'history-skip'));
+      const skipped = historySkippedList(result.skipped); skipped.open = true;
       ui.results.append(skipped);
     }
     this.historyStatus('snapshots', t("已建立快照 · {files} 個檔案，略過 {skipped}","Snapshot created · {files} files, {skipped} skipped",{files:result.files,skipped:result.skipped.length}));
