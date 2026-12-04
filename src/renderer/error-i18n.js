@@ -55,7 +55,7 @@ const errorI18nExact = new Map([
   ['Target 缺少 base64、od 或 hexdump，無法啟用 Serial GUI 模式', 'The device has none of base64, od or hexdump, so serial GUI mode cannot be enabled.'],
   ['Target 缺少 Serial 傳輸必要工具（printf、cat 或 dd、rm、mv、mkdir）', 'The device lacks tools required for serial transfers (printf, cat or dd, rm, mv, mkdir).'],
   ['Target 沒有可寫入的暫存目錄（/tmp、/var/tmp、/run、/dev/shm、$HOME、/）', 'The device has no writable staging directory (/tmp, /var/tmp, /run, /dev/shm, $HOME, /).'],
-  ['Serial 傳輸重試次數已用盡，已關閉連線', 'Serial transfer retries were exhausted. The connection was closed.'],
+  ['Serial 傳輸重試次數已用盡：Target shell 對中斷與同步探測都沒有回應（可能有程式正在讀取主控台輸入），已關閉連線', 'Serial transfer retries were exhausted: the device shell answered neither interrupts nor synchronization probes (a program may be reading the console). The connection was closed.'],
   ['Serial 命令逾時，已中斷命令', 'The serial command timed out and was interrupted.'],
   ['Serial 命令已執行，但無法取得結束狀態', 'The serial command ran, but its exit status could not be retrieved.'],
   ['Serial 命令未能送達 Target，未執行', 'The serial command did not reach the device and was not run.'],
