@@ -121,7 +121,7 @@ fn example() -> shell_projection_core::Result<()> {
 | `files.search`（content） | `find` + `grep -F` | glob 走訪 + `grep -F` | glob 走訪 + `cat`，PC 端字面搜尋 | — |
 | `files.chunk` | `dd` | `tail -c +N \| head -c` | — | 缺少 `dd` 與 `tail`／`head` |
 | `files.read`、`files.download` | `head -c` | `wc -c` 檢查 + `cat` | — | — |
-| `files.write` | `cp -p` 保留屬性 | `chmod` 僅保留權限位元 | — | 缺少 `cp` 且無法 chmod（`files.create`、`files.append` 只需 `cat`／`wc`，不受影響） |
+| `files.write` | `cp -p` 保留屬性 | `chmod` 僅保留權限位元 | — | 缺少 `cp` 且無法 chmod；或儲存本身需要的 `cat`、`wc`、`mv`、`rm` 缺任一項、`files.read` 不可用、或沒有 `sha256sum` 且無法解析 stat（探測與儲存使用同一組條件，不會宣告可用卻在儲存時被拒絕；`files.create`、`files.append` 不受 `cp`／`chmod` 影響） |
 | `files.remove` | `rm`、`rmdir` | — | — | 缺少 `rmdir`（空資料夾刪除需要） |
 
 檔案傳輸另需 `chmod`（目前沒有替代）。新增替代做法 = 在 `RULES` 加一個 candidate 函式、在執行端依 `Resolution::method` 加一個分支，並在 `crates/core/tests/substitution.rs` 的工具組合表加上預期策略。

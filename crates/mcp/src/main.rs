@@ -31,6 +31,14 @@ struct Server {
     initialized: bool,
     history: Option<Arc<History>>,
 }
+/// The local driver drives the Mac the server runs on, and exists on macOS
+/// only. The message is the desktop's (service `connect`).
+fn local_driver(macos: bool) -> Result<Driver> {
+    if !macos {
+        return Err("本機 driver 目前支援 macOS".into());
+    }
+    Driver::macos()
+}
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
@@ -297,7 +305,7 @@ impl Server {
                 let text = |key: &str| args[key].as_str().unwrap_or("").to_owned();
                 let mut gui_active: Option<Arc<dyn Fn() -> bool + Send + Sync>> = None;
                 let driver = match args["type"].as_str() {
-                    Some("local") => Driver::macos()?,
+                    Some("local") => local_driver(cfg!(target_os = "macos"))?,
                     Some("ssh") => {
                         let config = SshConfig {
                             host: text("host"),
@@ -599,6 +607,16 @@ mod tests {
                 );
             }
         }
+    }
+    /// The local driver is macOS only; a connect elsewhere is refused with the
+    /// desktop's message instead of building a Mac driver that cannot probe.
+    #[test]
+    fn local_sessions_are_refused_outside_macos() {
+        assert_eq!(
+            local_driver(false).err().as_deref(),
+            Some("本機 driver 目前支援 macOS")
+        );
+        assert!(local_driver(true).is_ok());
     }
     #[test]
     fn invalid_device_envelope_identifies_the_missing_field() {

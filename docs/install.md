@@ -56,7 +56,7 @@ Use the actual absolute path in your MCP client's configuration. Replace `YOUR_U
 
 This is a generic JSON example. Client-specific configuration file locations and formats differ. The MCP client launches the process and communicates over stdin/stdout; running the binary in a terminal waits for protocol input and does not open a window or network port. Rust, Node.js, the desktop app, and a target-side daemon are not needed to run this archive.
 
-Restart the MCP client, confirm that it discovers fifteen tools (eight device/custom-App tools and seven HTML App catalog tools), then connect using `session_connect`. Call `operations_list` before choosing operations. See [the MCP reference](mcp.md) for request shapes and limits. Sessions belong to that MCP process and end when it exits; desktop credentials and sessions are not shared.
+Restart the MCP client, confirm that it discovers seventeen tools (ten device, custom-App and file-history tools and seven HTML App catalog tools), then connect using `session_connect`. Call `operations_list` before choosing operations. See [the MCP reference](mcp.md) for request shapes and limits. Sessions belong to that MCP process and end when it exits; desktop credentials and sessions are not shared.
 
 ### Verify an SSH host before connecting
 
@@ -133,7 +133,7 @@ cargo build --locked --release -p shell-projection-mcp
 
 The executable is `target/release/shell-projection-mcp`. Put its absolute path in the MCP client configuration shown above, or copy it to a stable location first. This build does not need npm or the desktop application.
 
-On Ubuntu, install `build-essential`, `pkg-config`, `perl`, and `libudev-dev` first. The core uses vendored OpenSSL. The local driver currently targets macOS; a Linux MCP host should connect to SSH targets rather than request a local Mac session. Linux desktop and Linux distribution archives are not part of the current release scope.
+On Ubuntu, install `build-essential`, `pkg-config`, `perl`, and `libudev-dev` first. The core uses vendored OpenSSL. The local driver currently targets macOS; a Linux MCP host should connect to SSH targets: `session_connect {"type":"local"}` is refused outside macOS with the same message as the desktop app ("本機 driver 目前支援 macOS"). Linux desktop and Linux distribution archives are not part of the current release scope.
 
 Maintainers on macOS Apple Silicon can build both distribution archives with `npm run package:release`. See [the release procedure](releasing.md).
 
