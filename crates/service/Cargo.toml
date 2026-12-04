@@ -8,5 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
 shell-projection-core = { path = "../core" }
+url = "2"

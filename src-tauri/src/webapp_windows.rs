@@ -1,6 +1,6 @@
 //! Web apps open in native windows labelled `webapp-<id>`.
-use crate::{Result, webapps::WebAppWindows};
 use shell_projection_core::webapps::{WebApp, allowed_navigation};
+use shell_projection_service::{Result, webapps::WebAppWindows};
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
 pub struct TauriWindows<'a>(pub &'a tauri::AppHandle);

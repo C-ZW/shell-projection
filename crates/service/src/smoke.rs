@@ -1,5 +1,6 @@
 //! UI test support shared by the front ends (debug builds only): the scenario
-//! bundle a test page evaluates, and the progress log.
+//! bundle a test page evaluates, and the progress log. The scenario files stay
+//! in `src-tauri/src/smoke*.js`.
 use std::path::Path;
 
 /// The scenario bundle for the test root: shared helpers plus the one scenario
@@ -14,21 +15,21 @@ pub fn scenario_script(root: &Path) -> String {
         )
         .unwrap(),
         root.join("i18n-isolation-probe").exists(),
-        include_str!("smoke_html.js"),
-        include_str!("smoke_history.js"),
-        include_str!("smoke_console_log.js"),
+        include_str!("../../../src-tauri/src/smoke_html.js"),
+        include_str!("../../../src-tauri/src/smoke_history.js"),
+        include_str!("../../../src-tauri/src/smoke_console_log.js"),
         if root.join("i18n-mode").exists() {
-            include_str!("smoke_i18n.js")
+            include_str!("../../../src-tauri/src/smoke_i18n.js")
         } else if root.join("html-agent.json").exists() {
-            include_str!("smoke_html_agent.js")
+            include_str!("../../../src-tauri/src/smoke_html_agent.js")
         } else if root.join("serial-desktop.json").exists() {
-            include_str!("smoke_serial_desktop.js")
+            include_str!("../../../src-tauri/src/smoke_serial_desktop.js")
         } else if root.join("devices.json").exists() {
-            include_str!("smoke_devices.js")
+            include_str!("../../../src-tauri/src/smoke_devices.js")
         } else if root.join("restore-phase").exists() {
-            include_str!("smoke_restore.js")
+            include_str!("../../../src-tauri/src/smoke_restore.js")
         } else {
-            include_str!("smoke.js")
+            include_str!("../../../src-tauri/src/smoke.js")
         }
     )
 }

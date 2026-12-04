@@ -2,7 +2,7 @@
 // Reads the operation names from the three places that must agree, straight from their sources:
 //   renderer  src/renderer/device-apps.js     deviceOperationNames: short name -> canonical name
 //   core      crates/core/src/api.rs          command(): canonical name -> short command
-//   desktop   src-tauri/src/session.rs        dispatch_session(): the short commands it handles
+//   service   crates/service/src/session.rs   dispatch_session(): the short commands it handles
 // A renderer call rpc('save', ...) is sent as operation deviceOperationNames['save'] || 'save'
 // (src/renderer/device-apps.js), api::command turns it back into a short command, and
 // dispatch_session runs it. The parsers rely on the formatting `cargo fmt` enforces and fail
@@ -58,7 +58,7 @@ function coreCommands() {
 }
 
 // Short commands matched by the arms of dispatch_session (indented eight spaces by rustfmt).
-const sessionSource = 'src-tauri/src/session.rs';
+const sessionSource = 'crates/service/src/session.rs';
 function desktopCommands() {
   const source = read(sessionSource);
   const start = source.indexOf('fn dispatch_session(');

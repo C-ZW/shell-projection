@@ -1,26 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod console_log;
-mod custom_apps;
-mod devices;
 mod dialogs;
-mod external_editor;
-mod file_jobs;
-mod history;
-mod html_apps;
-mod locale;
 mod menu;
-mod preferences;
-#[allow(dead_code)] // Parts serve only the web front end; this module moves to crates/service.
-mod service;
-mod session;
-#[cfg(debug_assertions)]
-mod smoke;
 mod webapp_windows;
-mod webapps;
 use serde_json::{Value, json};
-use service::{Event, Host, Prompt, Service, ServiceConfig, input_text, number};
-use session::{Session, connect, dispatch_session, valid_session};
-use shell_projection_core::Result;
+#[cfg(debug_assertions)]
+use shell_projection_service::smoke;
+use shell_projection_service::{Event, Host, Prompt, Result, Service, ServiceConfig, locale};
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
 use std::sync::{

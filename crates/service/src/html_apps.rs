@@ -20,13 +20,16 @@ pub fn document(service: &Service, path: &str, token: &str) -> Result<String> {
         .as_ref()
         .is_some_and(|root| root.join("html-agent.json").exists())
     {
-        format!("{js}\n{}", include_str!("smoke_html_observer.js"))
+        format!(
+            "{js}\n{}",
+            include_str!("../../../src-tauri/src/smoke_html_observer.js")
+        )
     } else {
         js
     };
     Ok(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>{css}</style><script>window.__shellProjectionToken='{token}';{}</script></head><body>{}<script>{js}</script></body></html>",
-        include_str!("../../src/renderer/html-app-sdk.js"),
+        include_str!("../../../src/renderer/html-app-sdk.js"),
         entry.definition.html
     ))
 }

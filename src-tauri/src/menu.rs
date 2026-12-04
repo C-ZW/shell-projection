@@ -1,6 +1,7 @@
 //! The native menu, in the UI language.
-use crate::{Desktop, Result, locale};
+use crate::Desktop;
 use serde_json::Value;
+use shell_projection_service::{Result, locale};
 use tauri::{
     Manager, Runtime,
     menu::{Menu, MenuItem, PredefinedMenuItem as NativeItem, Submenu},

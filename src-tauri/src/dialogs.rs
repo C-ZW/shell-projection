@@ -1,7 +1,7 @@
 //! Native pickers behind `choose-key`, `device-pick-files`, `device-pick-folder`,
 //! `custom-import` and `custom-export`.
-use crate::{Result, Service};
 use serde_json::{Value, json};
+use shell_projection_service::{Result, Service};
 use tauri_plugin_dialog::DialogExt;
 
 pub fn choose_key(app: &tauri::AppHandle, service: &Service) -> Result<Value> {
