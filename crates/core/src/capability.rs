@@ -70,6 +70,11 @@ impl Resolution {
 }
 pub type Strategies = BTreeMap<String, Resolution>;
 
+/// `stat` commands behind a native signature, as probed and as executed.
+pub(crate) const STAT_GNU: &str = "stat -c '%s %Y %Z %i %a %u %g|%y|%z'";
+/// `%Mp` adds the setuid/setgid/sticky digit that `%Lp` leaves out.
+pub(crate) const STAT_BSD: &str = "stat -f '%z %m %c %i %Mp%Lp %u %g|%.9Fm|%.9Fc'";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatFlavor {
     /// GNU coreutils / BusyBox `stat -c`.
@@ -101,7 +106,19 @@ impl Facts {
     pub fn has(&self, tool: &str) -> bool {
         self.tools.iter().any(|t| t == tool)
     }
-    /// Parse the probe lines emitted by [`PROBE_SCRIPT`].
+    /// `ls -lnid` lines carry an inode column.
+    pub(crate) fn ls_with_inode(&self) -> bool {
+        self.ls_inode == Some(true)
+    }
+    /// The `ls` invocation of the `files.stat` fallback.
+    pub(crate) fn ls_command(&self) -> &'static str {
+        if self.ls_with_inode() {
+            "ls -lnid"
+        } else {
+            "ls -lnd"
+        }
+    }
+    /// Parse the probe lines emitted by [`probe_script`].
     pub fn parse(lines: &[&str], serial: bool) -> Self {
         let tools = lines
             .iter()
@@ -172,8 +189,8 @@ pub fn probe_script() -> String {
     format!(
         "for c in {}; do command -v \"$c\" >/dev/null 2>&1 && printf 'tool:%s\\n' \"$c\"; done; \
 if command -v stat >/dev/null 2>&1; then \
-x=$(stat -c '%s %Y %Z %i %a %u %g|%y|%z' / 2>/dev/null) && printf 'stat-gnu:%s\\n' \"$x\"; \
-x=$(stat -f '%z %m %c %i %Mp%Lp %u %g|%.9Fm|%.9Fc' / 2>/dev/null) && printf 'stat-bsd:%s\\n' \"$x\"; fi; \
+x=$({STAT_GNU} / 2>/dev/null) && printf 'stat-gnu:%s\\n' \"$x\"; \
+x=$({STAT_BSD} / 2>/dev/null) && printf 'stat-bsd:%s\\n' \"$x\"; fi; \
 x=$(LC_ALL=C command ls -lnid / 2>/dev/null) && printf 'ls-i:%s\\n' \"$x\"; \
 x=$(LC_ALL=C command ls -lnd / 2>/dev/null) && printf 'ls:%s\\n' \"$x\"; \
 if command -v date >/dev/null 2>&1; then x=$(date -r / +%s 2>/dev/null) && printf 'date-r:%s\\n' \"$x\"; fi; \
@@ -374,7 +391,7 @@ pub const RULES: &[Rule] = &[
             |f, s| {
                 let inode = f.ls_inode?;
                 let hash = &s["content.hash"];
-                let mut via = vec![if inode { "ls -lnid" } else { "ls -lnd" }];
+                let mut via = vec![f.ls_command()];
                 let mut precision = Vec::new();
                 precision.push(if f.date_r {
                     "mtime-seconds".to_string()

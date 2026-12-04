@@ -3,6 +3,7 @@
 use crate::{
     Result,
     capability::{Facts, Resolution, WALK_DEPTH, parse_ls},
+    file_ops::{NATIVE_DIGEST, fail_unless, regular_file},
     target::{ShellTarget, quote},
     transport::ExecOptions,
 };
@@ -26,7 +27,7 @@ pub(crate) fn weak_signature(signature: &Value) -> bool {
         }
         // Native: `file:<stat fields>|<mtime>|<ctime>[|sha256:<digest>]`.
         s.strip_prefix("file:").is_some_and(|rest| {
-            !rest.contains("|sha256:")
+            !rest.contains(NATIVE_DIGEST)
                 && rest.split('|').skip(1).all(|time| {
                     time.split_once('.').is_none_or(|(_, fraction)| {
                         fraction
@@ -98,11 +99,7 @@ impl ShellTarget {
         host: bool,
     ) -> Result<Value> {
         let p = quote(path);
-        let ls = if facts.ls_inode == Some(true) {
-            "ls -lnid"
-        } else {
-            "ls -lnd"
-        };
+        let ls = facts.ls_command();
         // GNU/BusyBox `date -r` follows symlinks, so links keep an unknown mtime.
         let mtime = if facts.date_r {
             format!(
@@ -158,7 +155,7 @@ impl ShellTarget {
             return Err(bad());
         }
         let line = String::from_utf8_lossy(line);
-        let ls = parse_ls(&line, facts.ls_inode == Some(true)).ok_or_else(bad)?;
+        let ls = parse_ls(&line, facts.ls_with_inode()).ok_or_else(bad)?;
         let mtime = std::str::from_utf8(mtime)
             .ok()
             .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()));
@@ -232,7 +229,8 @@ impl ShellTarget {
         let p = quote(path);
         self.checked(
             &format!(
-                "[ -f {p} ] && [ ! -L {p} ] || exit 1; tail -c +{} {p} | head -c {chunk}",
+                "{} || exit 1; tail -c +{} {p} | head -c {chunk}",
+                regular_file(&p),
                 index * chunk + 1
             ),
             ExecOptions {
@@ -254,12 +252,9 @@ const WALK_HIT_BYTES: usize = 1536 * 1024;
 /// symbolic link; the search fails with it instead of finding nothing.
 pub(crate) const SEARCH_ROOT: &str =
     "INVALID_REQUEST: 搜尋位置必須是現有的一般資料夾（不跟隨符號連結）";
-/// Shell guard for a search root, see [`SEARCH_ROOT`].
+/// Shell guard (command prefix) for a search root, see [`SEARCH_ROOT`].
 pub(crate) fn root_guard(r: &str) -> String {
-    format!(
-        "[ -d {r} ] && [ ! -L {r} ] || {{ printf '%s' {} >&2; exit 1; }}",
-        quote(SEARCH_ROOT)
-    )
+    fail_unless(&format!("[ -d {r} ] && [ ! -L {r} ]"), SEARCH_ROOT)
 }
 
 /// Recursive listing with shell globs only: no `find`, no symlink traversal,
@@ -281,7 +276,7 @@ pub(crate) fn walk_command(root: &str, recursive: bool, body: &str) -> String {
     };
     let guard = root_guard(&r);
     format!(
-        "{guard}; cd {r} || exit; c=0; b=0; d=0; hit() {{ c=$((c+1)); b=$((b+${{#f}}+1)); if [ \"$c\" -gt 2000 ] || [ \"$b\" -gt {WALK_HIT_BYTES} ]; then printf '%s\\000' '{WALK_LIMIT_MARKER}'; exit 0; fi; printf '%s\\000' \"$f\"; }}; \
+        "{guard}cd {r} || exit; c=0; b=0; d=0; hit() {{ c=$((c+1)); b=$((b+${{#f}}+1)); if [ \"$c\" -gt 2000 ] || [ \"$b\" -gt {WALK_HIT_BYTES} ]; then printf '%s\\000' '{WALK_LIMIT_MARKER}'; exit 0; fi; printf '%s\\000' \"$f\"; }}; \
 walk() {{ for f in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; {body}; \
 if [ -d \"$f\" ] && [ ! -L \"$f\" ]; then if [ \"$2\" -gt 1 ]; then if [ -r \"$f\" ] && [ -x \"$f\" ]; then walk \"$f\" $(($2-1)); else printf 'permission denied: %s\\n' \"$f\" >&2; fi; {at_limit}fi; fi; done; }}; walk . {depth}"
     )

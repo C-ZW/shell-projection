@@ -1,4 +1,10 @@
-use crate::{Result, now, operations::*, transport::*};
+use crate::{
+    Result,
+    file_ops::{digest_test, fail_unless, regular_file},
+    now,
+    operations::*,
+    transport::*,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -39,13 +45,13 @@ fn utf8(bytes: Vec<u8>) -> Result<String> {
 fn version(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn parent(value: &str) -> &str {
+pub(crate) fn parent(value: &str) -> &str {
     value
         .rsplit_once('/')
         .map(|(p, _)| if p.is_empty() { "/" } else { p })
         .unwrap_or("/")
 }
-fn join(dir: &str, name: &str) -> String {
+pub(crate) fn join(dir: &str, name: &str) -> String {
     format!("{}/{}", dir.trim_end_matches('/'), name)
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -199,7 +205,16 @@ impl ShellTarget {
                 "n=$(wc -c < {p}) || exit; [ \"$((n+0))\" -le {MAX_FILE} ] || {{ printf '文字編輯器上限為 1 MiB' >&2; exit 1; }}; cat {p}"
             )
         };
-        let data = self.checked(&format!("[ -f {p} ] && [ ! -L {p} ] || {{ printf '僅支援一般檔案，不直接編輯符號連結' >&2; exit 1; }}; {take}"), ExecOptions { max_bytes: MAX_FILE+8192, ..Default::default() })?;
+        let data = self.checked(
+            &format!(
+                "{} || {{ printf '僅支援一般檔案，不直接編輯符號連結' >&2; exit 1; }}; {take}",
+                regular_file(&p)
+            ),
+            ExecOptions {
+                max_bytes: MAX_FILE + 8192,
+                ..Default::default()
+            },
+        )?;
         if data.len() > MAX_FILE {
             return Err("文字編輯器上限為 1 MiB".into());
         }
@@ -250,12 +265,15 @@ impl ShellTarget {
         if self.read_file(&path)?["version"] != save.version {
             return Err(SAVE_CONFLICT.into());
         }
+        let p = quote(&path);
         let guard = if device_hash {
-            let p = quote(&path);
-            format!(
-                "[ -f {p} ] && [ ! -L {p} ] && d=$(sha256sum < {p}) && [ \"${{d%% *}}\" = {} ] || {{ printf '%s' {} >&2; exit 1; }}; ",
-                quote(&save.version.to_ascii_lowercase()),
-                quote(SAVE_CONFLICT)
+            fail_unless(
+                &format!(
+                    "{} && {}",
+                    regular_file(&p),
+                    digest_test("sha256sum", &p, &save.version.to_ascii_lowercase())
+                ),
+                SAVE_CONFLICT,
             )
         } else {
             self.retest(&path, &observed)?
@@ -264,7 +282,6 @@ impl ShellTarget {
             parent(&path),
             &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
         );
-        let p = quote(&path);
         let t = quote(&temp);
         let cleanup = quote(&format!("rm -f {t}"));
         let preserve = if self.plan("files.write")?.method == "cp" {
@@ -279,7 +296,8 @@ impl ShellTarget {
             format!("chmod {mode} {t}")
         };
         let script = format!(
-            "set -e; [ -f {p} ] && [ ! -L {p} ]; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; trap - 0",
+            "set -e; {}; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; trap - 0",
+            regular_file(&p),
             save.content.len()
         );
         self.checked(
@@ -372,7 +390,7 @@ impl ReadTarget for ShellTarget {
                     "cat"
                 };
                 let bytes = self.checked(
-                    &format!("[ -f {path} ] && [ ! -L {path} ] || exit 1; {take} {path}"),
+                    &format!("{} || exit 1; {take} {path}", regular_file(&path)),
                     ExecOptions {
                         max_bytes: 16777216,
                         timeout: Duration::from_secs(60),
