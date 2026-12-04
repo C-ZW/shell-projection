@@ -43,14 +43,18 @@ pub fn disconnect_all(app: &tauri::AppHandle) -> Result<()> {
     }
     Ok(())
 }
+fn parse_request(payload: Value) -> Result<shell_projection_core::api::DeviceRequest> {
+    let request: shell_projection_core::api::DeviceRequest =
+        serde_json::from_value(payload).map_err(|_| "INVALID_REQUEST: 裝置請求格式無效")?;
+    if request.api_version != 1 {
+        return Err("INVALID_REQUEST: 不支援的 API 版本".into());
+    }
+    Ok(request)
+}
 pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result<Value> {
     let state = app.state::<DesktopState>();
-    let payload = if command == "device-request" && payload.get("apiVersion").is_some() {
-        let request: shell_projection_core::api::DeviceRequest =
-            serde_json::from_value(payload).map_err(|_| "INVALID_REQUEST: 裝置請求格式無效")?;
-        if request.api_version != 1 {
-            return Err("INVALID_REQUEST: 不支援的 API 版本".into());
-        }
+    let payload = if command == "device-request" {
+        let request = parse_request(payload)?;
         let current = session(app, &request.session.id)?;
         if current.generation != request.session.generation {
             return Err("STALE_SESSION: 裝置連線已變更".into());
@@ -144,5 +148,22 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             Ok(result)
         }
         _ => Err("未知的裝置操作".into()),
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_envelope_is_accepted() {
+        let current = json!({"apiVersion":1,"session":{"id":"a","generation":1},"operation":"files.read","input":"/x"});
+        assert!(parse_request(current.clone()).is_ok());
+        let old = json!({"id":"a","generation":1,"command":"read","payload":"/x"});
+        assert!(parse_request(old).is_err());
+        assert!(parse_request(Value::Null).is_err());
+        let mut version = current;
+        version["apiVersion"] = json!(2);
+        assert!(parse_request(version).is_err());
     }
 }
