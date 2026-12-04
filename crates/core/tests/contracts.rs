@@ -89,6 +89,27 @@ fn classification_unknown_bindings_and_paths_are_validated() {
     assert!(absolute_path("/bad\0path").is_err());
 }
 #[test]
+fn host_pins_follow_the_profile_identity_not_the_spelling_of_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::new(dir.path());
+    let profile = |host: &str| json!({"type":"ssh","host":host,"username":"root"});
+    // `ROUTER` and `router` are one saved profile ...
+    assert_eq!(
+        shell_projection_core::store::profile_id(&profile("ROUTER")).unwrap(),
+        shell_projection_core::store::profile_id(&profile(" router ")).unwrap()
+    );
+    // ... so they are also one pin: a changed key is refused, not asked about as a first connection.
+    store.trust_host("[router]:22", "SHA256:first").unwrap();
+    assert!(store.known_host("[ROUTER]:22", "SHA256:first").unwrap());
+    assert!(store.known_host("[ROUTER]:22", "SHA256:changed").is_err());
+    assert!(store.trust_host("[Router]:22", "SHA256:changed").is_err());
+    store.trust_host("[Router]:22", "SHA256:first").unwrap();
+    let saved = std::fs::read_to_string(dir.path().join("connections.json")).unwrap();
+    assert!(!saved.contains("Router") && !saved.contains("ROUTER"), "{saved}");
+    // A different port is a different pin.
+    assert!(!store.known_host("[ROUTER]:2222", "SHA256:first").unwrap());
+}
+#[test]
 fn credentials_never_persist_and_changed_host_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConnectionStore::new(dir.path());
