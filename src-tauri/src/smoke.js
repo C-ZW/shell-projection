@@ -11,6 +11,8 @@
   const launch = view => { click('#system-menu-button'); click(`#system-menu [data-view="${view}"]`); };
   const shortcut = selector => document.querySelector(selector).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
   const localEntry = () => deviceApps.entries.find(entry => entry.profile.type === 'local' && entry.state === 'connected');
+  // The browser front end opens a web app as a browser tab: there is no native window to track, show in the Dock or close.
+  const web = window.__smokeFrontend === 'web';
   try {
     await wait(() => window.projection && typeof openDevice === 'function' && document.querySelector('#view-settings .window-titlebar'), 'frontend');
     const api = window.projection;
@@ -30,10 +32,25 @@
     await wait(() => document.querySelector('#webapp-shortcuts button'), 'web app shortcut without target');
     const webApp = (await api['webapps-list']())[0];
     check(webApp.name === '測試網頁應用', 'web app metadata');
+    if (web) {
+      // window.open must run synchronously inside the user's click (user activation), with the saved address and no opener.
+      const opened = [], open = window.open;
+      window.open = (...args) => { opened.push(args); return open.apply(window, args); };
+      try { shortcut('#webapp-shortcuts button'); } finally { window.open = open; }
+      check(opened.length === 1 && opened[0][0] === new URL(webApp.url).href && webApp.url === window.__smokeWebUrl && opened[0][1] === '_blank' && opened[0][2] === 'noopener,noreferrer', `web app opens as a tab inside the click: ${JSON.stringify(opened)}`);
+      await wait(() => !state.busy, 'web app open settles');
+      check(!(await api['webapps-list']())[0].running && !document.querySelector(`#window-dock [data-view="webapp-${webApp.id}"]`), 'a browser tab is not tracked as a running window');
+      window.open = (...args) => { opened.push(args); return null; };
+      try { await api['webapps-open']({ id: webApp.id }); } finally { window.open = open; }
+      check(opened.length === 2 && opened[1][0] === opened[0][0], 'web app opens again from the command');
+      let refused = null; try { await api['webapps-open']({ id: 'missing-web-app' }); } catch (error) { refused = error; }
+      check(refused?.message === '找不到網頁應用', `unknown web app is refused: ${refused?.message}`);
+    } else {
     shortcut('#webapp-shortcuts button');
     await wait(async () => (await api['webapps-list']())[0]?.running, 'independent native webview');
     await wait(() => document.querySelector(`#window-dock [data-view="webapp-${webApp.id}"]`), 'running native webview enters Dock');
     await api['webapps-open']({ id: webApp.id });
+    }
     // Connect this Mac the way a user does (Settings > Advanced > Open local Mac tools) while a
     // custom App draft is unsaved: a draft must not block connecting a device.
     await api['custom-dirty'](true);
@@ -106,9 +123,15 @@
     await wait(() => !runtime.pending.has('processes') && processes.body.querySelector('.device-file-row'), 'macOS processes');
     check(/^\d+ 個程序 · /.test(processes.status.textContent) && Number(processes.status.textContent.split(' ')[0]) === processes.body.querySelectorAll('.device-file-row').length, `process count: ${processes.status.textContent}`);
     await wait(async () => { try { return JSON.parse((await rpc('files.read', `${root}/web-fixture-result.json`)).content).nativeDenied; } catch { return false; } }, 'external webview loads and cannot access native API');
+    if (web) {
+      // The server has no window to close; the renderer only offers Close for a running window.
+      let unsupported = null; try { await api['webapps-close']({ id: webApp.id }); } catch (error) { unsupported = error.code; }
+      check(unsupported === 'UNSUPPORTED_OPERATION' && !(await api['webapps-list']())[0]?.running, 'web app close is not offered by the browser front end');
+    } else {
     await api['webapps-close']({ id: webApp.id });
     await wait(async () => !(await api['webapps-list']())[0]?.running, 'close only web app');
     await wait(() => !document.querySelector(`#window-dock [data-view="webapp-${webApp.id}"]`), 'closed native webview leaves Dock');
+    }
     check((await rpc('files.read', path)).content === 'external\n', 'closing web app preserves target');
     await api['webapps-save']({ id: webApp.id, name: '已改名', url: window.__smokeWebUrl });
     check((await api['webapps-list']())[0].name === '已改名', 'edit web app');
@@ -168,6 +191,6 @@
     check(reader.value === local.profile.id, 'device profile offered as a custom App target');
     const notesAuto = document.querySelector(`${notesSelector} [data-custom-auto]`); notesAuto.checked = true; notesAuto.dispatchEvent(new Event('change'));
     // Quit immediately with writes queued; the shutdown handshake must flush them.
-    await window.__smokeReport({ ok: true, verify_exit_flush: true, restart_app_id: installed.id, restart_notes_id: notes.id, restart_profile_id: local.profile.id, runtime: 'Tauri / WKWebView', tests: ['local device opened from Settings', 'device file list shows exactly the directory', 'device editor read/write', 'device save version conflict', 'device Run Command exit status', 'device Task Manager processes', 'concurrent windows', 'device window minimize/restore', 'device window maximize', 'device editor dirty close', 'device disconnect', 'web app creation without target', 'native webview loading', 'external IPC denied', 'web app lifecycle', 'web app edit/remove', 'custom app editor and preview', 'custom app persistence and windows', 'custom app write and refresh', 'custom source target binding', 'custom stale session rejection', 'draft permits target connection'] });
+    await window.__smokeReport({ ok: true, verify_exit_flush: true, restart_app_id: installed.id, restart_notes_id: notes.id, restart_profile_id: local.profile.id, runtime: web ? 'Web / headless Chrome' : 'Tauri / WKWebView', tests: ['local device opened from Settings', 'device file list shows exactly the directory', 'device editor read/write', 'device save version conflict', 'device Run Command exit status', 'device Task Manager processes', 'concurrent windows', 'device window minimize/restore', 'device window maximize', 'device editor dirty close', 'device disconnect', 'web app creation without target', ...(web ? ['web app opens as a browser tab inside the click', 'web app tab loads without the projection socket'] : ['native webview loading', 'external IPC denied', 'web app lifecycle']), 'web app edit/remove', 'custom app editor and preview', 'custom app persistence and windows', 'custom app write and refresh', 'custom source target binding', 'custom stale session rejection', 'draft permits target connection'] });
   } catch (error) { await window.__smokeReport({ ok: false, error: `${error.message}\n${error.stack || ''}`, frontendErrors, locale: uiLocale(), devices: deviceApps.entries.map(entry => [entry.profile.type, entry.state]) }); }
 })();

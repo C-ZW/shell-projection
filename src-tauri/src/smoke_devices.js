@@ -7,7 +7,39 @@
     // The local driver reads test configuration only; it is not a remote GUI dependency.
     const local = await api['device-connect']({ type: 'local' });
     const configs = JSON.parse((await api['device-request']({ apiVersion: 1, session: { id: local.profile.id, generation: local.generation }, operation: 'files.read', input: `${window.__smokeRoot}/devices.json` })).content);
-    const a = await api['device-connect'](configs[0]), b = await api['device-connect'](configs[1]);
+    const a = await api['device-connect'](configs[0]);
+    let b;
+    if (window.__smokeFrontend === 'web') {
+      // The browser run leaves B's host key untrusted: its first connection asks through the page's own dialog
+      // (never window.confirm). Cancelling refuses the connection; accepting trusts the key and connects.
+      const prompt = () => document.querySelector('[data-web-hook="prompt"]');
+      const part = name => prompt()?.querySelector(`[data-web-hook="${name}"]`);
+      const promptShown = async () => {
+        await wait(() => prompt()?.open, 'SSH host-key prompt in the page');
+        check(part('prompt-title').textContent === '確認 SSH 主機身分' && part('prompt-message').textContent.includes(configs[1].fingerprint) && part('prompt-message').textContent.includes(`127.0.0.1:${configs[1].port}`), `host-key prompt shows the endpoint and fingerprint: ${part('prompt-message').textContent}`);
+        check(part('prompt-accept').textContent === '信任並連線' && part('prompt-cancel').textContent === '取消', 'host-key prompt buttons');
+        check(document.activeElement === part('prompt-cancel'), 'the safe answer has the focus');
+      };
+      const refusing = api['device-connect'](configs[1]).then(() => null, error => error);
+      await promptShown();
+      part('prompt-cancel').click();
+      check(!prompt() && await refusing && !(await api['device-list']()).some(entry => entry.profile.port === configs[1].port && entry.state === 'connected'), 'a cancelled host-key prompt refuses the connection');
+      // Accepted from the connection dialog, as a user connects: the prompt stacks on top of that dialog.
+      document.querySelector('#connect-button').click();
+      const connection = document.querySelector('#connection-dialog'), form = document.querySelector('#connect-form');
+      form.querySelector('[name="type"][value="ssh"]').click();
+      for (const name of ['host', 'port', 'username', 'password']) form.elements[name].value = String(configs[1][name]);
+      form.elements.auth.value = 'password'; form.dispatchEvent(new Event('change'));
+      form.requestSubmit();
+      await promptShown();
+      const box = prompt().getBoundingClientRect();
+      check(connection.open && prompt().contains(document.elementFromPoint(box.left + box.width / 2, box.top + 20)), 'the host-key prompt is on top of the connection dialog');
+      part('prompt-accept').click();
+      await wait(() => !connection.open, 'connection dialog closes after the key is trusted');
+      check(!form.elements.password.value, 'the password is cleared after connecting');
+      b = (await api['device-list']()).find(entry => entry.profile.port === configs[1].port && entry.state === 'connected');
+      check(b, 'an accepted host-key prompt connects');
+    } else b = await api['device-connect'](configs[1]);
     check(a.profile.id !== b.profile.id, 'distinct device identities');
     const described=await api['device-operations']({session:{id:a.profile.id,generation:a.generation},includeUnsupported:true});
     check(described.operations.some(op=>op.descriptor.operation==='terminal.open'&&op.capability.supported),'desktop PTY catalog');
@@ -209,7 +241,7 @@
     await refreshExternalCopies();check(document.querySelector(`#external-copies-list [data-copy="${externalCopy.id}"] [data-external-action="save"]`).disabled,'stale external copy writeback disabled');
     await externalAction('remove');check(!externalCopies.entries.some(entry=>entry.id===externalCopy.id)&&(await rpc(local,'read',externalCopy.localPath)).content==='local work preserved\n','untracking external copy preserves local work');
     await flushDevicePreferences();
-    await window.__smokeReport({ ok: true, tests: ['compact open-window Dock', 'device labels in Dock', 'external Open With', 'manual external writeback', 'external conflict recovery', 'external stale session guard', 'external copy removal preserves file', 'file history editor save, restore and undelete', 'snapshot create, diff, restore and delete', 'history readable offline', 'shared operation discovery', 'three simultaneous devices', 'duplicate open reuses session', 'independent device editors', 'write target independent of focus', 'dirty close preserves text', 'minimize and restore', 'close keeps connection', 'PTY output isolation', 'custom apps route multiple sessions', 'in-flight disconnect rejection', 'disconnect isolates one device', 'failed connection preserves others', 'reconnect generation guard', 'bound windows survive reconnect', 'multi-selection and clipboard', 'range selection across sorting, filtering and directories', 'cross-device paste with conflict policy', 'session-folder search', 'navigation and search response ordering', 'editor replace and undo', 'multiple document buffers', 'save as', 'editor pending operation locks and recovery', 'committed transfer destination', 'Serial login guidance', 'serial console log panel: path, size, Refresh and Clear', 'permissions', 'unsupported feature prompt', 'window position persistence'] });
+    await window.__smokeReport({ ok: true, tests: [...(window.__smokeFrontend === 'web' ? ['SSH host-key prompt in the page: cancel refuses, accept trusts'] : []), 'compact open-window Dock', 'device labels in Dock', 'external Open With', 'manual external writeback', 'external conflict recovery', 'external stale session guard', 'external copy removal preserves file', 'file history editor save, restore and undelete', 'snapshot create, diff, restore and delete', 'history readable offline', 'shared operation discovery', 'three simultaneous devices', 'duplicate open reuses session', 'independent device editors', 'write target independent of focus', 'dirty close preserves text', 'minimize and restore', 'close keeps connection', 'PTY output isolation', 'custom apps route multiple sessions', 'in-flight disconnect rejection', 'disconnect isolates one device', 'failed connection preserves others', 'reconnect generation guard', 'bound windows survive reconnect', 'multi-selection and clipboard', 'range selection across sorting, filtering and directories', 'cross-device paste with conflict policy', 'session-folder search', 'navigation and search response ordering', 'editor replace and undo', 'multiple document buffers', 'save as', 'editor pending operation locks and recovery', 'committed transfer destination', 'Serial login guidance', 'serial console log panel: path, size, Refresh and Clear', 'permissions', 'unsupported feature prompt', 'window position persistence'] });
   } catch (error) {
     window.__smokeStep?.(`failed: ${error.message || error}`);
     await window.__smokeReport({ ok: false, error: `${error.message || error}\n${error.stack || ''}` });
