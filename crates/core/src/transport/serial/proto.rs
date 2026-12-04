@@ -2358,7 +2358,7 @@ impl Proto {
         let mut attempts = 0;
         // Phase 1: stage and run. Until a run frame was sent, every failure
         // means "not run"; afterwards the target is asked (`settle`).
-        let mut status = 'run: loop {
+        let status = 'run: loop {
             if !uploaded {
                 if !embed_script {
                     self.upload(&format!("{xid}.s"), script)?;
@@ -2507,8 +2507,19 @@ impl Proto {
                 state => break 'run self.outcome(state, E_TIMEOUT)?,
             }
         };
-        // Phase 2: the command ran. Pull stdout and stderr; any soft failure
-        // from here on must say that it ran.
+        self.collect(&caps, xid, status, max_bytes)
+    }
+
+    /// Phase 2 of `exec_staged`: run `xid` finished with `status`. Pulls
+    /// stdout and stderr; any soft failure from here on must say that the
+    /// command ran.
+    fn collect(
+        &mut self,
+        caps: &Caps,
+        xid: u64,
+        mut status: Status,
+        max_bytes: usize,
+    ) -> Result<CommandOutput, Fail> {
         let ran = |fail: Fail| match fail {
             Fail::Soft(m) if m == E_RETRY => Fail::Soft(E_OUTPUT_LOST.into()),
             other => other,
