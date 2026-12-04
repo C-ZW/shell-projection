@@ -1759,3 +1759,351 @@ fn content_search_reports_unreadable_files() {
         );
     }
 }
+
+/// Two sources with the same name cannot share one destination entry: such a
+/// batch is refused before anything is copied, so the second never
+/// overwrites the first (and a cut never removes both sources). Each item
+/// gets its own name with rename.
+#[test]
+fn transfer_refuses_two_sources_with_one_destination_name() {
+    use shell_projection_core::file_jobs::{PendingRemoval, transfer_with_pending};
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let a = d.dir.join("a");
+        let b = d.dir.join("b");
+        let dest = d.dir.join("dest");
+        for directory in [&a, &b, &dest] {
+            fs::create_dir(directory).unwrap();
+        }
+        fs::write(a.join("config"), "from a").unwrap();
+        fs::write(b.join("config"), "from b").unwrap();
+        let options = |paths: Vec<String>, conflict: &str, cut: bool| TransferOptions {
+            paths,
+            directory: s(&dest),
+            conflict: conflict.into(),
+            cut,
+        };
+        let both = vec![s(&a.join("config")), s(&b.join("config"))];
+        for conflict in ["overwrite", "error", "skip"] {
+            for cut in [false, true] {
+                let refused = transfer(
+                    &d.driver,
+                    &d.driver,
+                    &options(both.clone(), conflict, cut),
+                    true,
+                    &|| Ok(()),
+                    &|_| {},
+                )
+                .expect_err(name);
+                assert!(
+                    refused.starts_with("INVALID_REQUEST"),
+                    "{name} {conflict} {cut}: {refused}"
+                );
+                assert_eq!(fs::read_to_string(a.join("config")).unwrap(), "from a");
+                assert_eq!(fs::read_to_string(b.join("config")).unwrap(), "from b");
+                assert!(
+                    fs::read_dir(&dest).unwrap().next().is_none(),
+                    "{name} {conflict} {cut}: something was copied"
+                );
+            }
+        }
+        // Retry of a cut whose copy of a/config was installed: another root
+        // may not overwrite that copy.
+        fs::write(dest.join("config"), "from a").unwrap();
+        let refused = transfer_with_pending(
+            &d.driver,
+            &d.driver,
+            &options(vec![s(&b.join("config"))], "overwrite", true),
+            &[PendingRemoval {
+                path: s(&a.join("config")),
+                target: s(&dest.join("config")),
+            }],
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .expect_err(name);
+        assert!(refused.starts_with("INVALID_REQUEST"), "{name}: {refused}");
+        assert_eq!(fs::read_to_string(a.join("config")).unwrap(), "from a");
+        assert_eq!(fs::read_to_string(b.join("config")).unwrap(), "from b");
+        assert_eq!(fs::read_to_string(dest.join("config")).unwrap(), "from a");
+        // The same copy named through a symbolic link: the pending removal is
+        // finished (the copy matches), but b/config may not replace the copy.
+        let view = d.dir.join("view");
+        std::os::unix::fs::symlink(&d.dir, &view).unwrap();
+        let refused = transfer_with_pending(
+            &d.driver,
+            &d.driver,
+            &options(vec![s(&b.join("config"))], "overwrite", true),
+            &[PendingRemoval {
+                path: s(&a.join("config")),
+                target: s(&view.join("dest/config")),
+            }],
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .expect_err(name);
+        assert!(refused.starts_with("INVALID_REQUEST"), "{name}: {refused}");
+        assert_eq!(fs::read_to_string(dest.join("config")).unwrap(), "from a");
+        assert_eq!(fs::read_to_string(b.join("config")).unwrap(), "from b");
+        assert!(!a.join("config").exists(), "{name}");
+        fs::write(a.join("config"), "from a").unwrap();
+        fs::remove_file(dest.join("config")).unwrap();
+        // With rename each source gets its own name.
+        transfer(
+            &d.driver,
+            &d.driver,
+            &options(both.clone(), "rename", true),
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!a.join("config").exists() && !b.join("config").exists());
+        assert_eq!(fs::read_to_string(dest.join("config")).unwrap(), "from a");
+        assert_eq!(
+            fs::read_to_string(dest.join("config (copy 1)")).unwrap(),
+            "from b"
+        );
+    }
+}
+
+/// The destination folder can be the source's own folder (or a folder inside
+/// the source) reached through a symbolic link. Pasting there is refused like
+/// pasting into the original folder: installing would replace the source with
+/// its copy, and finishing the cut would then delete the only copy.
+#[test]
+fn paste_into_the_source_folder_through_a_symbolic_link_is_refused() {
+    use shell_projection_core::file_jobs::{PendingRemoval, transfer_with_pending};
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let disk = d.dir.join("disk");
+        let work = disk.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let view = d.dir.join("view");
+        std::os::unix::fs::symlink(&disk, &view).unwrap();
+        let file = work.join("a");
+        fs::write(&file, "only copy").unwrap();
+        let options =
+            |paths: Vec<String>, directory: PathBuf, conflict: &str, cut: bool| TransferOptions {
+                paths,
+                directory: s(&directory),
+                conflict: conflict.into(),
+                cut,
+            };
+        for cut in [false, true] {
+            let refused = transfer(
+                &d.driver,
+                &d.driver,
+                &options(vec![s(&file)], view.join("work"), "overwrite", cut),
+                true,
+                &|| Ok(()),
+                &|_| {},
+            )
+            .expect_err(name);
+            assert!(
+                refused.starts_with("INVALID_REQUEST"),
+                "{name} {cut}: {refused}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), "only copy", "{name}");
+        }
+        // Retry of such a cut: the source and the "copy" are one entry.
+        let refused = transfer_with_pending(
+            &d.driver,
+            &d.driver,
+            &options(vec![], view.join("work"), "overwrite", true),
+            &[PendingRemoval {
+                path: s(&file),
+                target: s(&view.join("work/a")),
+            }],
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .expect_err(name);
+        assert!(refused.starts_with("INVALID_REQUEST"), "{name}: {refused}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "only copy", "{name}");
+        // A folder pasted into its own subfolder through the link.
+        let tree = disk.join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("sub/f"), "f").unwrap();
+        for cut in [false, true] {
+            let refused = transfer(
+                &d.driver,
+                &d.driver,
+                &options(vec![s(&tree)], view.join("tree/sub"), "rename", cut),
+                true,
+                &|| Ok(()),
+                &|_| {},
+            )
+            .expect_err(name);
+            assert!(
+                refused.starts_with("INVALID_REQUEST"),
+                "{name} {cut}: {refused}"
+            );
+            let names: Vec<_> = fs::read_dir(tree.join("sub"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(names, ["f"], "{name} {cut}");
+        }
+        // Another folder reached through the same link is a valid destination.
+        fs::create_dir(disk.join("other")).unwrap();
+        transfer(
+            &d.driver,
+            &d.driver,
+            &options(vec![s(&file)], view.join("other"), "error", true),
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!file.exists(), "{name}");
+        assert_eq!(
+            fs::read_to_string(disk.join("other/a")).unwrap(),
+            "only copy"
+        );
+    }
+}
+
+/// Transfers keep the whole mode, setuid, setgid and sticky bits included,
+/// for files and folders.
+#[test]
+fn transfers_keep_setuid_setgid_and_sticky_bits() {
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let tree = d.dir.join("shared");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("tool"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(tree.join("tool"), fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::set_permissions(tree.join("sub"), fs::Permissions::from_mode(0o1750)).unwrap();
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o1777)).unwrap();
+        let dest = d.dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        transfer(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![s(&tree)],
+                directory: s(&dest),
+                conflict: "error".into(),
+                cut: true,
+            },
+            true,
+            &|| Ok(()),
+            &|_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!tree.exists(), "{name}");
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!(mode(dest.join("shared")), 0o1777, "{name}");
+        assert_eq!(mode(dest.join("shared/sub")), 0o1750, "{name}");
+        assert_eq!(mode(dest.join("shared/tool")), 0o4755, "{name}");
+    }
+}
+
+/// A save re-tests, in the command that publishes the new content, that the
+/// file still holds the content its version was read from. An in-place edit
+/// made while the new content is uploaded (same size, same inode, same
+/// second) is not overwritten, whichever hash tools the device has.
+#[test]
+fn save_refuses_an_edit_made_while_its_content_is_uploaded() {
+    // A stat whose fields never change, like a seconds-resolution target.
+    const FROZEN: &str = "#!/bin/sh\nprintf '%s\\n' '4 1700000000 1700000000 42 644 501 20|2023-11-14 22:13:20.000000000 +0000|2023-11-14 22:13:20.000000000 +0000'\n";
+    let cases: [Strategy; 7] = [
+        ("native", Profile::Full, &[]),
+        ("native without hash tools", Profile::Full, HASHLESS),
+        (
+            "native whole-second without hash tools",
+            Profile::Full,
+            &[("stat", FROZEN), ("sha256sum", ""), ("md5sum", "")],
+        ),
+        ("openwrt", Profile::OpenWrt, &[]),
+        (
+            "openwrt with md5sum only",
+            Profile::OpenWrt,
+            &[("sha256sum", "")],
+        ),
+        ("openwrt without hash tools", Profile::OpenWrt, HASHLESS),
+        ("minimal", Profile::Minimal, &[]),
+    ];
+    let second = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let touch = move |p: &Path| {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(second)
+            .unwrap();
+    };
+    for (name, profile, scripts) in cases {
+        let d = device_with(profile, "local", scripts);
+        let path = d.dir.join("config");
+        fs::write(&path, "port=1\n").unwrap();
+        touch(&path);
+        let version = |d: &Device| {
+            d.driver
+                .read
+                .invoke(R::Read, json!(s(&path)))
+                .unwrap()
+                .json()
+                .unwrap()["version"]
+                .clone()
+        };
+        let read = version(&d);
+        let edited = path.clone();
+        let mut fired = false;
+        d.set_hook(move |command| {
+            if !fired && command.contains("cat > ") && command.contains("mv -f") {
+                fired = true;
+                // Another writer edits the file in place while the new
+                // content is uploaded: same size, inode and mtime second.
+                fs::write(&edited, "port=2\n").unwrap();
+                touch(&edited);
+            }
+        });
+        let result = d.driver.write.invoke(
+            W::Save,
+            json!({"path":s(&path),"content":"port=3333\n","version":read}),
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "port=2\n",
+            "{name}: the edit was overwritten"
+        );
+        let error = result.expect_err(name);
+        assert!(error.starts_with("CONFLICT"), "{name}: {error}");
+        assert!(staging_left(&d.dir).is_empty(), "{name}");
+        // Without an edit the save goes through.
+        d.set_hook(|_| {});
+        let read = version(&d);
+        d.driver
+            .write
+            .invoke(
+                W::Save,
+                json!({"path":s(&path),"content":"port=4444\n","version":read}),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "port=4444\n", "{name}");
+        assert!(staging_left(&d.dir).is_empty(), "{name}");
+    }
+}
+
+/// `files.stat` with an object input needs `path`; without it the request
+/// is invalid (it must not panic).
+#[test]
+fn stat_without_a_path_is_an_invalid_request() {
+    for profile in [Profile::Full, Profile::OpenWrt] {
+        let d = device(profile, "local");
+        for input in [json!({}), json!({"strong":true}), json!({"path":null})] {
+            let Err(error) = d.driver.read.invoke(R::Stat, input.clone()) else {
+                panic!("{profile:?} {input}: accepted");
+            };
+            assert!(
+                error.starts_with("INVALID_REQUEST"),
+                "{profile:?} {input}: {error}"
+            );
+        }
+    }
+}

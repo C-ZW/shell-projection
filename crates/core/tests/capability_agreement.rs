@@ -156,12 +156,17 @@ fn save_is_advertised_exactly_when_it_can_run() {
     }
 }
 
+/// The create script stages the content in a private sibling and publishes
+/// it with `ln` (then `rm` of the staging name) or, without hard links,
+/// `mv`. Working means the file holds the content and no staging file is
+/// left behind.
 #[test]
 fn create_is_advertised_exactly_when_it_can_run() {
-    let mut cases: Vec<Vec<&str>> = ["cat", "wc", "mv", "rm", "cp"]
+    let mut cases: Vec<Vec<&str>> = ["cat", "wc", "mv", "rm", "cp", "ln"]
         .iter()
         .map(|t| vec![*t])
         .collect();
+    cases.push(vec!["ln", "mv"]);
     cases.push(vec![]);
     for missing in cases {
         let d = device_without(&missing);
@@ -170,12 +175,19 @@ fn create_is_advertised_exactly_when_it_can_run() {
             W::Create,
             json!({"path":path.to_str().unwrap(),"content":"one"}),
         );
-        let works = outcome.is_ok();
+        let left: Vec<_> = fs::read_dir(&d.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".shell-projection"))
+            .collect();
+        let works = outcome.is_ok()
+            && fs::read_to_string(&path).ok().as_deref() == Some("one")
+            && left.is_empty();
         let advertised = d.supported("files.create");
         assert_eq!(
             advertised,
             works,
-            "missing {missing:?}: files.create supported={advertised} but create {:?}; reason {:?}",
+            "missing {missing:?}: files.create supported={advertised} but create {:?} (left {left:?}); reason {:?}",
             outcome.as_ref().err(),
             d.caps["operations"]["files.create"]["reason"]
         );

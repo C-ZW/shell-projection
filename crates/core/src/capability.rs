@@ -344,9 +344,9 @@ fn depends(
     })
 }
 /// What the text save (`ShellTarget::save`) runs on the device regardless of
-/// how permissions are kept: the version read (`files.read`), `cat`, `wc`, `mv`
-/// and `rm` (staging, size check, publish, cleanup), and a stat-based
-/// signature re-test when the device cannot hash content itself. Discovery
+/// how permissions are kept: the version read (`files.read`), and `cat`, `wc`,
+/// `mv` and `rm` (staging, size check, publish, cleanup, and the content
+/// re-test when the device has neither `sha256sum` nor `md5sum`). Discovery
 /// must require exactly this, or `files.write` is advertised on a device whose
 /// save then refuses.
 fn save_base(f: &Facts, s: &Strategies) -> Option<()> {
@@ -356,14 +356,9 @@ fn save_base_missing(f: &Facts, s: &Strategies) -> Option<String> {
     if !s["files.read"].supported() {
         return Some(s["files.read"].reason.clone().unwrap_or_default());
     }
-    if let Some(message) = missing_tool(f, &["cat", "wc", "mv", "rm"]) {
-        return Some(message);
-    }
-    if !f.has("sha256sum") && !s["files.stat"].supported() {
-        return Some(missing_or("files.stat", s, f, &[]));
-    }
-    None
+    missing_tool(f, &["cat", "wc", "mv", "rm"])
 }
+const CREATE_TOOLS: &[&str] = &["cat", "mv", "rm"];
 fn missing_or(on: &str, s: &Strategies, f: &Facts, tools: &[&str]) -> String {
     missing_tool(f, tools).unwrap_or_else(|| {
         s.get(on)
@@ -589,15 +584,19 @@ pub const RULES: &[Rule] = &[
             save_base_missing(f, s).unwrap_or_else(|| "缺少 cp，且無法以 chmod 保留檔案權限".into())
         },
     },
+    // `ShellTarget::create_file`: `cat` stages the content, `ln` publishes
+    // it (then `rm` drops the staging name) or, without hard links, `mv`;
+    // the result is read back with `files.read`. `ln` is optional, `mv` is
+    // not: hard links can fail at run time (FAT).
     Rule {
         key: "files.create",
         candidates: &[|f, s| {
             s["files.read"]
                 .supported()
-                .then(|| needs(f, &["cat"], "cat"))
+                .then(|| needs(f, CREATE_TOOLS, "cat"))
                 .flatten()
         }],
-        missing: |f, _| missing_tool(f, &["cat"]).unwrap_or_else(|| "缺少必要工具 wc".into()),
+        missing: |f, s| missing_or("files.read", s, f, CREATE_TOOLS),
     },
     Rule {
         key: "files.append",

@@ -95,6 +95,8 @@ const errorI18nExact = new Map([
   ['来源不能重複或包含彼此', 'Source paths must not overlap or contain duplicates.'],
   ['來源不能重複或包含彼此', 'Source paths must not overlap or contain duplicates.'],
   ['不能貼到原位置或來源的子資料夾', 'You cannot paste into the original location or a subfolder of the source.'],
+  ['多個來源會貼到同一個目的項目；請改用重新命名', 'Several sources would be pasted to the same destination item. Choose Rename instead.'],
+  ['無法確認目的位置與來源在裝置上是否為同一位置', 'Could not confirm on the device whether the destination and the source are the same location.'],
   ['無法找到可用名稱', 'No available destination name was found.'],
   ['使用者取消工作', 'The job was cancelled.'],
   ['來源裝置正在修改，請稍後重試', 'Another operation is modifying the source device. Try again later.'],
