@@ -653,4 +653,269 @@ mod tests {
         assert!(name.len() < 255);
         assert!(name.ends_with(".txt"));
     }
+
+    /// Through the whole service: `dispatch`, the registry and a transport
+    /// the test can hold in the middle of the device write.
+    mod service_level {
+        use super::*;
+        use crate::{Host, Prompt, ServiceConfig};
+        use shell_projection_core::{
+            target::Platform,
+            transport::{CommandOutput, ExecOptions, LocalTransport, Transport, silent_events},
+        };
+        use std::sync::{
+            Arc,
+            atomic::AtomicBool,
+            mpsc::{Receiver, Sender, channel},
+        };
+        use std::time::Duration;
+
+        struct Notices(Mutex<Vec<String>>);
+        impl Host for Notices {
+            fn emit(&self, event: Event) -> bool {
+                if let Event::Notice(message) = event {
+                    self.0.lock().unwrap().push(message);
+                }
+                true
+            }
+            fn confirm(&self, _: Prompt) -> bool {
+                false
+            }
+        }
+        /// Local transport that stops in front of the publishing `mv` while armed.
+        struct Gated {
+            local: LocalTransport,
+            armed: AtomicBool,
+            entered: Mutex<Sender<()>>,
+            release: Mutex<Receiver<()>>,
+        }
+        impl Transport for Gated {
+            fn exec(
+                &self,
+                command: &str,
+                options: ExecOptions,
+            ) -> shell_projection_core::Result<CommandOutput> {
+                if command.contains("mv -f") && self.armed.load(Ordering::SeqCst) {
+                    self.entered.lock().unwrap().send(()).unwrap();
+                    let _ = self
+                        .release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(30));
+                }
+                self.local.exec(command, options)
+            }
+            fn connected(&self) -> bool {
+                self.local.connected()
+            }
+            fn disconnect(&self) {
+                self.local.disconnect();
+            }
+        }
+        struct Rig {
+            fixture: Fixture,
+            service: Arc<Service>,
+            notices: Arc<Notices>,
+            transport: Arc<Gated>,
+            entered: Receiver<()>,
+            release: Sender<()>,
+        }
+        impl Rig {
+            fn new() -> Self {
+                let fixture = Fixture::new();
+                let notices = Arc::new(Notices(Mutex::new(Vec::new())));
+                let service = Service::new(
+                    ServiceConfig {
+                        data_dir: fixture.0.join("data"),
+                        app_dir_override: None,
+                        #[cfg(debug_assertions)]
+                        test_root: None,
+                    },
+                    notices.clone(),
+                );
+                let (entered_tx, entered) = channel();
+                let (release, release_rx) = channel();
+                let transport = Arc::new(Gated {
+                    local: LocalTransport::new(silent_events()),
+                    armed: AtomicBool::new(false),
+                    entered: Mutex::new(entered_tx),
+                    release: Mutex::new(release_rx),
+                });
+                Self {
+                    fixture,
+                    service,
+                    notices,
+                    transport,
+                    entered,
+                    release,
+                }
+            }
+            fn connect(&self, id: &str) -> Arc<Session> {
+                let driver = Driver::new(self.transport.clone(), Platform::Mac, "local").unwrap();
+                let info = driver
+                    .read
+                    .invoke(R::Info, Value::Null)
+                    .unwrap()
+                    .json()
+                    .unwrap();
+                let current = Arc::new(Session {
+                    profile: json!({"type":"ssh","label":"Test device"}),
+                    info: Mutex::new(info),
+                    profile_id: id.into(),
+                    driver,
+                    generation: 1,
+                    writes: Mutex::new(()),
+                    serial: None,
+                });
+                self.service
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .insert(id.into(), current.clone());
+                current
+            }
+            /// A tracked copy of a fresh remote file, edited locally.
+            fn tracked(&self, current: &Session, edited: &str) -> (Record, PathBuf) {
+                let source = self.fixture.0.join("remote.txt");
+                fs::write(&source, "original").unwrap();
+                let record = create(
+                    &self.service.external_editor.lock().unwrap(),
+                    current,
+                    &source,
+                );
+                fs::write(&record.local_path, edited).unwrap();
+                (record, source)
+            }
+            fn status(&self, id: &str) -> String {
+                self.service
+                    .external_editor
+                    .lock()
+                    .unwrap()
+                    .read(id)
+                    .unwrap()
+                    .status
+            }
+        }
+        impl Drop for Rig {
+            fn drop(&mut self) {
+                let _ = self.release.send(());
+                self.service.shutdown();
+            }
+        }
+        fn within<T: Send + 'static>(
+            seconds: u64,
+            work: impl FnOnce() -> T + Send + 'static,
+        ) -> Option<T> {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(work());
+            });
+            rx.recv_timeout(Duration::from_secs(seconds)).ok()
+        }
+
+        #[test]
+        fn writeback_surfaces_incomplete_history_like_a_normal_save() {
+            let rig = Rig::new();
+            let current = rig.connect("dev");
+            current.driver.write.set_interceptor(Some(Arc::new(
+                |_op, input, proceed: &dyn Fn(Value) -> shell_projection_core::Result<Value>| {
+                    let mut result = proceed(input)?;
+                    result["historyWarning"] = json!("disk full");
+                    Ok(result)
+                },
+            )));
+            let (record, source) = rig.tracked(&current, "edited");
+            let saved = rig
+                .service
+                .dispatch("external-editor-save", json!({"id":record.id}))
+                .unwrap();
+            assert_eq!(saved["status"], "saved");
+            assert_eq!(fs::read_to_string(&source).unwrap(), "edited");
+            let notices = rig.notices.0.lock().unwrap().clone();
+            assert!(
+                notices.iter().any(|n| n.contains("disk full")),
+                "no history warning notice: {notices:?}"
+            );
+        }
+
+        #[test]
+        fn saving_a_copy_of_a_disconnected_session_records_stale_session() {
+            let rig = Rig::new();
+            let current = rig.connect("dev");
+            let (record, source) = rig.tracked(&current, "edited");
+            rig.service.sessions.lock().unwrap().remove("dev");
+            let error = rig
+                .service
+                .dispatch("external-editor-save", json!({"id":record.id}))
+                .unwrap_err();
+            assert!(error.starts_with("STALE_SESSION:"), "{error}");
+            assert_eq!(rig.status(&record.id), "stale_session");
+            assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+            assert_eq!(fs::read_to_string(&record.local_path).unwrap(), "edited");
+        }
+
+        #[test]
+        fn a_slow_writeback_does_not_block_the_other_editor_commands() {
+            let rig = Rig::new();
+            let current = rig.connect("dev");
+            let (record, source) = rig.tracked(&current, "edited");
+            rig.transport.armed.store(true, Ordering::SeqCst);
+            let service = rig.service.clone();
+            let id = record.id.clone();
+            let saver = std::thread::spawn(move || {
+                service.dispatch("external-editor-save", json!({"id":id}))
+            });
+            rig.entered
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the save reached the device");
+            let service = rig.service.clone();
+            let listed = within(3, move || {
+                service.dispatch("external-editor-list", json!({}))
+            });
+            rig.release.send(()).unwrap();
+            let saved = saver.join().unwrap().unwrap();
+            let listed = listed
+                .expect("list answers while a save is writing to the device")
+                .unwrap();
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert_eq!(saved["status"], "saved");
+            assert_eq!(rig.status(&record.id), "saved");
+            assert_eq!(fs::read_to_string(&source).unwrap(), "edited");
+        }
+
+        #[test]
+        fn untracking_during_a_writeback_is_not_undone_by_it() {
+            let rig = Rig::new();
+            let current = rig.connect("dev");
+            let (record, source) = rig.tracked(&current, "edited");
+            rig.transport.armed.store(true, Ordering::SeqCst);
+            let service = rig.service.clone();
+            let id = record.id.clone();
+            let saver = std::thread::spawn(move || {
+                service.dispatch("external-editor-save", json!({"id":id}))
+            });
+            rig.entered
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the save reached the device");
+            let service = rig.service.clone();
+            let id = record.id.clone();
+            let removed = within(3, move || {
+                service.dispatch("external-editor-remove", json!({"id":id}))
+            });
+            rig.release.send(()).unwrap();
+            let saved = saver.join().unwrap();
+            removed
+                .expect("remove answers while a save is writing to the device")
+                .unwrap();
+            // The device write had started: it lands, and the copy stays on disk.
+            assert!(saved.is_ok(), "{saved:?}");
+            assert_eq!(fs::read_to_string(&source).unwrap(), "edited");
+            assert!(Path::new(&record.local_path).exists());
+            let listed = rig
+                .service
+                .dispatch("external-editor-list", json!({}))
+                .unwrap();
+            assert!(listed.as_array().unwrap().is_empty(), "{listed}");
+        }
+    }
 }
