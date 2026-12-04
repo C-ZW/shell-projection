@@ -1,8 +1,8 @@
 //! PC-side retention of serial console output (boot messages, last kernel error).
 //!
 //! Event path -> bounded channel -> one writer thread. The event path never touches the
-//! disk and never blocks: when the channel is full the chunk is dropped and counted, and
-//! the writer records the loss in the log. The stream is stored as received (ANSI escape
+//! disk and never blocks: when the channel is full the chunk is dropped and counted for its
+//! own device, and the writer records the loss in that device's log. The stream is stored as received (ANSI escape
 //! sequences are kept); the only additions are session header lines, a UTC timestamp at
 //! the start of each output line, and drop markers.
 use crate::{Result, Service};
@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, Mutex};
 
 pub const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 pub const TAIL_BYTES: u64 = 256 * 1024;
@@ -38,7 +38,7 @@ enum Msg {
 pub struct ConsoleLog {
     dir: PathBuf,
     tx: SyncSender<Msg>,
-    dropped: Arc<AtomicU64>,
+    dropped: Dropped,
     pub enabled: AtomicBool,
 }
 
@@ -53,10 +53,13 @@ struct Writer {
     dir: PathBuf,
     cap: u64,
     open: HashMap<String, Open>,
-    dropped: Arc<AtomicU64>,
+    dropped: Dropped,
     failed: bool,
     notify: Box<dyn Fn(String) + Send>,
 }
+
+/// Chunks lost per device: a loss is reported only in the log it happened to.
+type Dropped = Arc<Mutex<HashMap<String, u64>>>;
 
 pub fn valid_id(id: &str) -> bool {
     id.strip_prefix("profile-").is_some_and(|h| {
@@ -190,7 +193,11 @@ impl Writer {
         }
     }
     fn report_drops(&mut self, id: &str) {
-        let n = self.dropped.swap(0, Ordering::Relaxed);
+        let n = self
+            .dropped
+            .lock()
+            .map(|mut dropped| dropped.remove(id).unwrap_or(0))
+            .unwrap_or(0);
         if n > 0 {
             let text = format!(
                 "\n[{}] [console log: {n} chunk(s) dropped under load]\n",
@@ -287,7 +294,7 @@ impl ConsoleLog {
         notify: impl Fn(String) + Send + 'static,
     ) -> Self {
         let (tx, rx) = sync_channel(capacity);
-        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped = Dropped::default();
         let mut writer = Writer {
             dir: dir.clone(),
             cap,
@@ -311,11 +318,13 @@ impl ConsoleLog {
             enabled: AtomicBool::new(true),
         }
     }
-    fn offer(&self, msg: Msg) {
+    fn offer(&self, id: &str, msg: Msg) {
         match self.tx.try_send(msg) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut dropped) = self.dropped.lock() {
+                    *dropped.entry(id.to_owned()).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -324,25 +333,31 @@ impl ConsoleLog {
             return;
         }
         let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
-        self.offer(Msg::Header {
-            id: id.to_owned(),
-            text: format!(
-                "===== session start {} | {} | {} | {baud} baud =====",
-                timestamp(),
-                clean(label),
-                clean(path)
-            ),
-        });
+        self.offer(
+            id,
+            Msg::Header {
+                id: id.to_owned(),
+                text: format!(
+                    "===== session start {} | {} | {} | {baud} baud =====",
+                    timestamp(),
+                    clean(label),
+                    clean(path)
+                ),
+            },
+        );
     }
     /// Never blocks. Returns immediately even when the writer is saturated.
     pub fn append(&self, id: &str, data: &str) {
         if !self.enabled.load(Ordering::Relaxed) || data.is_empty() || !valid_id(id) {
             return;
         }
-        self.offer(Msg::Data {
-            id: id.to_owned(),
-            data: data.to_owned(),
-        });
+        self.offer(
+            id,
+            Msg::Data {
+                id: id.to_owned(),
+                data: data.to_owned(),
+            },
+        );
     }
     pub fn path(&self, id: &str) -> Result<PathBuf> {
         if !valid_id(id) {
@@ -440,6 +455,7 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
     use std::time::{Duration, Instant};
 
     const ID: &str = "profile-00ff";
@@ -601,6 +617,61 @@ mod tests {
         log.append(ID, "tail\n");
         log.sync();
         assert!(read(&dir, &format!("{ID}.log")).contains("tail"));
+    }
+
+    /// A log with a one-slot queue and no writer thread: the test runs the
+    /// writer by hand, so which chunks are dropped is exact.
+    fn manual(dir: &Path) -> (ConsoleLog, Writer, std::sync::mpsc::Receiver<Msg>) {
+        let (tx, rx) = sync_channel(1);
+        let dropped = Dropped::default();
+        let log = ConsoleLog {
+            dir: dir.to_path_buf(),
+            tx,
+            dropped: dropped.clone(),
+            enabled: AtomicBool::new(true),
+        };
+        let writer = Writer {
+            dir: dir.to_path_buf(),
+            cap: MAX_LOG_BYTES,
+            open: HashMap::new(),
+            dropped,
+            failed: false,
+            notify: Box::new(|_| {}),
+        };
+        (log, writer, rx)
+    }
+
+    #[test]
+    fn a_drop_on_one_device_is_reported_in_that_devices_log_only() {
+        const A: &str = "profile-aa";
+        const B: &str = "profile-bb";
+        let dir = tmp("drops").join("serial-logs");
+        let (log, mut writer, rx) = manual(&dir);
+        // B's chunk takes the only slot; A's chunk finds the queue full and is lost.
+        log.append(B, "b one\n");
+        log.append(A, "a lost\n");
+        writer.handle(rx.try_recv().unwrap());
+        log.append(B, "b two\n");
+        writer.handle(rx.try_recv().unwrap());
+        let b = read(&dir, &format!("{B}.log"));
+        assert!(b.contains("b one") && b.contains("b two"));
+        assert!(!b.contains("dropped"), "A's loss shows in B's log: {b}");
+        // A hears of its own loss with its next chunk.
+        log.append(A, "a two\n");
+        writer.handle(rx.try_recv().unwrap());
+        let a = read(&dir, &format!("{A}.log"));
+        assert!(
+            a.contains("[console log: 1 chunk(s) dropped under load]"),
+            "{a}"
+        );
+        assert!(a.contains("a two"));
+        // And it is reported once.
+        log.append(A, "a three\n");
+        writer.handle(rx.try_recv().unwrap());
+        assert_eq!(
+            read(&dir, &format!("{A}.log")).matches("dropped").count(),
+            1
+        );
     }
 
     #[test]
