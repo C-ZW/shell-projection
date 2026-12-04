@@ -1370,9 +1370,16 @@ fn restore_one(
             "INVALID_REQUEST: {path} has the name of an internal staging file, whose changes are not recorded, so a restore could not be undone"
         ));
     }
-    if let Some(root) = &target.root {
-        check_parents(driver, root, &target.ancestors, path)?;
-    }
+    // Checked first, and again right before each device write of the path
+    // (the staging copy next to it included): hashing, recording and staging
+    // take time, and a directory replaced by a link meanwhile would lead the
+    // write outside the snapshot. The device commands that write do not
+    // re-test the directories themselves.
+    let parents = || match &target.root {
+        Some(root) => check_parents(driver, root, &target.ancestors, path),
+        None => Ok(()),
+    };
+    parents()?;
     let mut now = now_state(driver, path)?;
     if now.exists && now.kind != "file" {
         return Err(format!(
@@ -1415,12 +1422,17 @@ fn restore_one(
                     "CONFLICT: {path} was added after the snapshot; deleting it requires its current sha256 (currentSha256 from history.diff) in expected"
                 ));
             }
+            // The undo copy history stores must be this content.
+            now.hash(driver, path)?;
+            parents()?;
             // The device re-tests the observed state in the removing command.
-            write(
-                driver,
-                W::Remove,
-                json!({"path":path,"directory":false,"expected":now.signature}),
-            )?;
+            hook::with_observed(path, now.sha.clone(), || {
+                write(
+                    driver,
+                    W::Remove,
+                    json!({"path":path,"directory":false,"expected":now.signature}),
+                )
+            })?;
             Ok(done("deleted"))
         }
         State::Present => {
@@ -1428,26 +1440,41 @@ fn restore_one(
                 .sha
                 .as_deref()
                 .ok_or("history store: version has no content")?;
-            let bytes = history.blob(device, sha)?;
+            let bytes = Arc::new(history.blob(device, sha)?);
             now.hash(driver, path)?;
             if now.exists && now.sha.as_deref() == Some(sha) {
                 // Only the mode may differ. Changing it is recorded (the
                 // content is known), so it can be undone.
-                let want = target.mode.as_deref().and_then(canonical_mode);
-                let changes =
-                    want.is_some() && now.mode.as_deref().and_then(canonical_mode) != want;
-                // The chmod is this restore's only write: refused because
-                // history was detached, nothing changed and the restore failed.
-                let mode_error = match hook::with_known(path, Arc::new(bytes), || {
-                    fix_mode(driver, path, target.mode.as_deref(), true)
-                }) {
-                    Err(error) if error == DETACHED => return Err(error),
-                    result => result.err(),
+                let Some(want) = target
+                    .mode
+                    .as_deref()
+                    .and_then(canonical_mode)
+                    .filter(|want| {
+                        now.mode.as_deref().and_then(canonical_mode).as_ref() != Some(want)
+                    })
+                else {
+                    return Ok(done("unchanged"));
                 };
-                return Ok(Restored {
-                    mode_error,
-                    ..done(if changes { "restored" } else { "unchanged" })
-                });
+                parents()?;
+                // The chmod is bound to the file whose content was verified:
+                // the signature observed with it, re-tested by the device in
+                // the command that changes the mode. A file that replaced it
+                // since is refused instead of getting the mode, and the
+                // recorded before and after content stays true.
+                let chmod = json!({"path":path,"mode":want,"signature":now.signature});
+                return match hook::with_known(path, bytes.clone(), || {
+                    write(driver, W::Chmod, chmod)
+                }) {
+                    Ok(_) => Ok(done("restored")),
+                    // The chmod is this restore's only write: refused because
+                    // history was detached or the file changed, nothing
+                    // changed and the restore failed.
+                    Err(error) if error == DETACHED || error.starts_with("CONFLICT") => Err(error),
+                    Err(error) => Ok(Restored {
+                        mode_error: Some(error),
+                        ..done("restored")
+                    }),
+                };
             }
             let new_text = text(&bytes).filter(|t| t.len() <= MAX_FILE);
             // Saving needs the current content to be editable text.
@@ -1458,27 +1485,44 @@ fn restore_one(
                     None => download(driver, path, &now, MAX_FILE as u64)?
                         .is_some_and(|b| text(&b).is_some() && Some(sha256(&b)) == now.sha),
                 };
-            let mut stage_mode_error = None;
-            match (new_text, now.exists) {
-                (Some(content), false) => {
-                    write(driver, W::Create, json!({"path":path,"content":content}))?;
+            let replace = || -> Result<Option<String>> {
+                match (new_text, now.exists) {
+                    (Some(content), false) => {
+                        parents()?;
+                        write(driver, W::Create, json!({"path":path,"content":content}))?;
+                    }
+                    (Some(content), true) if current_text => {
+                        let version = now.sha.clone().ok_or("current version unavailable")?;
+                        parents()?;
+                        write(
+                            driver,
+                            W::Save,
+                            json!({"path":path,"content":content,"version":version}),
+                        )?;
+                    }
+                    _ => {
+                        return install_bytes(
+                            driver,
+                            path,
+                            bytes.clone(),
+                            &now,
+                            target.mode.as_deref(),
+                            &parents,
+                        );
+                    }
                 }
-                (Some(content), true) if current_text => {
-                    let version = now.sha.clone().ok_or("current version unavailable")?;
-                    write(
-                        driver,
-                        W::Save,
-                        json!({"path":path,"content":content,"version":version}),
-                    )?;
-                }
-                _ => {
-                    stage_mode_error =
-                        install_bytes(driver, path, Arc::new(bytes), &now, target.mode.as_deref())?
-                }
-            }
+                Ok(None)
+            };
+            // Overwriting: the undo copy history stores must be the content
+            // observed here.
+            let stage_mode_error = if now.exists {
+                hook::with_observed(path, now.sha.clone(), replace)?
+            } else {
+                replace()?
+            };
             // A recorded mode is applied (and checked) here; without one, the
             // previous mode was to be kept by the staged copy.
-            let mode_error = match fix_mode(driver, path, target.mode.as_deref(), false) {
+            let mode_error = match fix_mode(driver, path, target.mode.as_deref(), &parents) {
                 Err(error) => Some(error),
                 Ok(()) if target.mode.as_deref().and_then(canonical_mode).is_none() => {
                     stage_mode_error
@@ -1496,11 +1540,15 @@ fn restore_one(
 /// in `canonical_mode` form: older records of the `ls` fallback stored mode
 /// 000 as `0`.
 ///
-/// `recorded`: the chmod is the restore's own recorded change (mode-only
-/// restore), so it is refused once history is detached. Otherwise it follows
-/// a recorded content write (whose before version already covers the mode) or
-/// touches an unrecorded staging copy.
-fn fix_mode(driver: &Driver, path: &str, mode: Option<&str>, recorded: bool) -> Result<()> {
+/// The chmod follows a recorded content write (whose before version already
+/// covers the mode) or touches an unrecorded staging copy. `before` runs
+/// right before it (the parent check of a snapshot restore).
+fn fix_mode(
+    driver: &Driver,
+    path: &str,
+    mode: Option<&str>,
+    before: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let Some(want) = mode.and_then(canonical_mode) else {
         return Ok(());
     };
@@ -1508,24 +1556,25 @@ fn fix_mode(driver: &Driver, path: &str, mode: Option<&str>, recorded: bool) -> 
     if stat["mode"].as_str().and_then(canonical_mode).as_deref() == Some(want.as_str()) {
         return Ok(());
     }
-    let chmod = json!({"path":path,"mode":want,"signature":stat["signature"]});
-    if recorded {
-        write(driver, W::Chmod, chmod)?;
-    } else {
-        driver.write.invoke(W::Chmod, chmod)?;
-    }
+    before()?;
+    driver.write.invoke(
+        W::Chmod,
+        json!({"path":path,"mode":want,"signature":stat["signature"]}),
+    )?;
     Ok(())
 }
 /// Binary or non-text replacement through the transfer primitives: stage next
 /// to the destination, install against the observed signature, verify sha256.
 /// A failed mode fix on the staged copy does not stop the install (the copy
-/// is private, 0600); it is returned so the caller can report it.
+/// is private, 0600); it is returned so the caller can report it. `parents`
+/// runs right before the staged copy is created and before the install.
 fn install_bytes(
     driver: &Driver,
     path: &str,
     bytes: Arc<Vec<u8>>,
     now: &Now,
     mode: Option<&str>,
+    parents: &dyn Fn() -> Result<()>,
 ) -> Result<Option<String>> {
     let info = driver.read.invoke(R::Info, Value::Null)?.json()?;
     let caps = driver.capabilities(&info);
@@ -1539,6 +1588,7 @@ fn install_bytes(
             uuid::Uuid::new_v4().simple()
         ),
     );
+    parents()?;
     driver
         .write
         .invoke(W::Create, json!({"path":stage,"content":""}))?;
@@ -1550,7 +1600,7 @@ fn install_bytes(
             )?;
         }
         let mode = mode.or(now.mode.as_deref()).and_then(canonical_mode);
-        let mode_error = fix_mode(driver, &stage, mode.as_deref(), false).err();
+        let mode_error = fix_mode(driver, &stage, mode.as_deref(), &|| Ok(())).err();
         let mut install = json!({"from":stage,"to":path,"expected":Value::Null});
         if now.exists {
             install["expected"] = now.signature.clone();
@@ -1561,6 +1611,7 @@ fn install_bytes(
                 install["expectedSha256"] = json!(sha);
             }
         }
+        parents()?;
         hook::with_known(path, bytes.clone(), || write(driver, W::Install, install))?;
         Ok(mode_error)
     })();

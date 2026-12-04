@@ -2694,3 +2694,264 @@ fn directory_transfers_record_nothing_inside_the_staging_directory() {
         assert!(staged.is_empty(), "{tools:?}: {files}");
     }
 }
+
+/// The start of the `files.stat` command for `path`, the same with every stat
+/// strategy (native `stat` and the `ls` fallback).
+fn stat_command(path: &Path) -> String {
+    format!(
+        "if [ ! -e {0} ] && [ ! -L {0} ]; then printf absent",
+        quote(path.to_str().unwrap())
+    )
+}
+/// Replace the directory `dir` by a symbolic link to `outside`, keeping the
+/// directory itself at `moved`.
+fn swap_for_link(dir: &Path, moved: &Path, outside: &Path) {
+    fs::rename(dir, moved).unwrap();
+    std::os::unix::fs::symlink(outside, dir).unwrap();
+}
+
+/// The directories above a snapshot path are checked again right before
+/// every device write of that path (the staging copy next to it included),
+/// not only before the restore hashes, records and stages it: a directory
+/// replaced by a symbolic link in between does not lead the restore outside
+/// the snapshot, whether it creates, saves or installs the path.
+#[test]
+fn snapshot_restore_rechecks_parents_right_before_writing() {
+    for tools in PROFILES {
+        for kind in ["created", "saved", "installed"] {
+            let f = fixture(HistoryConfig::default());
+            let d = profiled(&f, tools, "local", &[]);
+            let cfg = f.root.join("cfg");
+            let sub = cfg.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let file = sub.join("file");
+            let captured: Vec<u8> = if kind == "installed" {
+                vec![0, 1, 2, 3]
+            } else {
+                b"captured\n".to_vec()
+            };
+            fs::write(&file, &captured).unwrap();
+            let snapshot = snapshot_of(&f, &d.driver, &cfg);
+            assert_eq!(snapshot["files"], 1, "{tools:?}: {snapshot}");
+            let outside = f.root.join("outside");
+            fs::create_dir(&outside).unwrap();
+            if kind == "created" {
+                fs::remove_file(&file).unwrap();
+            } else {
+                fs::write(&file, "changed\n").unwrap();
+                fs::write(outside.join("file"), "outside\n").unwrap();
+            }
+            // After the first check of the parents, when the restore first
+            // looks at the path itself.
+            let stat = stat_command(&file);
+            let (dir, moved, target) = (sub.clone(), cfg.join("moved"), outside.clone());
+            let mut swapped = false;
+            *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+                if !swapped && command.contains(&stat) {
+                    swapped = true;
+                    swap_for_link(&dir, &moved, &target);
+                }
+            }));
+            let results = restore(&f, &d.driver, json!({"snapshot":snapshot["id"]}));
+            *d.hook.lock().unwrap() = None;
+            assert_eq!(
+                results[0]["error"]["code"], "CONFLICT",
+                "{tools:?} {kind}: {results:?}"
+            );
+            if kind == "created" {
+                assert!(!outside.join("file").exists(), "{tools:?} {kind}");
+            } else {
+                assert_eq!(
+                    fs::read_to_string(outside.join("file")).unwrap(),
+                    "outside\n",
+                    "{tools:?} {kind}"
+                );
+            }
+            assert!(no_staging_left(&outside), "{tools:?} {kind}");
+        }
+    }
+}
+
+/// The same check inside the mutating command itself: a directory replaced
+/// by a symbolic link at the very last moment, right before the device runs
+/// the command that creates the path. Closing this needs the ancestor test in
+/// the device commands of `files.create`, `files.write`, `files.install`,
+/// `files.append`, `files.chmod` and `files.remove` (`file_ops.rs`,
+/// `target.rs`); until then the check runs in the command before.
+#[test]
+#[ignore = "needs ancestor guards in the device commands of file_ops.rs and target.rs"]
+fn snapshot_restore_rechecks_parents_in_the_mutating_command() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let cfg = f.root.join("cfg");
+        let sub = cfg.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("file");
+        fs::write(&file, "captured\n").unwrap();
+        let snapshot = snapshot_of(&f, &d.driver, &cfg);
+        fs::remove_file(&file).unwrap();
+        let outside = f.root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        // `files.create` claims the name with `ln <temp> <path>`.
+        let claim = format!("{} 2>/dev/null", quote(file.to_str().unwrap()));
+        let (dir, moved, target) = (sub.clone(), cfg.join("moved"), outside.clone());
+        let mut swapped = false;
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if !swapped && command.contains("set -C") && command.contains(&claim) {
+                swapped = true;
+                swap_for_link(&dir, &moved, &target);
+            }
+        }));
+        let results = restore(&f, &d.driver, json!({"snapshot":snapshot["id"]}));
+        *d.hook.lock().unwrap() = None;
+        assert_eq!(
+            results[0]["error"]["code"], "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert!(!outside.join("file").exists(), "{tools:?}");
+    }
+}
+
+/// A restore that deletes or overwrites a file stores exactly the content it
+/// observed there first. When history reads something else (the path was
+/// momentarily absent because its directory was moved away, or held another
+/// file), the write is refused, even though the observed file is back by the
+/// time the device re-tests it in the mutating command.
+#[test]
+fn restore_refuses_to_delete_or_overwrite_what_history_did_not_store() {
+    for tools in PROFILES {
+        for case in ["delete, absent", "delete, decoy", "install, absent"] {
+            let f = fixture(HistoryConfig::default());
+            let d = profiled(&f, tools, "local", &[]);
+            let dir = f.root.join("dir");
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("file");
+            let p = path.to_str().unwrap().to_owned();
+            let deleting = case.starts_with("delete");
+            let current = if deleting {
+                d.driver
+                    .write
+                    .invoke(W::Create, json!({"path":p,"content":"v1\n"}))
+                    .unwrap();
+                "v1\n"
+            } else {
+                fs::write(&path, [0u8, 1, 2]).unwrap();
+                d.driver
+                    .write
+                    .invoke(W::Remove, json!({"path":p,"directory":false}))
+                    .unwrap();
+                fs::write(&path, "current\n").unwrap();
+                "current\n"
+            };
+            let version = f.versions(&p)[1].clone();
+            let state = if deleting { "absent" } else { "present" };
+            assert_eq!(version["state"], state, "{tools:?} {case}");
+            let real = f.root.join("real");
+            let decoy = f.root.join("decoy");
+            fs::create_dir(&decoy).unwrap();
+            fs::write(decoy.join("file"), "decoy\n").unwrap();
+            let with_decoy = case.ends_with("decoy");
+            // The restore observes the file (first stat); history's capture
+            // (second stat) sees the path absent or another file; the device
+            // re-test (third stat) sees the observed file again.
+            let stat = stat_command(&path);
+            let (d1, r1, k1) = (dir.clone(), real.clone(), decoy.clone());
+            let mut seen = 0;
+            *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+                if !command.contains(&stat) {
+                    return;
+                }
+                seen += 1;
+                if seen == 2 {
+                    fs::rename(&d1, &r1).unwrap();
+                    if with_decoy {
+                        fs::rename(&k1, &d1).unwrap();
+                    }
+                } else if seen == 3 {
+                    if with_decoy {
+                        fs::rename(&d1, &k1).unwrap();
+                    }
+                    fs::rename(&r1, &d1).unwrap();
+                }
+            }));
+            let results = restore(&f, &d.driver, json!({"version":version["id"]}));
+            *d.hook.lock().unwrap() = None;
+            // Put the directory back if the restore stopped before the re-test.
+            if real.exists() {
+                if with_decoy {
+                    fs::rename(&dir, &decoy).unwrap();
+                }
+                fs::rename(&real, &dir).unwrap();
+            }
+            assert_eq!(
+                results[0]["outcome"], "failed",
+                "{tools:?} {case}: {results:?}"
+            );
+            assert_eq!(
+                results[0]["error"]["code"], "CONFLICT",
+                "{tools:?} {case}: {results:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                current,
+                "{tools:?} {case}"
+            );
+        }
+    }
+}
+
+/// A mode-only restore changes the mode of the file whose content it
+/// verified, and nothing else: a file that replaced it after the check (a
+/// rotated 0600 file, say) keeps its mode, and no completed change is
+/// recorded for it.
+#[test]
+fn mode_only_restore_changes_only_the_file_it_verified() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("token");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":path,"directory":false}))
+            .unwrap();
+        let public = f.versions(&path)[1].clone();
+        assert_eq!(public["mode"], "644");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let rotated = f.path("token.new");
+        fs::write(&rotated, "rotated secret\n").unwrap();
+        fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600)).unwrap();
+        let completed = |f: &Fixture| {
+            f.versions(&path)
+                .iter()
+                .filter(|v| v["outcome"] == "completed")
+                .count()
+        };
+        let before = completed(&f);
+        // Replaced after the restore verified the content (its first stat).
+        let stat = stat_command(Path::new(&path));
+        let (from, to) = (rotated.clone(), path.clone());
+        let mut seen = 0;
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains(&stat) {
+                seen += 1;
+                if seen == 2 {
+                    fs::rename(&from, &to).unwrap();
+                }
+            }
+        }));
+        let results = restore(&f, &d.driver, json!({"version":public["id"]}));
+        *d.hook.lock().unwrap() = None;
+        assert_eq!(results[0]["outcome"], "failed", "{tools:?}: {results:?}");
+        assert_eq!(
+            results[0]["error"]["code"], "CONFLICT",
+            "{tools:?}: {results:?}"
+        );
+        assert_eq!(mode(&path), 0o600, "{tools:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "rotated secret\n");
+        assert_eq!(completed(&f), before, "{tools:?}");
+    }
+}
