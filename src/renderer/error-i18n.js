@@ -85,6 +85,10 @@ const errorI18nExact = new Map([
   ['複製成功，但來源已變更；未完成剪下', 'Copying succeeded, but the source has changed. The move was not completed.'],
   ['複製成功，但來源內容已變更；保留來源', 'Copying succeeded, but the source contents have changed. The source was preserved.'],
   ['傳輸驗證失敗，來源保留', 'Transfer verification failed. The source was preserved.'],
+  ['目的項目可能就是裝置上的來源本身；保留來源', 'The destination item may be the source itself on the device. The source was kept.'],
+  ['複製成功，但複本權限未完全套用；保留來源', 'Copying succeeded, but the copy did not get all of its permissions. The source was kept.'],
+  ['無法讀取檔案以確認內容未變更；未儲存', 'The file could not be read to confirm that it is unchanged. Nothing was saved.'],
+  ['裝置無法限制暫存複本的大小（缺少 head -c、dd 與 ulimit -f）；未儲存', 'The device cannot limit the size of its temporary copy (it has no head -c, dd or ulimit -f). Nothing was saved.'],
   ['目的項目已存在', 'The destination already exists.'],
   ['目的路徑已存在', 'The destination path already exists.'],
   ['目的項目已存在；資料夾請選擇重新命名或略過', 'The destination already exists. For folders, choose Rename or Skip.'],
@@ -254,6 +258,10 @@ const errorI18nFallback = {
 };
 const errorI18nPatterns = [
   [/^無法傳輸符號連結或特殊檔案：([\s\S]+)$/, (_, path) => `Symbolic links and special files cannot be transferred: ${path}`],
+  // Transfer job warnings.
+  [/^未保留 setuid（複本擁有者與來源不同）：([\s\S]+)$/, (_, path) => `setuid was not kept (the copy's owner differs from the source's): ${path}`],
+  [/^未保留 setgid（複本群組與來源不同）：([\s\S]+)$/, (_, path) => `setgid was not kept (the copy's group differs from the source's): ${path}`],
+  [/^複本權限未完全套用（預期 ([0-7]{3,4})，實際 ([0-7]{3,4}|\?)）：([\s\S]+)$/, (_, expected, actual, path) => `The copy did not get all of its permissions (expected ${expected}, got ${actual}): ${path}`],
   [/^Serial 連接埠正由另一個 Shell Projection 程序使用（PID (\d+)）$/, (_, pid) => `The serial port is in use by another Shell Projection process (PID ${pid}).`],
   [/^Target 暫存目錄無法寫入（空間不足？）：([\s\S]+)（可用 (\d+) KiB）；已清除本次暫存檔，連線仍可使用$/, (_, dir, kib) => `Cannot write to the device staging folder (out of space?): ${dir} (${kib} KiB free). The staged files were removed; the connection is still usable.`],
   [/^Target 暫存目錄無法寫入（空間不足？）：([\s\S]+)（可用空間未知）；已清除本次暫存檔，連線仍可使用$/, (_, dir) => `Cannot write to the device staging folder (out of space?): ${dir} (free space unknown). The staged files were removed; the connection is still usable.`],
@@ -292,6 +300,7 @@ const errorI18nEnglishPrefixes = [
   'Transfer cleanup failed.', 'Invalid input for ', 'Invalid numeric value for ',
   'The device lacks the required tool ', 'The device has no grep; content search runs on the PC',
   'Cannot write to the device staging folder', 'The serial lock folder is not private:', 'History: ',
+  'setuid was not kept', 'setgid was not kept', 'The copy did not get all of its permissions',
 ];
 function localizeError(message, code) {
   const original = String(message ?? '');
@@ -310,6 +319,8 @@ function localizeError(message, code) {
     if (parts) return `${translate(parts[1])}\nLocal copy preserved: ${parts[2]}`;
     parts = /^([\s\S]+)；暫存項目未能清除：([\s\S]+)$/.exec(text);
     if (parts) return `${translate(parts[1])}\nTemporary items could not be removed: ${parts[2]}`;
+    parts = /^([\s\S]+)；來源仍在暫用名稱：([\s\S]+)$/.exec(text);
+    if (parts) return `${translate(parts[1])}\nThe source is still under a temporary name: ${parts[2]}`;
     parts = /^此裝置不支援 ([a-z][a-z0-9_.-]*)。([\s\S]*)$/.exec(text);
     if (parts) return `This device does not support ${parts[1]}.${parts[2] ? ` ${translate(parts[2])}` : ''}`;
     if (!/[\u3400-\u9fff]/u.test(text) || errorI18nEnglishPrefixes.some(english => text.startsWith(english))) return text;

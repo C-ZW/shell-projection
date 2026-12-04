@@ -84,6 +84,16 @@ assert.equal(fallback, `The underlying data has changed. Read it again and resol
 assert.equal(translate(fallback, 'CONFLICT'), fallback);
 assert.equal(translate('Permission denied (os error 13)'), 'Permission denied (os error 13)');
 assert.equal(translate('UNSUPPORTED_OPERATION: Wrong read/write source'), 'UNSUPPORTED_OPERATION: Wrong read/write source');
+// Transfers and saves (crates/core file_jobs.rs, target.rs), and transfer job warnings.
+assert.equal(translate('CONFLICT: 目的項目可能就是裝置上的來源本身；保留來源'), 'CONFLICT: The destination item may be the source itself on the device. The source was kept.');
+assert.equal(translate('CONFLICT: 目的項目可能就是裝置上的來源本身；保留來源；來源仍在暫用名稱：/data/.shell-projection-cut-1f'), 'CONFLICT: The destination item may be the source itself on the device. The source was kept.\nThe source is still under a temporary name: /data/.shell-projection-cut-1f');
+assert.equal(translate('CONFLICT: 複製成功，但複本權限未完全套用；保留來源'), 'CONFLICT: Copying succeeded, but the copy did not get all of its permissions. The source was kept.');
+assert.equal(translate('未保留 setuid（複本擁有者與來源不同）：/usr/bin/工具'), "setuid was not kept (the copy's owner differs from the source's): /usr/bin/工具");
+assert.equal(translate('未保留 setgid（複本群組與來源不同）：/srv/a b'), "setgid was not kept (the copy's group differs from the source's): /srv/a b");
+assert.equal(translate('複本權限未完全套用（預期 4755，實際 755）：/mnt/usb/tool'), 'The copy did not get all of its permissions (expected 4755, got 755): /mnt/usb/tool');
+assert.equal(translate(translate('複本權限未完全套用（預期 4755，實際 755）：/mnt/usb/工具')), 'The copy did not get all of its permissions (expected 4755, got 755): /mnt/usb/工具');
+assert.equal(translate('無法讀取檔案以確認內容未變更；未儲存'), 'The file could not be read to confirm that it is unchanged. Nothing was saved.');
+assert.equal(translate('裝置無法限制暫存複本的大小（缺少 head -c、dd 與 ulimit -f）；未儲存'), 'The device cannot limit the size of its temporary copy (it has no head -c, dd or ulimit -f). Nothing was saved.');
 // Errors made by the web server (crates/web): a request from a tab without the lease, pc-list failures, native-only commands.
 assert.equal(translate('此分頁不是目前的控制分頁', 'PAGE_INACTIVE'), 'This tab is not the tab that controls Shell Projection.');
 assert.equal(translate('無法讀取資料夾：No such file or directory (os error 2)', 'OPERATION_FAILED'), 'Could not read the folder: No such file or directory (os error 2)');
