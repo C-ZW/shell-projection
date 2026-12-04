@@ -32,7 +32,7 @@ Tool windows can be dragged, resized, minimized, maximized, and closed. Double-c
 | Cmd/Ctrl + S in a device editor | Save that device's current file |
 | Enter on a file entry | Open the entry |
 
-Native web-app windows use the operating system's window controls and are not managed by F11 or tool-window switching. The existing single-session IPC interface remains available for compatibility; device apps use explicit profile IDs and session generations instead.
+Native web-app windows use the operating system's window controls and are not managed by F11 or tool-window switching. Every device request from the desktop carries its device's profile ID and session generation.
 
 ## Files, search, and transfers
 
