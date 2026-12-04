@@ -80,11 +80,6 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
     Ok(Command::Run(options))
 }
 
-/// The desktop's application data directory (see the module docs).
-pub fn desktop_data_dir() -> Result<PathBuf, String> {
-    shell_projection_core::html_apps::data_directory()
-}
-
 /// Where the service keeps its state.
 pub struct Paths {
     pub data_dir: PathBuf,
@@ -99,10 +94,10 @@ pub fn paths() -> Result<Paths, String> {
     #[cfg(debug_assertions)]
     let data_dir = match &test_root {
         Some(root) => root.join("profile"),
-        None => desktop_data_dir()?,
+        None => shell_projection_core::html_apps::data_directory()?,
     };
     #[cfg(not(debug_assertions))]
-    let data_dir = desktop_data_dir()?;
+    let data_dir = shell_projection_core::html_apps::data_directory()?;
     Ok(Paths {
         data_dir,
         app_dir_override: std::env::var_os("SHELL_PROJECTION_APP_DIR"),
@@ -165,7 +160,7 @@ mod tests {
     #[test]
     fn the_data_directory_is_the_one_core_resolves_for_every_front_end() {
         // Both name the desktop's folder; only SHELL_PROJECTION_APP_DIR differs.
-        let directory = desktop_data_dir().unwrap();
+        let directory = shell_projection_core::html_apps::data_directory().unwrap();
         assert!(directory.ends_with(APP_IDENTIFIER), "{directory:?}");
         if std::env::var_os("SHELL_PROJECTION_APP_DIR").is_none() {
             assert_eq!(

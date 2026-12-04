@@ -267,6 +267,9 @@ fn shell_scripts_may_not_embed_placeholders_however_the_shell_is_reached() {
         ("env", &["-i", "A=1", "bash", "-c", "echo {{text}}"]),
         ("nice", &["-n", "5", "env", "sh", "-c", "echo {{text}}"]),
         ("sh", &["-c", "{{text}}"]),
+        ("timeout", &["-s", "KILL", "5", "sh", "-c", "echo {{text}}"]),
+        ("nohup", &["sh", "-c", "echo {{text}}"]),
+        ("sudo", &["-u", "root", "sh", "-c", "echo {{text}}"]),
     ] {
         assert!(with(program, args).is_err(), "{program} {args:?}");
     }
@@ -277,6 +280,9 @@ fn shell_scripts_may_not_embed_placeholders_however_the_shell_is_reached() {
         ("env", &["sh", "-c", "echo \"$1\"", "app", "{{text}}"]),
         ("sh", &["./script.sh", "{{text}}"]),
         ("printf", &["%s", "{{text}}"]),
+        ("printf", &["%s %s %s", "sh", "-c", "{{text}}"]),
+        ("grep", &["sh", "-c", "{{text}}"]),
+        ("timeout", &["5", "printf", "sh", "-c", "{{text}}"]),
     ] {
         assert!(with(program, args).is_ok(), "{program} {args:?}");
     }

@@ -29,7 +29,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -131,7 +131,6 @@ pub struct Service {
     pub(crate) custom_apps: Mutex<shell_projection_core::custom_apps::CustomAppStore>,
     /// Commands hold it shared, `custom-save`/`custom-remove` exclusively: a
     /// definition is not replaced or removed while a command of it runs.
-    pub(crate) custom_execution: RwLock<()>,
     pub(crate) custom_dirty: AtomicBool,
     pub(crate) custom_local: Arc<LocalTransport>,
     pub(crate) custom_local_writes: Mutex<()>,
@@ -231,7 +230,6 @@ impl Service {
             custom_apps: Mutex::new(shell_projection_core::custom_apps::CustomAppStore::new(
                 &directory,
             )),
-            custom_execution: RwLock::new(()),
             custom_dirty: AtomicBool::new(false),
             custom_local: Arc::new(LocalTransport::new(silent_events())),
             custom_local_writes: Mutex::new(()),
@@ -416,7 +414,9 @@ impl Service {
         let _ = devices::disconnect_all(self);
         // The sessions (the console log's producers) are closed: write what is
         // queued before the process ends.
-        self.console_log.shutdown(std::time::Duration::from_secs(3));
+        if let Err(error) = self.console_log.shutdown(std::time::Duration::from_secs(3)) {
+            eprintln!("shell-projection: {error}");
+        }
     }
     /// Forget the editing state reported by a renderer that went away (web only).
     pub fn clear_page_state(&self) {

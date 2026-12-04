@@ -115,7 +115,7 @@ The shared backend means these are the same: devices, profiles, trusted host key
 The web server uses the desktop app's data directory, so profiles, trusted host keys, history, apps and settings carry over:
 
 - macOS: `~/Library/Application Support/dev.shell-projection.desktop/`
-- Other systems: `$XDG_DATA_HOME/dev.shell-projection.desktop/`, or `~/.local/share/dev.shell-projection.desktop/` when `XDG_DATA_HOME` is not an absolute path or is not set.
+- Other systems: `$XDG_DATA_HOME/dev.shell-projection.desktop/`, or `~/.local/share/dev.shell-projection.desktop/` when `XDG_DATA_HOME` is not an absolute path or is not set. `HOME` must itself be an absolute path (unset, empty or relative is an error): a relative one would give each launch directory its own data directory and lock file.
 
 The desktop app, the web server and the MCP server resolve this directory the same way (the MCP server's history and HTML-app catalog live in it), so they agree on every platform.
 
