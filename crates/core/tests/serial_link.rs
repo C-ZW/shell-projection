@@ -45,6 +45,15 @@ const SETPGID: &[u8] = b"child setpgid (";
 /// An injected noise line (a kernel message and a terminal query).
 const NOISE: &[u8] = b"\r\n[  42.123456] usb 1-1: noise line between frames\r\n\x1b[6n";
 
+/// Positions inside and after a checksum of uploaded content (see
+/// `Faults::hit_number`): `(a, NUMBER)` is the number, `(a, NUMBER + 1)`
+/// the byte after it, and so on.
+const NUMBER: u64 = 1 << 40;
+/// The most digits such a checksum has (`cksum` prints a 32-bit value).
+const NUMBER_DIGITS: u64 = 10;
+/// What precedes the checksum the host compares with an upload's.
+const NUMBER_AFTER: &[u8] = b"[ $1 = ";
+
 /// Where a byte sits, for the fault plan. A fault decision depends on the
 /// seed, the stream, the position `(a, b)` in it and the kind of fault, and
 /// on nothing else (see `Faults::draw`): no generator state is consumed, so
@@ -52,6 +61,14 @@ const NOISE: &[u8] = b"\r\n[  42.123456] usb 1-1: noise line between frames\r\n\
 /// counted on the bytes before any fault, in units that stay the same
 /// whenever the target sends the same frames and the host the same lines,
 /// however the rest of the traffic is timed.
+///
+/// One value in those frames and lines is not the same in every run: the
+/// checksum of an uploaded piece of script, which contains the transport's
+/// random session id. The target reports it in `A` and `F` frames (the last
+/// field) and the host compares it in a line (after `NUMBER_AFTER`). It has
+/// 10 digits in most runs and fewer in some, so it is one position,
+/// `NUMBER`, and the bytes after it count from there (see
+/// `Faults::hit_number`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stream {
     /// Host bytes other than pings: (line number, offset in the line). A
@@ -228,6 +245,23 @@ impl Faults {
     fn hit(&self, stream: Stream, a: u64, b: u64, kind: Kind, ppm: &AtomicU32) -> bool {
         let p = ppm.load(Ordering::Relaxed);
         p > 0 && self.draw(stream, a, b, kind) % 1_000_000 < p as u64
+    }
+    /// A checksum whose length differs between runs (see `Stream`), at
+    /// `(stream, a, NUMBER)`: whether `kind` hits it, and which of its `len`
+    /// digits. One decision for the whole number, at the rate of its longest
+    /// form (`NUMBER_DIGITS` bytes), so that it is hit in the same runs
+    /// whatever its length, and at least as often as byte by byte.
+    fn hit_number(
+        &self,
+        stream: Stream,
+        a: u64,
+        len: usize,
+        kind: Kind,
+        ppm: &AtomicU32,
+    ) -> Option<usize> {
+        let p = ppm.load(Ordering::Relaxed) as u64 * NUMBER_DIGITS;
+        (len > 0 && p > 0 && self.draw(stream, a, NUMBER, kind) % 1_000_000 < p)
+            .then(|| (self.draw(stream, a, NUMBER + 1, kind) % len as u64) as usize)
     }
     /// `len` characters from `alphabet` for the name `salt`.
     fn name(&self, salt: &[u8], len: usize, alphabet: &[u8]) -> Vec<u8> {
@@ -437,6 +471,37 @@ fn rig_recent_bytes_match_patterns() {
     ));
 }
 
+/// Another digit than `digit`, picked by `draw`: a corrupted checksum digit
+/// is still a digit, so the checksum is wrong in the same way whichever
+/// digit was hit.
+fn other_digit(digit: u8, draw: u64) -> u8 {
+    b'0' + ((digit - b'0') as u64 + 1 + draw % 9) as u8 % 10
+}
+
+#[test]
+fn rig_checksum_faults_do_not_depend_on_its_length() {
+    for digit in b'0'..=b'9' {
+        for draw in 0..9 {
+            let v = other_digit(digit, draw);
+            assert!(v.is_ascii_digit() && v != digit);
+        }
+    }
+    let f = Faults::with_seed(1, true);
+    f.rx_drop.store(50_000, Ordering::Relaxed);
+    let mut hits = 0;
+    for frame in 0..200 {
+        let ten = f.hit_number(Stream::Frame, frame, 10, Kind::Drop, &f.rx_drop);
+        for len in 1..10 {
+            let short = f.hit_number(Stream::Frame, frame, len, Kind::Drop, &f.rx_drop);
+            assert_eq!(ten.is_some(), short.is_some());
+            assert!(short.is_none_or(|i| i < len));
+        }
+        hits += usize::from(ten.is_some());
+    }
+    // 10 digits at 5 % each: about half the numbers.
+    assert!((60..140).contains(&hits), "{hits}");
+}
+
 /// The transport's session id in what the host writes (see `Faults::pinned`).
 #[derive(Default)]
 struct SessionId {
@@ -504,11 +569,22 @@ struct TestLink {
     /// `Faults::pinned`).
     rx_recent: u128,
     rx_id_left: u8,
+    /// Kind byte of the current frame, and the digits after a field
+    /// separator in an `A` or `F` frame, held until the next byte shows
+    /// whether they are its checksum (see `Stream`).
+    rx_kind: u8,
+    rx_digits: Vec<(u8, (Stream, u64, u64), bool)>,
+    rx_digits_since: Option<Instant>,
     /// Position of the next host byte: lines completed, offset in the
     /// current line, pings typed.
     tx_lines: u64,
     tx_off: u64,
     pings: u64,
+    /// The last 16 host bytes, and the digits of a checksum the host
+    /// compares (after `NUMBER_AFTER`), held until it ends.
+    tx_recent: u128,
+    tx_number: Vec<u8>,
+    tx_number_since: Option<Instant>,
     sid: SessionId,
     rawlog: Arc<Mutex<RawLog>>,
 }
@@ -565,6 +641,15 @@ impl TestLink {
         let f = self.faults.clone();
         let mut out = Vec::with_capacity(bytes.len());
         for (&byte, &in_id) in bytes.iter().zip(in_id) {
+            // A checksum the host compares: held until it ends (see `Stream`).
+            let starts = recent_ends_with(self.tx_recent, NUMBER_AFTER);
+            self.tx_recent = self.tx_recent << 8 | byte as u128;
+            if byte.is_ascii_digit() && (starts || !self.tx_number.is_empty()) {
+                self.tx_number.push(byte);
+                self.tx_number_since.get_or_insert_with(Instant::now);
+                continue;
+            }
+            out.extend(self.tx_number_end());
             let at = (Stream::Line, self.tx_lines, self.tx_off);
             self.tx_off += 1;
             if byte == b'\r' {
@@ -575,6 +660,43 @@ impl TestLink {
                 out.push(b);
             }
         }
+        out
+    }
+    /// The held checksum the host compares, with its faults (see
+    /// `Faults::hit_number`); the bytes after it count from `NUMBER + 1`.
+    fn tx_number_end(&mut self) -> Vec<u8> {
+        if self.tx_number.is_empty() {
+            return Vec::new();
+        }
+        let f = self.faults.clone();
+        let digits = std::mem::take(&mut self.tx_number);
+        self.tx_number_since = None;
+        let (s, a, len) = (Stream::Line, self.tx_lines, digits.len());
+        let at = (s, a, NUMBER);
+        let drop = f.hit_number(s, a, len, Kind::Drop, &f.tx_drop);
+        let corrupt = f.hit_number(s, a, len, Kind::Corrupt, &f.tx_corrupt);
+        let mut out = Vec::with_capacity(len);
+        for (i, &d) in digits.iter().enumerate() {
+            if drop == Some(i) {
+                self.fault(
+                    at,
+                    Kind::Drop,
+                    format!("digit {i} of {len}: {:?}", d as char),
+                );
+                continue;
+            }
+            let mut v = d;
+            if corrupt == Some(i) {
+                v = other_digit(d, f.draw(s, a, NUMBER, Kind::Bit));
+                self.fault(
+                    at,
+                    Kind::Corrupt,
+                    format!("digit {i} of {len}: {:?}->{:?}", d as char, v as char),
+                );
+            }
+            out.push(v);
+        }
+        self.tx_off = NUMBER + 1;
         out
     }
     /// Drop or corrupt one host byte at `at`; None if dropped.
@@ -646,6 +768,10 @@ impl TestLink {
                 (Stream::Chatter, self.rx_frames, self.rx_off)
             };
             let stray_end = byte == US && !self.in_frame;
+            let after_separator = self.rx_recent & 0xff == b':' as u128;
+            if at.0 == Stream::Frame && at.2 == 1 {
+                self.rx_kind = byte;
+            }
             self.rx_off += 1;
             // A session id in a staging path: the 8 bytes after `-serial-`.
             let in_path_id = self.rx_id_left > 0;
@@ -668,84 +794,164 @@ impl TestLink {
                 self.in_frame = false;
                 self.rx_off = 0;
             }
-            let (s, a, b) = at;
-            if self.dropping {
-                if byte == US {
-                    self.dropping = false;
-                }
-                continue;
-            }
-            if self.pending_rs {
-                self.pending_rs = false;
-                let counter = match byte {
-                    b'B' => Some(&f.drop_b),
-                    b'S' => Some(&f.drop_s),
-                    _ => None,
-                };
-                if let Some(c) = counter
-                    && c.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-                        .is_ok()
-                {
-                    self.dropping = true;
-                    continue;
-                }
-                self.backlog.push_back(RS);
-                self.mangle = 1;
-            }
-            if byte == RS
-                && (f.drop_b.load(Ordering::SeqCst) > 0 || f.drop_s.load(Ordering::SeqCst) > 0)
+            // Digits after a separator in an `A` or `F` frame: held until
+            // the next byte shows whether they are its checksum (see
+            // `Stream`).
+            if at.0 == Stream::Frame
+                && matches!(self.rx_kind, b'A' | b'F')
+                && byte.is_ascii_digit()
+                && (after_separator || !self.rx_digits.is_empty())
+                && !self.dropping
+                && !self.pending_rs
             {
-                self.pending_rs = true;
+                self.rx_digits.push((byte, at, in_path_id));
+                self.rx_digits_since.get_or_insert_with(Instant::now);
                 continue;
             }
-            if f.hit(s, a, b, Kind::Noise, &f.rx_noise) {
-                self.fault(at, Kind::Noise, "noise line".into());
+            let mut at = at;
+            if !self.rx_digits.is_empty() {
+                if byte == US && at.0 == Stream::Frame {
+                    self.rx_checksum(at.1);
+                    at.2 = NUMBER + 1;
+                } else {
+                    self.rx_digits_flush();
+                }
+            }
+            self.rx_byte(byte, at, stray_end, in_path_id);
+        }
+    }
+    /// Held digits that were not a checksum, each at its own position.
+    fn rx_digits_flush(&mut self) {
+        self.rx_digits_since = None;
+        for (byte, at, in_path_id) in std::mem::take(&mut self.rx_digits) {
+            self.rx_byte(byte, at, false, in_path_id);
+        }
+    }
+    /// The held digits are the checksum of frame `frame`, with its faults
+    /// (see `Faults::hit_number`).
+    fn rx_checksum(&mut self, frame: u64) {
+        let f = self.faults.clone();
+        let digits: Vec<u8> = std::mem::take(&mut self.rx_digits)
+            .into_iter()
+            .map(|(b, _, _)| b)
+            .collect();
+        self.rx_digits_since = None;
+        let (s, a, len) = (Stream::Frame, frame, digits.len());
+        let at = (s, a, NUMBER);
+        let noise = f.hit_number(s, a, len, Kind::Noise, &f.rx_noise);
+        let drop = f.hit_number(s, a, len, Kind::Drop, &f.rx_drop);
+        let corrupt = f.hit_number(s, a, len, Kind::Corrupt, &f.rx_corrupt);
+        for (i, &d) in digits.iter().enumerate() {
+            if noise == Some(i) {
+                self.fault(
+                    at,
+                    Kind::Noise,
+                    format!("noise line before digit {i} of {len}"),
+                );
                 self.backlog.extend(NOISE);
             }
-            if f.hit(s, a, b, Kind::Drop, &f.rx_drop) {
-                self.fault(at, Kind::Drop, format!("{:?}", byte as char));
-                if stray_end {
-                    f.leak(self.rx_frames, self.tx_lines);
-                }
+            if drop == Some(i) {
+                self.fault(
+                    at,
+                    Kind::Drop,
+                    format!("digit {i} of {len}: {:?}", d as char),
+                );
                 continue;
             }
-            let mut v = byte;
-            if f.hit(s, a, b, Kind::Corrupt, &f.rx_corrupt) {
-                let bit = f.draw(s, a, b, Kind::Bit);
-                // A session id letter in a frame: in the tag or in a staging
-                // path (see `Faults::pinned`).
-                let in_id = f.pinned
-                    && s == Stream::Frame
-                    && byte.is_ascii_lowercase()
-                    && ((2..10).contains(&b) || in_path_id);
-                v ^= 1
-                    << if in_id {
-                        [5, 7][bit as usize % 2]
-                    } else {
-                        bit % 8
-                    };
+            let mut v = d;
+            if corrupt == Some(i) {
+                v = other_digit(d, f.draw(s, a, NUMBER, Kind::Bit));
                 self.fault(
                     at,
                     Kind::Corrupt,
-                    format!("{:?}->{:?}", byte as char, v as char),
+                    format!("digit {i} of {len}: {:?}->{:?}", d as char, v as char),
                 );
-                if stray_end || v == RS || v == US {
-                    f.leak(self.rx_frames, self.tx_lines);
-                }
             }
             self.backlog.push_back(v);
-            let kind = f.mangle_kind.load(Ordering::SeqCst);
-            if self.mangle == 1
-                && kind != 0
-                && v == kind
-                && f.mangle_count
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+        }
+        self.mangle = 0;
+    }
+    /// One target byte at `at`, after the position bookkeeping: the frame
+    /// drops and damage the test asked for, then the planned faults.
+    fn rx_byte(&mut self, byte: u8, at: (Stream, u64, u64), stray_end: bool, in_path_id: bool) {
+        let f = self.faults.clone();
+        let (s, a, b) = at;
+        if self.dropping {
+            if byte == US {
+                self.dropping = false;
+            }
+            return;
+        }
+        if self.pending_rs {
+            self.pending_rs = false;
+            let counter = match byte {
+                b'B' => Some(&f.drop_b),
+                b'S' => Some(&f.drop_s),
+                _ => None,
+            };
+            if let Some(c) = counter
+                && c.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
                     .is_ok()
             {
-                self.backlog.push_back(0x1b);
+                self.dropping = true;
+                return;
             }
-            self.mangle = u8::from(v == RS);
+            self.backlog.push_back(RS);
+            self.mangle = 1;
         }
+        if byte == RS
+            && (f.drop_b.load(Ordering::SeqCst) > 0 || f.drop_s.load(Ordering::SeqCst) > 0)
+        {
+            self.pending_rs = true;
+            return;
+        }
+        if f.hit(s, a, b, Kind::Noise, &f.rx_noise) {
+            self.fault(at, Kind::Noise, "noise line".into());
+            self.backlog.extend(NOISE);
+        }
+        if f.hit(s, a, b, Kind::Drop, &f.rx_drop) {
+            self.fault(at, Kind::Drop, format!("{:?}", byte as char));
+            if stray_end {
+                f.leak(self.rx_frames, self.tx_lines);
+            }
+            return;
+        }
+        let mut v = byte;
+        if f.hit(s, a, b, Kind::Corrupt, &f.rx_corrupt) {
+            let bit = f.draw(s, a, b, Kind::Bit);
+            // A session id letter in a frame: in the tag or in a staging
+            // path (see `Faults::pinned`).
+            let in_id = f.pinned
+                && s == Stream::Frame
+                && byte.is_ascii_lowercase()
+                && ((2..10).contains(&b) || in_path_id);
+            v ^= 1
+                << if in_id {
+                    [5, 7][bit as usize % 2]
+                } else {
+                    bit % 8
+                };
+            self.fault(
+                at,
+                Kind::Corrupt,
+                format!("{:?}->{:?}", byte as char, v as char),
+            );
+            if stray_end || v == RS || v == US {
+                f.leak(self.rx_frames, self.tx_lines);
+            }
+        }
+        self.backlog.push_back(v);
+        let kind = f.mangle_kind.load(Ordering::SeqCst);
+        if self.mangle == 1
+            && kind != 0
+            && v == kind
+            && f.mangle_count
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+        {
+            self.backlog.push_back(0x1b);
+        }
+        self.mangle = u8::from(v == RS);
     }
     /// Writes to the target at the simulated line rate.
     fn transmit(&mut self, out: &[u8]) -> io::Result<()> {
@@ -778,6 +984,20 @@ impl SerialLink for TestLink {
             let n = self.inner.read(&mut tmp, wait)?;
             self.log("<", &tmp[..n]);
             self.rx_filter(&tmp[..n]);
+            // Held digits whose next byte never came (see `Stream`).
+            if self
+                .rx_digits_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                self.rx_digits_flush();
+            }
+            if self
+                .tx_number_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                let out = self.tx_number_end();
+                self.transmit(&out)?;
+            }
             // A held tail (see `SessionId`) whose write never came.
             if self
                 .sid
@@ -1120,9 +1340,15 @@ fn test_link(master: OwnedFd, faults: Arc<Faults>, rawlog: Arc<Mutex<RawLog>>) -
         header: None,
         rx_recent: 0,
         rx_id_left: 0,
+        rx_kind: 0,
+        rx_digits: Vec::new(),
+        rx_digits_since: None,
         tx_lines: 0,
         tx_off: 0,
         pings: 0,
+        tx_recent: 0,
+        tx_number: Vec::new(),
+        tx_number_since: None,
         sid: SessionId::default(),
         rawlog,
     }
