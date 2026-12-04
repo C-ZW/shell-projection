@@ -80,4 +80,4 @@ projection.subscribe = (topic, listener) => {
 };
 window.projection = Object.freeze(projection);
 
-const deviceOperationNames = { list:'files.list', read:'files.read', stat:'files.stat', search:'files.search', save:'files.write', create:'files.create', chmod:'files.chmod', mkdir:'files.mkdir', rename:'files.rename', remove:'files.remove', download:'files.download', processes:'processes.list', terminate:'processes.terminate', run:'programs.run', 'terminal-open':'terminal.open', 'terminal-write':'terminal.write', 'terminal-resize':'terminal.resize', 'serial-probe':'serial.probe' };
+const deviceOperationNames = { list:'files.list', read:'files.read', stat:'files.stat', save:'files.write', create:'files.create', chmod:'files.chmod', mkdir:'files.mkdir', rename:'files.rename', remove:'files.remove', processes:'processes.list', terminate:'processes.terminate', run:'programs.run', 'terminal-open':'terminal.open', 'terminal-write':'terminal.write', 'terminal-resize':'terminal.resize', 'serial-probe':'serial.probe' };
