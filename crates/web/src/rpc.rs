@@ -68,6 +68,9 @@ pub(crate) fn dispatch(shared: &Shared, conn: ConnId, command: &str, payload: Va
             .map_err(Into::into),
         "finish-exit" => {
             let result = service.finish_exit(&payload);
+            if result.is_ok() {
+                shared.exit.flushed();
+            }
             if shared.exit.pending() {
                 // The web server exits whether or not the page saved.
                 finished_exit = true;

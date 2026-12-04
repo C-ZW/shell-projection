@@ -26,6 +26,8 @@ pub fn scenario_script(root: &Path) -> String {
             include_str!("../../../src-tauri/src/smoke_serial_desktop.js")
         } else if root.join("devices.json").exists() {
             include_str!("../../../src-tauri/src/smoke_devices.js")
+        } else if root.join("web-scenario").exists() {
+            include_str!("../../../src-tauri/src/smoke_web.js")
         } else if root.join("restore-phase").exists() {
             include_str!("../../../src-tauri/src/smoke_restore.js")
         } else {

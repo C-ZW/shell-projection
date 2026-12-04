@@ -81,7 +81,12 @@
       action.addEventListener('click', texts[3]); footer.append(action); form.append(footer);
     }
     overlayNode.append(form);
-    overlayNode.addEventListener('cancel', event => event.preventDefault());
+    // Chrome closes a modal dialog on Escape anyway when its cancel cannot be prevented (no user activation since it
+    // was shown). The tab cannot work until this condition is resolved, so the overlay comes back, in a task of its own
+    // (reopened inside its own close event, Chrome closes it on the next Escape without firing close again).
+    const node = overlayNode, restore = () => setTimeout(() => { if (overlayNode === node && !node.open) node.showModal(); }, 0);
+    node.addEventListener('cancel', event => { event.preventDefault(); if (!event.cancelable) restore(); });
+    node.addEventListener('close', restore);
     document.body.append(overlayNode); overlayNode.showModal();
   }
   function hideOverlay() { if (overlayNode) { if (overlayNode.open) overlayNode.close(); overlayNode.remove(); overlayNode = null; } }

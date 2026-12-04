@@ -1,9 +1,12 @@
 // Two real Linux devices and the native desktop, using an isolated app profile.
-const { execFileSync, spawn } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { printSmokeProgress, keepSmokeProgress, sampleHungApp } = require('./smoke-progress.cjs');
+const { frontendFromArgs, artifactName, buildTauri, buildWeb, launchTauri, launchWeb } = require('./gui-frontend.cjs');
+const frontend = frontendFromArgs();
+const web = frontend === 'web';
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // WebKit moves the page of a hidden or fully covered window into a background-priority process
@@ -17,7 +20,7 @@ function explainHiddenWindow(root) {
   console.error('--- Its page then runs at background priority; with sparse ticks and slow steps above, CPU starvation is the likely cause, not the step itself.');
 }
 (async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'projection-devices-'));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), web ? 'web-devices-' : 'projection-devices-'));
   const containers = [];
   try {
     execFileSync('docker', ['build', '-t', 'shell-projection-ssh-test:local', 'tests/ssh'], { stdio: 'inherit' });
@@ -31,7 +34,8 @@ function explainHiddenWindow(root) {
       }
       if (!fingerprint) throw new Error('Fixture host key missing');
       const port = Number(docker('port', name, '22/tcp').split(':').pop());
-      hosts[`[127.0.0.1]:${port}`] = fingerprint;
+      // The browser run leaves device B untrusted: its first connection goes through the in-page host-key prompt.
+      if (!web || label === 'A') hosts[`[127.0.0.1]:${port}`] = fingerprint;
       profiles.push({ type: 'ssh', host: '127.0.0.1', port, username: 'fixture', auth: 'password', password: 'test-only', fingerprint });
       docker('exec', '-u', 'fixture', name, 'sh', '-c', `printf '${label} original\n' > /home/fixture/Desktop/device.txt`);
     }
@@ -44,28 +48,29 @@ function explainHiddenWindow(root) {
     await fs.writeFile(path.join(serialLogs, 'profile-5e71a1.log'), '=== serial session /dev/test 115200 ===\n[2026-01-01T00:00:00Z] U-Boot smoke console line\n', { mode: 0o600 });
     await fs.writeFile(path.join(serialLogs, 'profile-5e71a1.log.1'), '[2025-12-31T23:59:59Z] rotated smoke line\n', { mode: 0o600 });
     execFileSync(process.execPath, ['scripts/build-frontend.cjs'], { stdio: 'inherit' });
-    execFileSync('cargo', ['build', '--locked', '-p', 'shell-projection'], { stdio: 'inherit' });
-    const code = await new Promise((resolve, reject) => {
-      const child = spawn(path.resolve('target/debug/shell-projection'), [], { env: { ...process.env, SHELL_PROJECTION_SMOKE: root }, stdio: 'inherit' });
-      const timer = setTimeout(() => { sampleHungApp(child.pid, 'device-ui'); child.kill('SIGKILL'); reject(new Error('Device UI test timeout')); }, 150000);
-      child.on('error', error => { clearTimeout(timer); reject(error); });
-      child.on('exit', code => { clearTimeout(timer); resolve(code); });
-    });
+    if (web) buildWeb(); else buildTauri();
+    const timeout = { timeoutMessage: 'Device UI test timeout', onTimeout: pid => sampleHungApp(pid, artifactName(frontend, 'device-ui')) };
+    const code = await (web ? launchWeb(root, timeout) : launchTauri(root, timeout));
     const result = JSON.parse(await fs.readFile(path.join(root, 'result.json'), 'utf8'));
     await fs.mkdir('artifacts', { recursive: true });
-    await fs.writeFile('artifacts/device-smoke.json', JSON.stringify(result, null, 2));
+    await fs.writeFile(path.join('artifacts', artifactName(frontend, 'device-smoke.json')), JSON.stringify(result, null, 2));
     if (code !== 0 || !result.ok) throw new Error(result.error || 'Device test failed');
+    if (web) {
+      // The host key accepted in the page is remembered, exactly as the desktop's native prompt remembers it.
+      const trusted = JSON.parse(await fs.readFile(path.join(root, 'profile', 'connections.json'), 'utf8')).hosts || {};
+      if (trusted[`[127.0.0.1]:${profiles[1].port}`] !== profiles[1].fingerprint) throw new Error('The host key accepted in the page was not remembered');
+    }
     // History is recorded in the isolated profile, not the real application data directory.
     const stored = await fs.readdir(path.join(root, 'profile', 'history'));
     if (!stored.some(name => name.startsWith('profile-'))) throw new Error('Desktop history was not stored in the smoke profile');
     const a = docker('exec', containers[0], 'cat', '/home/fixture/Desktop/device.txt');
     const b = docker('exec', containers[1], 'cat', '/home/fixture/Desktop/device.txt');
     if (a !== 'A edited' || b !== 'B original') throw new Error(`Write isolation failed: ${a} / ${b}`);
-    console.log('Device UI passed:', result.tests.join(', '));
+    console.log(web ? 'Device UI (headless Chrome) passed:' : 'Device UI passed:', result.tests.join(', '));
     execFileSync(process.execPath, ['scripts/test-mcp.cjs'], { stdio: 'inherit', env: { ...process.env, PROJECTION_MCP_FIXTURE: JSON.stringify(profiles) } });
   } catch (error) {
     printSmokeProgress(root);
-    explainHiddenWindow(root);
+    if (!web) explainHiddenWindow(root);
     throw error;
   } finally {
     keepSmokeProgress(root);

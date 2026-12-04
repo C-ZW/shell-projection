@@ -162,6 +162,14 @@ const outcome = async promise => { try { return { ok: true, value: plain(await p
   assert(claims >= 8 && claims <= 10, `claims retried for about 2 s (${claims})`);
   const overlay = oneHook(p.body, 'overlay');
   assert.equal(overlay.dataset.kind, 'in-use'); assert.equal(overlay.open, true);
+  // Chrome closes a modal dialog on Escape when its cancel cannot be prevented (no user activation since it was shown).
+  // The tab cannot work without the claim, so the overlay comes back.
+  const dismiss = node => { node.dispatch('cancel', { cancelable: false }); node.open = false; node.dispatch('close'); };
+  dismiss(overlay); await p.advance(0);
+  assert.equal(overlay.open, true, 'Escape does not dismiss the in-use overlay');
+  dismiss(overlay); await p.advance(0);
+  assert.equal(overlay.open, true, 'nor a second Escape');
+  assert.equal(oneHook(p.body, 'overlay'), overlay);
   assert.equal(ws.requests().length, 0, 'requests wait for the claim');
   oneHook(overlay, 'overlay-action').click();
   assert.deepEqual(ws.sent.at(-1), { type: 'claim' }, 'Retry claims again');
@@ -182,6 +190,8 @@ const outcome = async promise => { try { return { ok: true, value: plain(await p
   p = page({ hash: '' });
   assert.equal(p.sockets.length, 0, 'no token, no socket');
   assert.equal(oneHook(p.body, 'overlay').dataset.kind, 'auth');
+  dismiss(oneHook(p.body, 'overlay')); await p.advance(0);
+  assert.equal(oneHook(p.body, 'overlay').open, true, 'Escape does not dismiss the authorization overlay');
   await assert.rejects(p.api['device-list'](), /Not connected to the server/);
   p.location.hash = '#token=late'; p.fire('hashchange');
   assert.equal(p.sockets.length, 1, 'opening the printed address in the tab connects');
