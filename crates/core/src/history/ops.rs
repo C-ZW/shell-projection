@@ -1356,10 +1356,14 @@ fn restore_one(
                 let want = target.mode.as_deref().and_then(canonical_mode);
                 let changes =
                     want.is_some() && now.mode.as_deref().and_then(canonical_mode) != want;
-                let mode_error = hook::with_known(path, Arc::new(bytes), || {
-                    fix_mode(driver, path, target.mode.as_deref())
-                })
-                .err();
+                // The chmod is this restore's only write: refused because
+                // history was detached, nothing changed and the restore failed.
+                let mode_error = match hook::with_known(path, Arc::new(bytes), || {
+                    fix_mode(driver, path, target.mode.as_deref(), true)
+                }) {
+                    Err(error) if error == DETACHED => return Err(error),
+                    result => result.err(),
+                };
                 return Ok(Restored {
                     mode_error,
                     ..done(if changes { "restored" } else { "unchanged" })
@@ -1394,7 +1398,7 @@ fn restore_one(
             }
             // A recorded mode is applied (and checked) here; without one, the
             // previous mode was to be kept by the staged copy.
-            let mode_error = match fix_mode(driver, path, target.mode.as_deref()) {
+            let mode_error = match fix_mode(driver, path, target.mode.as_deref(), false) {
                 Err(error) => Some(error),
                 Ok(()) if target.mode.as_deref().and_then(canonical_mode).is_none() => {
                     stage_mode_error
@@ -1411,7 +1415,12 @@ fn restore_one(
 /// Apply a recorded mode unless the file already has it. Modes are compared
 /// in `canonical_mode` form: older records of the `ls` fallback stored mode
 /// 000 as `0`.
-fn fix_mode(driver: &Driver, path: &str, mode: Option<&str>) -> Result<()> {
+///
+/// `recorded`: the chmod is the restore's own recorded change (mode-only
+/// restore), so it is refused once history is detached. Otherwise it follows
+/// a recorded content write (whose before version already covers the mode) or
+/// touches an unrecorded staging copy.
+fn fix_mode(driver: &Driver, path: &str, mode: Option<&str>, recorded: bool) -> Result<()> {
     let Some(want) = mode.and_then(canonical_mode) else {
         return Ok(());
     };
@@ -1419,10 +1428,12 @@ fn fix_mode(driver: &Driver, path: &str, mode: Option<&str>) -> Result<()> {
     if stat["mode"].as_str().and_then(canonical_mode).as_deref() == Some(want.as_str()) {
         return Ok(());
     }
-    driver.write.invoke(
-        W::Chmod,
-        json!({"path":path,"mode":want,"signature":stat["signature"]}),
-    )?;
+    let chmod = json!({"path":path,"mode":want,"signature":stat["signature"]});
+    if recorded {
+        write(driver, W::Chmod, chmod)?;
+    } else {
+        driver.write.invoke(W::Chmod, chmod)?;
+    }
     Ok(())
 }
 /// Binary or non-text replacement through the transfer primitives: stage next
@@ -1459,7 +1470,7 @@ fn install_bytes(
             )?;
         }
         let mode = mode.or(now.mode.as_deref()).and_then(canonical_mode);
-        let mode_error = fix_mode(driver, &stage, mode.as_deref()).err();
+        let mode_error = fix_mode(driver, &stage, mode.as_deref(), false).err();
         let mut install = json!({"from":stage,"to":path,"expected":Value::Null});
         if now.exists {
             install["expected"] = now.signature.clone();

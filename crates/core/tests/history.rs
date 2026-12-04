@@ -1965,6 +1965,43 @@ fn restoring_only_the_mode_is_recorded_and_undoable() {
     }
 }
 
+/// A mode-only restore whose recording is detached after the restore began
+/// (here: while it reads the target) does not change the mode unrecorded;
+/// like every other restore write, the chmod is refused.
+#[test]
+fn mode_only_restore_stops_when_recording_is_detached_mid_way() {
+    for tools in PROFILES {
+        let f = fixture(HistoryConfig::default());
+        let d = profiled(&f, tools, "local", &[]);
+        let path = f.path("token");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        d.driver
+            .write
+            .invoke(W::Remove, json!({"path":path,"directory":false}))
+            .unwrap();
+        let public = f.versions(&path)[1].clone();
+        assert_eq!(public["mode"], "644");
+        fs::write(&path, "same\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let count = f.versions(&path).len();
+        let quoted = quote(&path);
+        let weak = Arc::downgrade(&d.driver);
+        *d.hook.lock().unwrap() = Some(Box::new(move |command: &str| {
+            if command.contains(&quoted)
+                && let Some(d) = weak.upgrade()
+            {
+                d.write.set_interceptor(None);
+            }
+        }));
+        let results = restore(&f, &d.driver, json!({"version":public["id"]}));
+        *d.hook.lock().unwrap() = None;
+        assert_eq!(results[0]["outcome"], "failed", "{tools:?}: {results:?}");
+        assert_eq!(mode(&path), 0o600, "{tools:?}");
+        assert_eq!(f.versions(&path).len(), count, "{tools:?}");
+    }
+}
+
 /// Installing over an existing file re-tests `expected` in the same device
 /// command as the move, for files.install and for binary restores (R5).
 #[test]
