@@ -17,6 +17,7 @@ assert.equal(translate('INVALID_REQUEST: 需要有效的絕對路徑'), 'INVALID
 assert.equal(translate('LIMIT_EXCEEDED: 最多同時執行 4 個檔案工作'), 'LIMIT_EXCEEDED: At most 4 file jobs can run at once.');
 assert.equal(translate('LIMIT_EXCEEDED: 單檔上限 64 GiB'), 'LIMIT_EXCEEDED: Each file may be at most 64 GiB.');
 assert.equal(translate('命令失敗 (137)'), 'The command failed (exit status 137).');
+assert.equal(translate('寫入不完整，未建立檔案'), 'The write was incomplete, so the file was not created.');
 assert.equal(translate('Serial 傳輸重試次數已用盡，已關閉連線'), 'Serial transfer retries were exhausted. The connection was closed.');
 assert.equal(translate('Target 缺少 base64、od 或 hexdump，無法啟用 Serial GUI 模式'), 'The device has none of base64, od or hexdump, so serial GUI mode cannot be enabled.');
 assert.equal(translate('Serial 命令逾時，已中斷命令'), 'The serial command timed out and was interrupted.');

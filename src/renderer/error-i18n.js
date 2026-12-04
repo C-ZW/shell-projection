@@ -79,6 +79,7 @@ const errorI18nExact = new Map([
   ['終端機尺寸無效', 'Invalid terminal dimensions.'],
   ['檔案已被其他程序修改。請重新開啟並合併变更後再儲存。', 'Another process changed this file. Reopen it and merge your changes before saving.'],
   ['寫入後驗證不一致，請重新讀取', 'Verification after saving failed. Read the file again.'],
+  ['寫入不完整，未建立檔案', 'The write was incomplete, so the file was not created.'],
   ['來源大小已變更', 'The source file size has changed.'],
   ['來源內容已變更', 'The source contents have changed.'],
   ['複製成功，但來源已變更；未完成剪下', 'Copying succeeded, but the source has changed. The move was not completed.'],

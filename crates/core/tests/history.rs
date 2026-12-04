@@ -830,8 +830,9 @@ impl Transport for Scripted {
         options: ExecOptions,
     ) -> shell_projection_core::Result<CommandOutput> {
         self.log.lock().unwrap().push(command.to_owned());
+        // The command itself, or the step after its re-tested precondition.
         if let Some(prefix) = *self.fail.lock().unwrap()
-            && command.starts_with(prefix)
+            && (command.starts_with(prefix) || command.contains(&format!("exit 1; }}; {prefix}")))
         {
             return Ok(CommandOutput {
                 stdout: vec![],
