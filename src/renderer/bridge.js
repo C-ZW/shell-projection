@@ -33,10 +33,10 @@ async function invokeProjection(command, payload) {
   };
   checkAdmission();
   let terminalKey;
-  if (command === 'device-request' && (payload?.operation === 'terminal.write' || payload?.command === 'terminal-write')) {
+  if (command === 'device-request' && payload?.operation === 'terminal.write') {
     // Capture the destination at admission; never retarget queued input after reconnect.
     payload = {...payload, ...(payload.session ? {session:{...payload.session}} : {})};
-    terminalKey = JSON.stringify(['device', payload.session?.id ?? payload.id, payload.session?.generation ?? payload.generation]);
+    terminalKey = JSON.stringify(['device', payload.session?.id, payload.session?.generation]);
   }
   activeRequests++;
   const execute = async () => {
