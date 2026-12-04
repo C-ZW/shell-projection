@@ -18,7 +18,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     },
     task::Poll,
     time::Duration,
@@ -105,6 +105,15 @@ pub(crate) struct Exit {
     pending: AtomicBool,
     finished: AtomicBool,
     finished_notify: Notify,
+    /// `finish-exit` answered the flush with `true`.
+    flushed: AtomicBool,
+    /// The process exit code (0 unless a UI test report says otherwise).
+    code: AtomicI32,
+    /// End without asking the page to flush (a UI test report without
+    /// `verify_exit_flush`, as the desktop's `smoke_report` exits).
+    skip_flush: AtomicBool,
+    /// A UI test report asked for the flush: exit 1 if it did not finish.
+    require_flush: AtomicBool,
 }
 impl Exit {
     pub(crate) fn request(&self) {
@@ -113,6 +122,24 @@ impl Exit {
     }
     pub(crate) fn pending(&self) -> bool {
         self.pending.load(Ordering::SeqCst)
+    }
+    /// `finish-exit` saved the page's settings (payload `true`).
+    pub(crate) fn flushed(&self) {
+        self.flushed.store(true, Ordering::SeqCst);
+    }
+    /// UI tests: run the exit handshake as SIGINT does, and fail the run if the
+    /// page does not finish it.
+    #[cfg(debug_assertions)]
+    pub(crate) fn end_after_flush(&self) {
+        self.require_flush.store(true, Ordering::SeqCst);
+        self.request();
+    }
+    /// UI tests: exit with `code` without the flush handshake.
+    #[cfg(debug_assertions)]
+    pub(crate) fn end_now(&self, code: i32) {
+        self.code.store(code, Ordering::SeqCst);
+        self.skip_flush.store(true, Ordering::SeqCst);
+        self.request();
     }
     /// The `finish-exit` response has been queued.
     pub(crate) fn finished(&self) {
@@ -260,7 +287,15 @@ impl Server {
         stop_accepting.notify_one();
         let _ = accept.await;
         drop(lock);
-        0
+        let exit = &shared.exit;
+        if exit.require_flush.load(Ordering::SeqCst) && !exit.flushed.load(Ordering::SeqCst) {
+            #[cfg(debug_assertions)]
+            shared
+                .service
+                .test_log("exit: the page did not finish the settings flush");
+            return 1;
+        }
+        exit.code.load(Ordering::SeqCst)
     }
 }
 
@@ -284,7 +319,7 @@ async fn exit_sequence(shared: &Arc<Shared>) {
     let service = &shared.service;
     shared.exit.pending.store(true, Ordering::SeqCst);
     // With a controlling page, let it save its settings first.
-    if service.begin_exit_flush() {
+    if !shared.exit.skip_flush.load(Ordering::SeqCst) && service.begin_exit_flush() {
         let wait = select2(shared.exit.wait_finished(), shared.exit.wait_requests(2));
         let _ = tokio::time::timeout(shared.limits.flush_timeout, wait).await;
     }

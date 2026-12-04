@@ -48,8 +48,25 @@ impl TestServer {
         Self::with(name, Limits::default())
     }
     fn with(name: &str, limits: Limits) -> Self {
+        Self::build(name, limits, false)
+    }
+    /// A server of a UI test run (`SHELL_PROJECTION_SMOKE`), its test root at `root()`.
+    #[cfg(debug_assertions)]
+    fn smoke(name: &str) -> Self {
+        Self::build(name, Limits::default(), true)
+    }
+    #[cfg(debug_assertions)]
+    fn root(&self) -> PathBuf {
+        self.dir.0.join("root")
+    }
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
+    fn build(name: &str, limits: Limits, smoke: bool) -> Self {
         let dir = Directory::new(name);
         let data_dir = dir.0.join("profile");
+        let test_root = smoke.then(|| dir.0.join("root"));
+        if let Some(root) = &test_root {
+            std::fs::create_dir_all(root).unwrap();
+        }
         let runtime = shell_projection_web::runtime().unwrap();
         let server = runtime
             .block_on(Server::bind(ServerConfig {
@@ -57,7 +74,7 @@ impl TestServer {
                 data_dir: data_dir.clone(),
                 app_dir_override: Some(dir.0.join("apps").into()),
                 #[cfg(debug_assertions)]
-                test_root: None,
+                test_root,
                 limits,
             }))
             .unwrap();
@@ -1492,4 +1509,192 @@ fn a_local_session_works_through_the_socket() {
         }
     }
     assert!(changed);
+}
+
+// ------------------------------------------------- UI test routes (debug)
+
+#[cfg(debug_assertions)]
+impl TestServer {
+    fn smoke_post(&self, path: &str, origin: Option<&str>, body: &str) -> HttpReply {
+        let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+        self.http(&format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\n{origin}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.host(),
+            body.len()
+        ))
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn ui_test_routes_exist_only_in_a_test_run() {
+    let server = TestServer::start("smoke-off");
+    for path in ["/__smoke/prelude.js", "/__smoke/scenario.js"] {
+        assert_eq!(server.get(path).status, 404, "{path}");
+    }
+    let origin = server.origin();
+    for path in [
+        "/__smoke/report",
+        "/__smoke/progress",
+        "/__smoke/drop-socket",
+    ] {
+        assert_ne!(
+            server.smoke_post(path, Some(&origin), "{}").status / 100,
+            2,
+            "{path}"
+        );
+    }
+    if shell_projection_web::ui_embedded() {
+        assert!(!server.get("/").text().contains("/__smoke/"));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn ui_test_routes_need_the_host_and_for_posts_the_exact_origin() {
+    let server = TestServer::smoke("smoke-admission");
+    let root = server.root();
+    if shell_projection_web::ui_embedded() {
+        let index = server.get("/");
+        assert_eq!(
+            index
+                .text()
+                .matches(concat!(
+                    r#"<script src="transport-web.js"></script>"#,
+                    r#"<script src="/__smoke/prelude.js"></script>"#,
+                    r#"<script src="bridge.js"></script>"#
+                ))
+                .count(),
+            1
+        );
+        // The UI's own policy is unchanged.
+        assert!(
+            index
+                .header("content-security-policy")
+                .unwrap()
+                .contains("script-src 'self'")
+        );
+    }
+    let prelude = server.get("/__smoke/prelude.js");
+    assert_eq!(prelude.status, 200);
+    assert_eq!(
+        prelude.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert!(prelude.text().contains("__smokeReport"));
+    assert_eq!(server.get("/__smoke/scenario.js").status, 200);
+    let wrong_host = server.http(&format!(
+        "GET /__smoke/prelude.js HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+        server.port
+    ));
+    assert_eq!(wrong_host.status / 100, 4);
+    let wrong_origin = format!("http://localhost:{}", server.port);
+    for origin in [None, Some("null"), Some(wrong_origin.as_str())] {
+        assert_eq!(
+            server.smoke_post("/__smoke/progress", origin, "x").status,
+            403,
+            "{origin:?}"
+        );
+        assert_eq!(
+            server
+                .smoke_post("/__smoke/report", origin, r#"{"ok":true}"#)
+                .status,
+            403,
+            "{origin:?}"
+        );
+    }
+    assert!(!root.join("result.json").exists());
+    let origin = server.origin();
+    assert_eq!(
+        server
+            .smoke_post("/__smoke/progress", Some(&origin), "step one")
+            .status,
+        204
+    );
+    let log = std::fs::read_to_string(root.join("progress.log")).unwrap();
+    assert!(log.contains("step one"), "{log}");
+    assert_eq!(
+        server
+            .smoke_post("/__smoke/progress", Some(&origin), &"y".repeat(17 * 1024))
+            .status,
+        413
+    );
+    assert_eq!(
+        server
+            .smoke_post("/__smoke/report", Some(&origin), "not json")
+            .status,
+        400
+    );
+    assert!(!root.join("result.json").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_report_writes_the_result_and_ends_the_server_with_1() {
+    let mut server = TestServer::smoke("smoke-fail");
+    let origin = server.origin();
+    let reply = server.smoke_post(
+        "/__smoke/report",
+        Some(&origin),
+        r#"{"ok":false,"error":"boom"}"#,
+    );
+    assert_eq!(reply.status, 204);
+    assert_eq!(server.wait_exit(), 1);
+    let result: Value =
+        serde_json::from_slice(&std::fs::read(server.root().join("result.json")).unwrap()).unwrap();
+    assert_eq!(result, json!({"ok":false,"error":"boom"}));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_report_with_the_exit_flush_waits_for_the_page() {
+    let body = r#"{"ok":true,"verify_exit_flush":true}"#;
+    // The page finishes the flush: exit code 0.
+    let mut server = TestServer::smoke("smoke-flush");
+    let mut ws = server.controller();
+    let origin = server.origin();
+    assert_eq!(
+        server
+            .smoke_post("/__smoke/report", Some(&origin), body)
+            .status,
+        204
+    );
+    assert_eq!(ws.recv()["topic"], "flush-settings");
+    assert_eq!(ws.ok(1, "finish-exit", json!(true)), Value::Null);
+    assert_eq!(ws.recv(), json!({"type":"shutdown"}));
+    assert_eq!(server.wait_exit(), 0);
+    // No page finishes it: exit code 1.
+    let mut server = TestServer::smoke("smoke-noflush");
+    let origin = server.origin();
+    assert_eq!(
+        server
+            .smoke_post("/__smoke/report", Some(&origin), body)
+            .status,
+        204
+    );
+    assert_eq!(server.wait_exit(), 1);
+    assert!(server.root().join("result.json").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn drop_socket_cuts_the_controller_without_a_close_frame() {
+    let server = TestServer::smoke("smoke-drop");
+    let origin = server.origin();
+    assert_eq!(
+        server
+            .smoke_post("/__smoke/drop-socket", Some(&origin), "")
+            .status,
+        409
+    );
+    let mut ws = server.controller();
+    assert_eq!(
+        server
+            .smoke_post("/__smoke/drop-socket", Some(&origin), "")
+            .status,
+        204
+    );
+    assert_eq!(ws.closed(), None);
+    // The lease is free again: a new page takes it.
+    let _again = server.controller();
 }

@@ -315,6 +315,19 @@ impl Page {
         }
     }
 
+    /// UI tests: end the controller's socket without a close frame, as a lost
+    /// connection ends (the page sees 1006). False without a controller.
+    #[cfg(debug_assertions)]
+    pub(crate) fn drop_controller(&self) -> bool {
+        match self.controller_outbox() {
+            Some(outbox) => {
+                outbox.stop();
+                true
+            }
+            None => false,
+        }
+    }
+
     fn controller_outbox(&self) -> Option<Arc<Outbox>> {
         let inner = self.lock();
         let id = inner.controller?;

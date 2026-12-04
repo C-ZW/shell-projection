@@ -18,6 +18,8 @@ mod http;
 pub mod page;
 mod rpc;
 pub mod server;
+#[cfg(debug_assertions)]
+mod smoke;
 mod socket;
 pub mod ws;
 

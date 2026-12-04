@@ -29,9 +29,20 @@ pub const NOT_BUILT: &str = "The Shell Projection web UI is not built into this 
 
 pub(crate) async fn serve_connection(shared: Arc<Shared>, stream: TcpStream) {
     let header_timeout = shared.limits.header_timeout;
-    let service = hyper::service::service_fn(move |request| {
+    let service = hyper::service::service_fn(move |request: Request<Incoming>| {
         let shared = shared.clone();
-        async move { Ok::<_, Infallible>(handle(&shared, request)) }
+        async move {
+            #[cfg(debug_assertions)]
+            if crate::smoke::wants(&shared, request.uri().path()) {
+                if let Some(reply) = rejection(&shared, &request) {
+                    return Ok(reply);
+                }
+                let mut reply = crate::smoke::handle(&shared, request).await;
+                secure(&mut reply, &shared.csp, false);
+                return Ok::<_, Infallible>(reply);
+            }
+            Ok::<_, Infallible>(handle(&shared, request))
+        }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -79,12 +90,14 @@ fn secure(response: &mut Reply, csp: &str, framed: bool) {
     );
 }
 
-fn handle(shared: &Arc<Shared>, mut request: Request<Incoming>) -> Reply {
+/// The checks every request passes first: no absolute or authority form, and
+/// the exact `Host`. The reply refusing a request that fails them.
+fn rejection(shared: &Shared, request: &Request<Incoming>) -> Option<Reply> {
     let uri = request.uri();
     if uri.scheme().is_some() || uri.authority().is_some() {
         let mut reply = plain(StatusCode::BAD_REQUEST, "Bad request\n");
         secure(&mut reply, &shared.csp, false);
-        return reply;
+        return Some(reply);
     }
     if shared
         .loopback
@@ -93,6 +106,13 @@ fn handle(shared: &Arc<Shared>, mut request: Request<Incoming>) -> Reply {
     {
         let mut reply = plain(StatusCode::MISDIRECTED_REQUEST, "Misdirected request\n");
         secure(&mut reply, &shared.csp, false);
+        return Some(reply);
+    }
+    None
+}
+
+fn handle(shared: &Arc<Shared>, mut request: Request<Incoming>) -> Reply {
+    if let Some(reply) = rejection(shared, &request) {
         return reply;
     }
     let path = request.uri().path().to_owned();
@@ -104,12 +124,12 @@ fn handle(shared: &Arc<Shared>, mut request: Request<Incoming>) -> Reply {
         secure(&mut reply, HTMLAPP_CSP, true);
         return reply;
     }
-    let mut reply = static_file(&request, &path);
+    let mut reply = static_file(shared, &request, &path);
     secure(&mut reply, &shared.csp, false);
     reply
 }
 
-fn static_file(request: &Request<Incoming>, path: &str) -> Reply {
+fn static_file(shared: &Shared, request: &Request<Incoming>, path: &str) -> Reply {
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed\n");
     }
@@ -119,7 +139,19 @@ fn static_file(request: &Request<Incoming>, path: &str) -> Reply {
     let path = if path == "/" { "/index.html" } else { path };
     match assets::find(path) {
         Some((content_type, bytes)) => {
-            let mut response = Response::new(Full::new(Bytes::from_static(bytes)));
+            // UI test runs load the test prelude from index.html.
+            #[cfg(debug_assertions)]
+            let body = match path {
+                "/index.html" => crate::smoke::index(shared, bytes),
+                _ => None,
+            }
+            .unwrap_or(Bytes::from_static(bytes));
+            #[cfg(not(debug_assertions))]
+            let body = {
+                let _ = shared;
+                Bytes::from_static(bytes)
+            };
+            let mut response = Response::new(Full::new(body));
             response
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
