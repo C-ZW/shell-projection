@@ -1172,15 +1172,33 @@ impl Proto {
         }
     }
 
-    fn wait<R>(
+    /// Sends the idempotent request `text` and waits (`early`, see
+    /// `wait_frame`) for the reply `accept` takes, allowing for `expect`
+    /// reply bytes and `extra` time on the target.
+    fn exchange<R>(
         &mut self,
-        deadline: Instant,
+        text: &str,
+        expect: usize,
+        extra: Duration,
         accept: impl FnMut(&Frame) -> Option<R>,
-    ) -> Result<Option<R>, Fail> {
-        Ok(match self.wait_frame(deadline, false, accept)? {
-            Wait::Got(result) => Some(result),
-            Wait::Timeout | Wait::Broken => None,
-        })
+    ) -> Result<Wait<R>, Fail> {
+        self.send(text)?;
+        let deadline = Instant::now() + self.reply_timeout(text.len(), expect) + extra;
+        self.wait_frame(deadline, true, accept)
+    }
+
+    /// Counts a missed reply against `budget`: a damaged one (retried at
+    /// once) or, with `timeout`, none at all (resync first). Fails once the
+    /// budget is spent.
+    fn missed(&mut self, budget: &mut Budget, timeout: bool) -> Result<(), Fail> {
+        let more = if timeout {
+            self.recover()?;
+            budget.timeout()
+        } else {
+            self.retries += 1;
+            budget.damaged()
+        };
+        if more { Ok(()) } else { Err(self.exhausted()) }
     }
 
     fn drain(&mut self, quiet: Duration) -> Result<(), Fail> {
@@ -1355,21 +1373,10 @@ impl Proto {
         loop {
             let tag = self.tag();
             let text = line(&tag);
-            self.send(&text)?;
-            let deadline = Instant::now() + self.reply_timeout(text.len(), expect) + extra;
-            let more = match self.wait_frame(deadline, true, |f| accept(&tag, f))? {
+            match self.exchange(&text, expect, extra, |f| accept(&tag, f))? {
                 Wait::Got(Ok(result)) => return Ok(result),
-                Wait::Got(Err(())) | Wait::Broken => {
-                    self.retries += 1;
-                    budget.damaged()
-                }
-                Wait::Timeout => {
-                    self.recover()?;
-                    budget.timeout()
-                }
-            };
-            if !more {
-                return Err(self.exhausted());
+                Wait::Got(Err(())) | Wait::Broken => self.missed(&mut budget, false)?,
+                Wait::Timeout => self.missed(&mut budget, true)?,
             }
         }
     }
@@ -1842,14 +1849,12 @@ printf '\036K%s\037' {tag}
             let (size, body) = caps.body(rest, budget.max(64));
             let part = &rest[..size];
             let text = format!("{header}{body}:\r:\r");
-            self.send(&text)?;
             let expect = if caps.tool.is_some() {
                 80
             } else {
                 size * 3 + 80
             };
-            let deadline = Instant::now() + self.reply_timeout(text.len(), expect);
-            let result = self.wait_frame(deadline, true, |f| {
+            let result = self.exchange(&text, expect, Duration::ZERO, |f| {
                 if f.kind != b'A' || f.tag != tag {
                     return None;
                 }
@@ -1870,7 +1875,7 @@ printf '\036K%s\037' {tag}
                     Ack::Bad
                 })
             })?;
-            let more = match result {
+            match result {
                 Wait::Got(Ack::Ok) => {
                     self.up_scale = (self.up_scale + 1).min(8);
                     return Ok(size);
@@ -1880,21 +1885,18 @@ printf '\036K%s\037' {tag}
                     if let Some(fail) = self.check_staging()? {
                         return Err(fail);
                     }
-                    tries.damaged()
+                    if !tries.damaged() {
+                        return Err(self.exhausted());
+                    }
                 }
                 Wait::Got(Ack::Bad) | Wait::Broken => {
-                    self.retries += 1;
                     self.up_scale = (self.up_scale / 2).max(1);
-                    tries.damaged()
+                    self.missed(&mut tries, false)?;
                 }
                 Wait::Timeout => {
                     self.up_scale = (self.up_scale / 2).max(1);
-                    self.recover()?;
-                    tries.timeout()
+                    self.missed(&mut tries, true)?;
                 }
-            };
-            if !more {
-                return Err(self.exhausted());
             }
         }
     }
@@ -1993,11 +1995,9 @@ printf '\036K%s\037' {tag}
                 "\r"
             )
         };
-        self.send(&line)?;
         let expect = count * BLOCK * 4 + 100;
-        let deadline = Instant::now() + self.reply_timeout(line.len(), expect);
         let off = offset.to_string();
-        let got = self.wait_frame(deadline, true, |f| {
+        let got = self.exchange(&line, expect, Duration::ZERO, |f| {
             if f.kind != b'D' || f.tag != tag {
                 return None;
             }
@@ -2198,7 +2198,8 @@ printf '\036K%s\037' {tag}
         for _ in 0..tries {
             let (tag, sent) = self.send_guarded(&inner)?;
             let deadline = Instant::now() + self.reply_timeout(sent, 32);
-            match self.wait(deadline, |f| {
+            // Not `early`: a guarded command is not idempotent.
+            match self.wait_frame(deadline, false, |f| {
                 if f.tag != tag {
                     None
                 } else if f.kind == kind {
@@ -2209,14 +2210,14 @@ printf '\036K%s\037' {tag}
                     None
                 }
             })? {
-                Some(None) => return Ok(()),
-                Some(Some(write_failed)) => {
+                Wait::Got(None) => return Ok(()),
+                Wait::Got(Some(write_failed)) => {
                     self.retries += 1;
                     if write_failed && let Some(fail) = self.check_staging()? {
                         return Err(fail);
                     }
                 }
-                None => self.recover()?,
+                Wait::Timeout | Wait::Broken => self.recover()?,
             }
         }
         Err(self.exhausted())
