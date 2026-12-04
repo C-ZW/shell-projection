@@ -171,15 +171,29 @@ fn add_warning(result: Value, warnings: &[String]) -> Value {
 }
 
 /// One path whose state is recorded around a write.
-struct Pending {
-    before: Option<Version>,
+struct Plan {
+    path: String,
+    before: Capture,
+    /// The after state, when it is known before the write.
     after: Option<Capture>,
+    /// The after state is the content the write returns.
+    after_from_result: bool,
+    /// `before` is inferred from the operation, not observed. An inferred
+    /// "absent" (create, install with `expected: null`, rename destination)
+    /// holds only if the write succeeds.
+    inferred: bool,
 }
-/// One planned path: (path, before capture, after capture known before the
-/// write, after from the result?, before only inferred from the operation?).
-/// An inferred "absent" (create, install with `expected: null`, rename
-/// destination) holds only if the write succeeds.
-type Plan = (String, Capture, Option<Capture>, bool, bool);
+impl Plan {
+    fn new(path: String, before: Capture, after: Option<Capture>) -> Self {
+        Self {
+            path,
+            before,
+            after,
+            after_from_result: false,
+            inferred: false,
+        }
+    }
+}
 /// Close a before version of a write that failed or was not made. An
 /// inferred state was never observed, so it is recorded as not captured:
 /// restoring "absent" there could delete a file that existed.
@@ -274,7 +288,10 @@ impl Recorder {
                     && !staging(&path)
                 {
                     let before = self.capture_for_save(&path, version);
-                    plan.push((path, before, None, true, false));
+                    plan.push(Plan {
+                        after_from_result: true,
+                        ..Plan::new(path, before, None)
+                    });
                 }
             }
             W::Create => {
@@ -282,7 +299,11 @@ impl Recorder {
                     && !staging(&path)
                 {
                     // Create never overwrites, so success implies the path was absent.
-                    plan.push((path, Capture::Absent, None, true, true));
+                    plan.push(Plan {
+                        after_from_result: true,
+                        inferred: true,
+                        ..Plan::new(path, Capture::Absent, None)
+                    });
                 }
             }
             W::Remove => {
@@ -292,7 +313,7 @@ impl Recorder {
                     && let Some(before) = self.capture_path(&path)
                     && !matches!(before, Capture::Absent)
                 {
-                    plan.push((path, before, Some(Capture::Absent), false, false));
+                    plan.push(Plan::new(path, before, Some(Capture::Absent)));
                 }
             }
             W::Rename => {
@@ -301,8 +322,11 @@ impl Recorder {
                     && let Some(before) = self.capture_path(&from)
                     && !matches!(before, Capture::Absent)
                 {
-                    plan.push((from, before.clone(), Some(Capture::Absent), false, false));
-                    plan.push((to, Capture::Absent, Some(before), false, true));
+                    plan.push(Plan::new(from, before.clone(), Some(Capture::Absent)));
+                    plan.push(Plan {
+                        inferred: true,
+                        ..Plan::new(to, Capture::Absent, Some(before))
+                    });
                 }
             }
             W::Install => {
@@ -321,7 +345,10 @@ impl Recorder {
                             size: None,
                             mode: None,
                         });
-                        plan.push((to, before, Some(after), false, inferred));
+                        plan.push(Plan {
+                            inferred,
+                            ..Plan::new(to, before, Some(after))
+                        });
                     }
                 }
             }
@@ -332,7 +359,7 @@ impl Recorder {
                 if let Some(path) = path_of(&input["path"])
                     && let Some(content) = Self::known(&path)
                 {
-                    plan.push((path, content.clone(), Some(content), false, false));
+                    plan.push(Plan::new(path, content.clone(), Some(content)));
                 }
             }
             _ => {}
@@ -345,7 +372,7 @@ impl Recorder {
         // Writes made under `recording` (restores) must stay undoable.
         let strict = cause.is_some();
         if strict {
-            for (path, before, ..) in &plan {
+            for Plan { path, before, .. } in &plan {
                 let reason = match before {
                     Capture::Skipped { reason, .. } => Some(reason.clone()),
                     Capture::Present { size, .. } if *size > self.history.config.max_file_bytes => {
@@ -361,8 +388,9 @@ impl Recorder {
             }
         }
         let change = super::new_id('c');
-        let mut pending = Vec::new();
-        for (path, before, after, ..) in &plan {
+        // The before version recorded for each plan entry (`None`: not recorded).
+        let mut recorded: Vec<Option<Version>> = Vec::new();
+        for Plan { path, before, .. } in &plan {
             if let Capture::Skipped { reason, .. } = before
                 && reason.starts_with(super::CAPTURE_FAILED)
             {
@@ -378,39 +406,33 @@ impl Recorder {
                 before,
                 cause.clone(),
             ) {
-                Ok(version) => pending.push(Pending {
-                    before: Some(version),
-                    after: after.clone(),
-                }),
+                Ok(version) => recorded.push(Some(version)),
                 Err(error) if strict => {
                     let refusal = format!(
                         "history: the current state of {path} could not be stored on the PC ({error}), so this change could not be undone; nothing was written"
                     );
-                    for ((.., inferred), item) in plan.iter().zip(pending.iter_mut()) {
-                        if let Some(before) = item.before.as_mut() {
-                            let _ = failed(&self.history, before, *inferred, &refusal);
+                    for (item, before) in plan.iter().zip(recorded.iter_mut()) {
+                        if let Some(before) = before.as_mut() {
+                            let _ = failed(&self.history, before, item.inferred, &refusal);
                         }
                     }
                     return Err(refusal);
                 }
                 Err(error) => {
                     warnings.push(format!("history: could not record {path}: {error}"));
-                    pending.push(Pending {
-                        before: None,
-                        after: None,
-                    });
+                    recorded.push(None);
                 }
             }
         }
         let result = proceed(input);
-        for ((path, _, _, from_result, inferred), item) in plan.iter().zip(pending.iter_mut()) {
-            let Some(before) = item.before.as_mut() else {
+        for (item, before) in plan.iter().zip(recorded.iter_mut()) {
+            let Some(before) = before.as_mut() else {
                 continue;
             };
             let outcome = match &result {
-                Err(error) => failed(&self.history, before, *inferred, error).map(|_| None),
+                Err(error) => failed(&self.history, before, item.inferred, error).map(|_| None),
                 Ok(value) => {
-                    let after = if *from_result {
+                    let after = if item.after_from_result {
                         // The write already verified and returned the new content.
                         value["content"].as_str().map(Self::from_content)
                     } else {
@@ -426,7 +448,9 @@ impl Recorder {
                         collect(&after);
                     }
                 }
-                Err(error) => warnings.push(format!("history: could not record {path}: {error}")),
+                Err(error) => {
+                    warnings.push(format!("history: could not record {}: {error}", item.path))
+                }
             }
         }
         result.map(|value| add_warning(value, &warnings))
