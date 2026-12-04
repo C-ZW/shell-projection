@@ -198,11 +198,12 @@ DeviceApp.prototype.openWith=async function(entry){
 // A <textarea> turns CRLF and a lone CR into LF, so the editor works on LF text and the file's own style
 // is kept in file.eol: 'crlf' (every break is CRLF) is restored on save, 'lf' needs nothing, 'mixed' (CRLF
 // together with LF, or a lone CR) cannot be kept per line and is saved with LF throughout; the user is told.
-function editorFile(file,fallback='lf'){
+// generation: the session generation that supplied the file; Save asks before writing it under another (device-apps.js).
+function editorFile(file,fallback='lf',generation){
   const raw=file&&file.content;if(typeof raw!=='string')return file;
   const crlf=/\r\n/.test(raw),bare=/\r(?!\n)|(?<!\r)\n/.test(raw),cr=/\r(?!\n)/.test(raw);
   const eol=!crlf&&!bare?fallback:!bare?'crlf':!crlf&&!cr?'lf':'mixed';
-  return {...file,content:raw.replace(/\r\n?/g,'\n'),eol};
+  return {...file,content:raw.replace(/\r\n?/g,'\n'),eol,generation};
 }
 function editorWire(file,text){return file&&file.eol==='crlf'?text.replace(/\n/g,'\r\n'):text;}
 function editorEolNote(file){return file&&file.eol==='mixed'?t("；此檔混用 CRLF 與 LF，儲存時會統一為 LF","; this file mixes CRLF and LF line endings and will be saved with LF throughout"):'';}
@@ -257,7 +258,7 @@ DeviceApp.prototype.openEntry=function(entry,override){
   if(this.documents.has(entry.path)){this.switchDocument(entry.path);return Promise.resolve();}
   return this.task('editor',async(rpc,generation)=>{
     if(entry.type==='unknown'){const info=await rpc('stat',entry.path);if(info.type==='directory'){await this.loadFiles(entry.path);this.open('files');return;}}
-    const file=editorFile(await rpc('read',entry.path));if(generation!==this.entry.generation)return;
+    const file=editorFile(await rpc('read',entry.path),undefined,generation);if(generation!==this.entry.generation)return;
     this.captureDocument();this.documents.set(file.path,editorDocument(file));this.currentDocument=file.path;this.file=file;this.editorText.value=file.content;this.editorText.disabled=false;this.updateEditor();this.tools.get('editor').status.textContent=t("已讀取裝置內容","Device content loaded")+editorEolNote(file);
   });
 };
@@ -280,8 +281,8 @@ DeviceApp.prototype.saveAs=function(){if(this.offlineRefused())return;return thi
   const draft=path!==this.currentDocument&&this.documents.get(path);
   if(draft&&draft.value!==draft.file.content&&!await askDiscardOtherTab(path))return false;
   let result;const existing=await rpc('stat',path);
-  if(existing.exists){if(!await ask(t("覆寫既有檔案？","Overwrite the existing file?"),path,{danger:true,confirm:t("覆寫","Overwrite")}))return false;const original=await rpc('read',path);result=editorFile(await rpc('save',{path,version:original.version,content:editorWire({eol},content)}),eol);}
-  else result=editorFile(await rpc('create',{path,content:editorWire({eol},content)}),eol);
+  if(existing.exists){if(!await ask(t("覆寫既有檔案？","Overwrite the existing file?"),path,{danger:true,confirm:t("覆寫","Overwrite")}))return false;const original=await rpc('read',path);result=editorFile(await rpc('save',{path,version:original.version,content:editorWire({eol},content)}),eol,generation);}
+  else result=editorFile(await rpc('create',{path,content:editorWire({eol},content)}),eol,generation);
   if(generation!==this.entry.generation)return;
   // The backend may resolve the path differently than foreseen here; never replace another tab's draft unasked.
   const other=result.path!==path&&result.path!==this.currentDocument&&this.documents.get(result.path);
@@ -291,7 +292,7 @@ DeviceApp.prototype.saveAs=function(){if(this.offlineRefused())return;return thi
 // Refresh really rereads the current file instead of selecting its existing tab.
 DeviceApp.prototype.reloadEditorFile=function(){return this.offlineRefused()||this.task('editor',async(rpc,generation)=>{
   if(!this.file)return false;const path=this.file.path;if(this.file.content!==this.editorText.value&&!await ask(t("放棄目前檔案的變更？","Discard changes to the current file?"),path,{danger:true,confirm:t("重新讀取","Reload")}))return false;
-  const file=editorFile(await rpc('read',path));if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,editorDocument(file));this.updateEditor();this.tools.get('editor').status.textContent=t("已重新讀取裝置內容","Device content reloaded")+editorEolNote(file);
+  const file=editorFile(await rpc('read',path),undefined,generation);if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,editorDocument(file));this.updateEditor();this.tools.get('editor').status.textContent=t("已重新讀取裝置內容","Device content reloaded")+editorEolNote(file);
 });};
 
 DeviceApp.prototype.updateSelection=function(){for(const row of this.files.children){const selected=this.selection.has(row.dataset.path);row.classList.toggle('selected',selected);row.setAttribute('aria-selected',String(selected));}this.selectionCount.textContent=t("{count} 已選取","{count} selected",{count:this.selection.size});};

@@ -143,6 +143,91 @@ fn discovery_honors_adapter_boundaries_and_missing_driver_capabilities() {
     );
 }
 
+/// Inputs only history restores may give (`parents`: ancestors re-tested in
+/// the writing command; `expectedSha256`: lets files.install take a
+/// metadata-only signature after a PC-side content check) are not part of any
+/// published schema, so a public caller's request carrying them is refused
+/// before it reaches the driver. Published fields, and every descriptor's own
+/// example, pass.
+#[test]
+fn public_inputs_cannot_carry_restore_only_fields() {
+    let sha = "0".repeat(64);
+    let refused = [
+        (
+            "files.write",
+            json!({"path":"/tmp/a","content":"x","version":sha,"parents":[]}),
+            "parents",
+        ),
+        (
+            "files.create",
+            json!({"path":"/tmp/a","content":"x","parents":[{"path":"/tmp","type":"directory"}]}),
+            "parents",
+        ),
+        (
+            "files.chmod",
+            json!({"path":"/tmp/a","mode":"600","signature":"file:x","parents":[]}),
+            "parents",
+        ),
+        (
+            "files.remove",
+            json!({"path":"/tmp/a","directory":false,"parents":[]}),
+            "parents",
+        ),
+        (
+            "files.append",
+            json!({"path":"/tmp/a","offset":0,"data":"","parents":[]}),
+            "parents",
+        ),
+        (
+            "files.install",
+            json!({"from":"/tmp/s","to":"/tmp/a","expected":"file:x","expectedSha256":sha}),
+            "expectedSha256",
+        ),
+        (
+            "files.install",
+            json!({"from":"/tmp/s","to":"/tmp/a","expected":null,"parents":[]}),
+            "parents",
+        ),
+        (
+            "files.stat",
+            json!({"path":"/tmp/a","parents":[]}),
+            "parents",
+        ),
+    ];
+    for (operation, input, field) in refused {
+        let error = catalog::check_public_input(operation, &input).unwrap_err();
+        assert_eq!(
+            error,
+            format!("INVALID_REQUEST: {operation} 不接受欄位 {field}"),
+            "{operation}"
+        );
+        assert_eq!(ApiError::from(error).code, "INVALID_REQUEST");
+    }
+    for (operation, input) in [
+        (
+            "files.remove",
+            json!({"path":"/tmp/a","directory":false,"expected":"file:x"}),
+        ),
+        ("files.stat", json!({"path":"/tmp/a","strong":true})),
+        ("files.stat", json!("/tmp/a")),
+        (
+            "files.search",
+            json!({"root":"/tmp","query":"q","mode":"content","recursive":false,"budget":10}),
+        ),
+        ("terminal.resize", json!({"cols":80,"rows":24})),
+        ("serial.probe", json!(false)),
+    ] {
+        catalog::check_public_input(operation, &input)
+            .unwrap_or_else(|error| panic!("{operation}: {error}"));
+    }
+    for op in catalog::builtins() {
+        for example in &op.examples {
+            catalog::check_public_input(&op.operation, example)
+                .unwrap_or_else(|error| panic!("{} example: {error}", op.operation));
+        }
+    }
+}
+
 /// The catalog states the modes files.chmod accepts: three octal digits, or
 /// four with setuid/setgid/sticky.
 #[test]

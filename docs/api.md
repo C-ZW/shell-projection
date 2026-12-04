@@ -19,7 +19,7 @@ The desktop maps common core error messages to English at the UI boundary (`src/
 }
 ```
 
-Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection, and on a serial connection one shell of it: taking a shell over (`serial.probe`), losing it (reboot, logout) and returning to the console (`serial.probe` with `false`) each issue a new generation, so a reference issued under one login never acts under another (`STALE_SESSION`). Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. A request without `apiVersion` is rejected; there is no unversioned shape.
+Unknown envelope fields and API versions are rejected. `session.id` identifies the endpoint; `generation` identifies one live connection, and on a serial connection one shell of it: taking a shell over (`serial.probe`), losing it (reboot, logout) and returning to the console (`serial.probe` with `false`) each issue a new generation, so a reference issued under one login never acts under another (`STALE_SESSION`). Each window, clipboard entry, search, and transfer retains both. Reconnecting never retargets an old request. `device-terminal` events carry the generation whose shell or console printed them; output printed while a connection is being set up is delivered once it is registered, and output of a new generation can arrive before the `devices-changed` that announces it, so the desktop keeps it until it adopts that generation. A request without `apiVersion` is rejected; there is no unversioned shape.
 
 A session descriptor includes `profile`, `info`, `generation`, and `capabilities`. Capability discovery is based on the implementation's bindings, the strategy resolved for each operation when the target was probed, and connection restrictions. Before the probe (`info` is `null`, as on a serial session waiting for login) only `terminal.*` and `serial.probe` are supported; every other operation is reported unsupported and refused with `UNSUPPORTED_OPERATION`:
 
@@ -91,7 +91,7 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Write | `files.write` | `{path, content, version}` | Verified file with its new version; `CONFLICT` when the content no longer has `version`, re-tested by content in the same device command as the final move (with the device's `sha256sum`; else its `md5sum`; with neither, against a copy the device took before the content was read; never by metadata) |
 | Write | `files.mkdir` | Absolute path | `null` |
 | Write | `files.rename` | `{from, to}` | `null`; destination must not exist |
-| Write | `files.remove` | `{path, directory}` | `null`; directories must be empty |
+| Write | `files.remove` | `{path, directory, expected?}` | `null`; directories must be empty. `expected` (files only) is a `files.stat` signature the file must still have; the removing command re-tests it (`CONFLICT` otherwise) |
 | Write | `files.chmod` | `{path, mode, signature}` | Updated file information; mode is three octal digits, or four with setuid/setgid/sticky |
 | Read | `processes.list` | `null` | `{rows, fetchedAt, memory}` |
 | Write | `processes.terminate` | `{pid, startTime}` | `null` after SIGTERM |
@@ -99,7 +99,9 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Session | `terminal.open` | `null` | `true` |
 | Session | `terminal.write` | Text | `null` |
 | Session | `terminal.resize` | `{cols, rows}` | `null` |
-| Session | `serial.probe` | `null`, or `false` to return to the console | Device information after switching to GUI mode (`null` after `false`). Taking a shell over or releasing one registers a new generation, announced with `devices-changed`; a probe while GUI mode still holds the session's shell keeps the generation |
+| Session | `serial.probe` | `null`, or `false` to return to the console | `{session, state, info}`: the session reference the transition registered, its state (`connected`, or `serial-login` after `false`) and the device information (`null` after `false`). Taking a shell over or releasing one registers a new generation, also announced with `devices-changed`; a probe while GUI mode still holds the session's shell keeps the generation. Adopt the reference from this answer, not from a later device list, which may already show another client's next transition |
+
+An object `input` may only use the fields of the operation's published input schema; any other field is refused with `INVALID_REQUEST` before the device is touched. Some device writes also take inputs that only PC-side history restores give (`parents`, the ancestors a snapshot restore re-tests in the writing command, and `expectedSha256` on `files.install`, which lets a restore overwrite through a metadata-only signature after comparing the content on the PC); restores call the driver directly, so these inputs cannot be sent through `device-request` or MCP `device_read`/`device_write`.
 
 PC-side file history and snapshots use a separate envelope addressed by device id (`history.devices`, `history.files`, `history.versions`, `history.get`, `history.snapshots`, `history.snapshot.get`, `history.diff`, `history.snapshot.create`, `history.restore`, `history.snapshot.delete`). When history is attached to a session, `files.write`/`files.create` results may include `historyWarning`, and `files.rename`/`files.remove`/`files.install` return `{historyWarning}` instead of `null` when a previous state could not be stored. See [file history](history.md).
 

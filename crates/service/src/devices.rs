@@ -80,6 +80,11 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
         )?;
         let command = shell_projection_core::api::command(&request.operation)
             .ok_or("UNSUPPORTED_OPERATION: 未知操作")?;
+        // Restore-only inputs (history calls the driver itself) stop here.
+        shell_projection_core::operation_catalog::check_public_input(
+            &request.operation,
+            &request.input,
+        )?;
         json!({"id":request.session.id,"generation":request.session.generation,"command":command,"payload":request.input})
     } else {
         payload

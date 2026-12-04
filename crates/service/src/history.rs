@@ -221,14 +221,20 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
         }
         None => None,
     };
-    // Restores write the device: serialize them with every other desktop write.
+    // Restores write the device: serialize them with every other desktop write,
+    // and re-check the session under that queue before writing (a serial
+    // release and the next takeover hold it too), as `session::write` does.
     let _write = match (&current, source, request.operation.as_str()) {
-        (Some(current), SourceKind::Write, "history.restore") => Some(
-            current
+        (Some(current), SourceKind::Write, "history.restore") => {
+            let guard = current
                 .writes
                 .lock()
-                .map_err(|_| "Write queue lock failed")?,
-        ),
+                .map_err(|_| "Write queue lock failed")?;
+            if !crate::valid_session(service, current) {
+                return Err("STALE_SESSION: The device connection has changed".into());
+            }
+            Some(guard)
+        }
         _ => None,
     };
     let result = history::dispatch(
@@ -483,6 +489,126 @@ mod tests {
         assert!(!current.driver.write.intercepted());
         current.driver.disconnect();
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A restore queued behind another write (a serial release and the next
+    /// takeover hold the same queue) must not run once its generation was
+    /// replaced while it waited: the session is re-checked under the queue,
+    /// before the device is written, not only afterwards.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_queued_restore_never_writes_under_a_newer_generation() {
+        use shell_projection_core::operations::ReadOperation as R;
+        struct QuietHost;
+        impl crate::Host for QuietHost {
+            fn emit(&self, _: Event) -> bool {
+                true
+            }
+            fn confirm(&self, _: crate::Prompt) -> bool {
+                false
+            }
+        }
+        let data = temp("queued");
+        let work = temp("queued-files");
+        let service = Service::new(
+            crate::ServiceConfig {
+                data_dir: data.clone(),
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let driver = Driver::macos().unwrap();
+        let info = driver
+            .read
+            .invoke(R::Info, Value::Null)
+            .unwrap()
+            .json()
+            .unwrap();
+        let id: &'static str = Box::leak(format!("profile-{}", "ab".repeat(32)).into_boxed_str());
+        let current = Arc::new(Session {
+            profile: json!({"type":"local","label":"Local"}),
+            info: Mutex::new(info.clone()),
+            profile_id: id.into(),
+            driver: driver.into(),
+            generation: 1,
+            writes: Default::default(),
+            serial: None,
+        });
+        register_session(&service.history, &service.sessions, &current).unwrap();
+        let file = work.join("a.txt").to_string_lossy().into_owned();
+        current
+            .driver
+            .write
+            .invoke(W::Create, json!({"path":file,"content":"one\n"}))
+            .unwrap();
+        let read = current
+            .driver
+            .read
+            .invoke(R::Read, json!(file))
+            .unwrap()
+            .json()
+            .unwrap();
+        current
+            .driver
+            .write
+            .invoke(
+                W::Save,
+                json!({"path":file,"content":"two\n","version":read["version"]}),
+            )
+            .unwrap();
+        let versions = service
+            .dispatch(
+                "history-read",
+                json!({"apiVersion":1,"operation":"history.versions","device":id,"input":{"path":file}}),
+            )
+            .unwrap();
+        let one = versions["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["phase"] == "before" && v["operation"] == "files.write")
+            .unwrap()["id"]
+            .clone();
+        // Another write holds the queue (as a release does); the restore,
+        // valid when it was sent, waits for it.
+        let queue = current.writes.lock().unwrap();
+        let restore = {
+            let service = service.clone();
+            std::thread::spawn(move || {
+                service.dispatch(
+                    "history-write",
+                    json!({"apiVersion":1,"operation":"history.restore","session":{"id":id,"generation":1},"input":{"version":one}}),
+                )
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Meanwhile the connection is registered under a new generation over
+        // the same driver and queue (a new login).
+        service.sessions.lock().unwrap().insert(
+            id.into(),
+            Arc::new(Session {
+                profile: current.profile.clone(),
+                info: Mutex::new(info),
+                profile_id: id.into(),
+                driver: current.driver.clone(),
+                generation: 2,
+                writes: current.writes.clone(),
+                serial: None,
+            }),
+        );
+        drop(queue);
+        let error = restore.join().unwrap().unwrap_err();
+        assert!(error.starts_with("STALE_SESSION"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "two\n",
+            "the restore wrote under the new generation"
+        );
+        service.shutdown();
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     /// A preference change that lands after the recorder is attached but before the

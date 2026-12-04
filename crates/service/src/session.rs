@@ -152,7 +152,21 @@ fn connect_with(
     let event_id = profile_id.clone();
     let connection: Arc<OnceLock<Weak<Driver>>> = Arc::default();
     let events_connection = connection.clone();
+    // Terminal output that arrives before the session is registered (the
+    // serial reader starts with the port: a boot banner, the first prompt),
+    // replayed once it is. `None` from then on.
+    let early: Arc<Mutex<Option<EarlyOutput>>> = Arc::new(Mutex::new(Some(EarlyOutput::default())));
+    let events_early = early.clone();
     let events: EventSink = Arc::new(move |event| {
+        if let TransportEvent::Terminal(data) = &event
+            && let Some(early) = events_early
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+        {
+            early.push(data);
+            return;
+        }
         let Some(state) = events_service.upgrade() else {
             return;
         };
@@ -338,9 +352,45 @@ fn connect_with(
         current.driver.disconnect();
         return Err("程式正在結束".into());
     }
+    // Output held back until now, in order: later output waits for the lock.
+    {
+        let mut early = early
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for data in early.take().unwrap_or_default().chunks {
+            if current.profile["type"] == "serial" {
+                state.console_log.append(&current.profile_id, &data);
+            }
+            state.emit(Event::Terminal {
+                id: current.profile_id.clone(),
+                generation: current.generation,
+                data,
+            });
+        }
+    }
     history::report_attach(service, &current, warning);
     state.emit(Event::DevicesChanged);
     devices::describe(&current)
+}
+/// Terminal output held back while a connection is not registered yet; the
+/// oldest is dropped beyond [`EarlyOutput::LIMIT`] bytes.
+#[derive(Default)]
+struct EarlyOutput {
+    chunks: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+impl EarlyOutput {
+    const LIMIT: usize = 256 * 1024;
+    fn push(&mut self, data: &str) {
+        self.bytes += data.len();
+        self.chunks.push_back(data.to_owned());
+        while self.bytes > Self::LIMIT {
+            let Some(oldest) = self.chunks.pop_front() else {
+                break;
+            };
+            self.bytes -= oldest.len();
+        }
+    }
 }
 
 pub fn dispatch_session(
@@ -391,11 +441,13 @@ pub fn dispatch_session(
             }
             current.driver.transport.gui_mode(false)?;
             let logged_in = !current.info.lock().map_err(|_| "裝置資訊鎖錯誤")?.is_null();
-            if logged_in {
-                renew(service, current, Value::Null)?;
-            }
+            let next = if logged_in {
+                renew(service, current, Value::Null)?
+            } else {
+                current.clone()
+            };
             service.emit(Event::DevicesChanged);
-            Ok(Value::Null)
+            transition(&next)
         }
         // Take the console's shell over: a new login, under a new generation
         // (unless GUI mode still holds the shell this one was issued for).
@@ -414,13 +466,14 @@ pub fn dispatch_session(
                 .and_then(|r| r.json())
             {
                 Ok(info) => {
-                    if held {
-                        *current.info.lock().map_err(|_| "裝置資訊鎖錯誤")? = info.clone();
+                    let next = if held {
+                        *current.info.lock().map_err(|_| "裝置資訊鎖錯誤")? = info;
+                        current.clone()
                     } else {
-                        renew(service, current, info.clone())?;
-                    }
+                        renew(service, current, info)?
+                    };
                     service.emit(Event::DevicesChanged);
-                    Ok(info)
+                    transition(&next)
                 }
                 Err(e) => {
                     // Back at the console, as after `false`.
@@ -455,6 +508,19 @@ pub fn dispatch_session(
         }
         _ => Err("不支援的操作".into()),
     }
+}
+
+/// The answer of `serial-probe`: the reference the transition registered (or
+/// kept), with its state and device information. A client adopts it from here
+/// rather than from a later device list, which may already show another
+/// client's next transition.
+fn transition(next: &Session) -> Result<Value> {
+    let described = devices::describe(next)?;
+    Ok(json!({
+        "session": {"id": next.profile_id, "generation": next.generation},
+        "state": described["state"],
+        "info": described["info"],
+    }))
 }
 
 /// One device write, in the session's write queue, re-checking the session
@@ -536,8 +602,27 @@ mod session_tests {
         directory: PathBuf,
         service: Arc<Service>,
     }
+    /// Keeps the terminal output it is handed.
+    #[cfg(target_os = "macos")]
+    #[derive(Default)]
+    struct TerminalHost(Mutex<String>);
+    #[cfg(target_os = "macos")]
+    impl Host for TerminalHost {
+        fn emit(&self, event: Event) -> bool {
+            if let Event::Terminal { data, .. } = event {
+                self.0.lock().unwrap().push_str(&data);
+            }
+            true
+        }
+        fn confirm(&self, _: Prompt) -> bool {
+            false
+        }
+    }
     impl Fixture {
         fn new(name: &str) -> Self {
+            Self::with_host(name, Arc::new(QuietHost))
+        }
+        fn with_host(name: &str, host: Arc<dyn Host>) -> Self {
             let directory = std::env::temp_dir().join(format!(
                 "sp-session-{name}-{}-{}",
                 std::process::id(),
@@ -552,7 +637,7 @@ mod session_tests {
                     #[cfg(debug_assertions)]
                     test_root: None,
                 },
-                Arc::new(QuietHost),
+                host,
             );
             Self { directory, service }
         }
@@ -659,6 +744,62 @@ mod session_tests {
         assert_eq!(again.unwrap_err(), "test: A dialed again");
     }
 
+    /// `device-request` (the desktop's and the web server's public device
+    /// API) refuses inputs only history restores may give, before the device
+    /// is touched; the published `expected` of files.remove still works.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn device_requests_cannot_carry_restore_only_inputs() {
+        let fixture = Fixture::new("internal-inputs");
+        let connected = connect(&fixture.service, json!({"type":"local"})).unwrap();
+        let session = json!({"id":connected["profile"]["id"],"generation":connected["generation"]});
+        let request = |operation: &str, input: Value| {
+            fixture.service.dispatch(
+                "device-request",
+                json!({"apiVersion":1,"session":session,"operation":operation,"input":input}),
+            )
+        };
+        let work = fixture.directory.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let file = work.join("a.txt").to_string_lossy().into_owned();
+        let parents = json!([{"path":work,"type":"directory"}]);
+        let error = request(
+            "files.create",
+            json!({"path":file,"content":"x","parents":parents}),
+        )
+        .unwrap_err();
+        assert_eq!(error, "INVALID_REQUEST: files.create 不接受欄位 parents");
+        assert!(
+            !std::path::Path::new(&file).exists(),
+            "the refused create wrote"
+        );
+        let created = request("files.create", json!({"path":file,"content":"one\n"})).unwrap();
+        let error = request(
+            "files.write",
+            json!({"path":file,"content":"two\n","version":created["version"],"parents":parents}),
+        )
+        .unwrap_err();
+        assert_eq!(code(error), "INVALID_REQUEST");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        let stat = request("files.stat", json!(file)).unwrap();
+        assert_eq!(
+            code(
+                request(
+                    "files.remove",
+                    json!({"path":file,"directory":false,"expected":stat["signature"],"parents":parents}),
+                )
+                .unwrap_err()
+            ),
+            "INVALID_REQUEST"
+        );
+        request(
+            "files.remove",
+            json!({"path":file,"directory":false,"expected":stat["signature"]}),
+        )
+        .unwrap();
+        assert!(!std::path::Path::new(&file).exists());
+    }
+
     /// A real shell on a pty stands in for the device console.
     #[cfg(target_os = "macos")]
     mod console {
@@ -746,6 +887,50 @@ mod session_tests {
         }
     }
 
+    /// What the console prints before the connection is registered (a boot
+    /// banner, the first prompt) reaches the terminal and the console log: the
+    /// serial reader starts with the port, before the session exists.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn serial_output_before_registration_reaches_the_terminal_and_the_log() {
+        use shell_projection_core::transport::{FdLink, SerialConfig};
+        use std::io::Write;
+        let host = Arc::new(TerminalHost::default());
+        let fixture = Fixture::with_host("early-output", host.clone());
+        let (master, slave) = console::open_pty();
+        std::fs::File::from(slave.try_clone().unwrap())
+            .write_all(b"early-banner\n")
+            .unwrap();
+        let master = Mutex::new(Some(master));
+        let connected = connect_with(
+            &fixture.service,
+            serial_config("/dev/sp-test-early"),
+            &|_, baud, events| {
+                let fd = master.lock().unwrap().take().ok_or("opened twice")?;
+                let link = FdLink::from_fd(fd).map_err(|e| e.to_string())?;
+                let transport =
+                    SerialTransport::with_link(Box::new(link), SerialConfig::new(baud), events);
+                // The reader has handed the banner on before this returns.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                transport
+            },
+        )
+        .unwrap();
+        let id = connected["profile"]["id"].as_str().unwrap().to_owned();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            host.0.lock().unwrap().contains("early-banner"),
+            "terminal: {:?}",
+            host.0.lock().unwrap()
+        );
+        let log = fixture.service.console_log.tail(&id, 4096).unwrap();
+        assert!(
+            log["text"].as_str().unwrap().contains("early-banner"),
+            "console log: {log}"
+        );
+        drop(slave);
+    }
+
     /// A serial console whose shell is replaced (logout, reboot) and logged in
     /// again is a new login: a reference issued under the previous login, as
     /// an external-editor copy holds one, must not act under the new one.
@@ -784,8 +969,13 @@ mod session_tests {
         };
         // Let the shell print its first prompt; then log in (take it over).
         std::thread::sleep(std::time::Duration::from_millis(200));
-        request(&generation(), "serial.probe", Value::Null).unwrap();
+        // The probe answers with the reference of the login it took over, not
+        // whatever the device list shows later.
+        let probed = request(&generation(), "serial.probe", Value::Null).unwrap();
         let login_a = generation();
+        assert_eq!(probed["session"], json!({"id":id,"generation":login_a}));
+        assert_eq!(probed["state"], "connected");
+        assert!(probed["info"]["home"].is_string(), "{probed}");
         request(&login_a, "files.stat", json!(home)).unwrap();
         // The shell is replaced; the next command finds the console again.
         console::replace_shell(&shell);
@@ -807,9 +997,11 @@ mod session_tests {
         assert!(!marker.exists(), "login A's reference ran under login B");
         // Back to the console (where the user may log out): login B's
         // references end too, and a new takeover is another login.
-        request(&login_b, "serial.probe", json!(false)).unwrap();
+        let released = request(&login_b, "serial.probe", json!(false)).unwrap();
         let console = generation();
         assert_ne!(console, login_b);
+        assert_eq!(released["session"], json!({"id":id,"generation":console}));
+        assert_eq!(released["state"], "serial-login");
         assert_eq!(
             code(request(&login_b, "files.stat", json!(home)).unwrap_err()),
             "STALE_SESSION"
