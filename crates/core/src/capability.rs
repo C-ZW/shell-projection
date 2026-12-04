@@ -586,8 +586,7 @@ pub const RULES: &[Rule] = &[
             },
         ],
         missing: |f, s| {
-            save_base_missing(f, s)
-                .unwrap_or_else(|| "缺少 cp，且無法以 chmod 保留檔案權限".into())
+            save_base_missing(f, s).unwrap_or_else(|| "缺少 cp，且無法以 chmod 保留檔案權限".into())
         },
     },
     Rule {

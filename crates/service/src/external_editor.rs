@@ -405,9 +405,9 @@ fn write_back(
         json!({"path":record.path,"content":content,"version":record.version}),
     ) {
         Ok(document) if valid() => Written::Stored(document),
-        Ok(_) => Written::Abandoned(
-            "STALE_SESSION: 寫回期間連線已變更；結果未知，本機副本已保留".into(),
-        ),
+        Ok(_) => {
+            Written::Abandoned("STALE_SESSION: 寫回期間連線已變更；結果未知，本機副本已保留".into())
+        }
         Err(error) => Written::Failed(error),
     }
 }
