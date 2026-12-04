@@ -244,6 +244,49 @@ struct Caps {
     wc: bool,
 }
 impl Caps {
+    /// Chooses codecs and tools from what `discover_tools` found, or the
+    /// error to report when something essential is missing.
+    fn select(tools: &[String]) -> Result<Caps, &'static str> {
+        let has = |t: &str| tools.iter().any(|x| x == t);
+        if !has("printf")
+            || !(has("cat") || has("dd"))
+            || !["rm", "mkdir", "mv", "sh"].iter().all(|t| has(t))
+        {
+            return Err(E_NO_TOOLS);
+        }
+        let down = if has("base64") && has("dd") {
+            Down::Base64
+        } else if has("od") {
+            Down::Od
+        } else if has("hexdump") {
+            Down::Hexdump
+        } else if has("base64") {
+            Down::Base64
+        } else {
+            return Err(E_NO_CODEC);
+        };
+        Ok(Caps {
+            up: if has("base64") {
+                Up::Base64
+            } else {
+                Up::Printf
+            },
+            down,
+            tool: if has("cksum") {
+                Some(DigestTool::Cksum)
+            } else if has("sha256sum") {
+                Some(DigestTool::Sha256)
+            } else if has("md5sum") {
+                Some(DigestTool::Md5)
+            } else {
+                None
+            },
+            dd: has("dd"),
+            cat: has("cat"),
+            head: has("head"),
+            wc: has("wc"),
+        })
+    }
     /// Encoder writing the file `f` (a shell word) to stdout.
     fn enc(&self, f: &str) -> String {
         match self.down {
@@ -694,6 +737,59 @@ fn run_inner(
     s += &status_line(caps, tag, xid);
     s.push('\n');
     s
+}
+
+/// Session setup, run guarded at takeover: tty settings (`stty`: the
+/// target has it), the owner marker (shell PID and boot id), then cleanup
+/// of staging directories that are provably dead: from another boot, from
+/// an earlier session of this very shell, or whose owner shell no longer
+/// exists. Only what this tool provably created is ever removed: the exact
+/// generated name (prefix and eight lowercase letters, not a symlink), an
+/// owner marker, and nothing in it but regular files with the names
+/// staging uses. Anything else stays, however old (a user's
+/// `$HOME/.shell-projection-serial-notes`, say). The current directory
+/// (`sid`) is never touched.
+fn setup_script(stty: bool, sid: &str, tag: &str) -> String {
+    let stty = if stty {
+        "stty -echo -ixon 2>/dev/null\nfor a in eof quit susp dsusp discard lnext; do stty $a undef 2>/dev/null; done\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"{stty}b=;read b 2>/dev/null </proc/sys/kernel/random/boot_id
+echo $$ ${{b:--}} >$_spd/o
+for d in {CANDIDATES}; do for f in $d/{STAGING_PREFIX}*; do
+case $f in *-{sid}) continue;; esac
+n=${{f##*/}}; n=${{n#{STAGING_PREFIX}}}
+case $n in ????????) ;; *) continue;; esac
+case $n in *[!abcdefghijklmnopqrstuvwxyz]*) continue;; esac
+[ -d "$f" ] && [ ! -L "$f" ] || continue
+p=; q=; read p q 2>/dev/null <"$f/o"
+case $p in ''|*[!0-9]*) continue;; esac
+k=1
+for e in "$f"/* "$f"/.[!.]* "$f"/..?*; do
+[ -e "$e" ] || [ -L "$e" ] || continue
+[ -f "$e" ] && [ ! -L "$e" ] || k=
+n=${{e##*/}}
+case $n in
+o|y|h|h.n|q|g|t|p) ;;
+g.*) case ${{n#g.}} in ''|*[!0-9]*) k=;; esac;;
+*) case ${{n%%.*}} in ''|*[!0-9]*) k=;; esac
+case ${{n#*.}} in [sioerbtpq]) ;; [si].*) case ${{n#*.?.}} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
+esac
+done
+[ -n "$k" ] || continue
+z=
+if [ "$p" = "$$" ]; then z=1
+elif [ -n "$b" ] && [ -n "$q" ] && [ "$q" != - ] && [ "$q" != "$b" ]; then z=1
+elif [ -d /proc/self ]; then [ -d /proc/$p ] || z=1
+else kill -0 $p 2>/dev/null || z=1
+fi
+[ -n "$z" ] && rm -rf "$f"
+done; done 2>/dev/null
+printf '\036K%s\037' {tag}
+"#
+    )
 }
 
 pub(super) struct Proto {
@@ -1439,8 +1535,45 @@ impl Proto {
         if self.resync()?.is_none() {
             return Err(Fail::Soft(E_SYNC.into()));
         }
-        // Tool discovery, validated against a fixed vocabulary. A garbled
-        // request reads as "absent", so the scan is repeated and merged.
+        let tools = self.discover_tools()?;
+        let has = |t: &str| tools.iter().any(|x| x == t);
+        let caps = Caps::select(&tools).map_err(|e| Fail::Soft(e.into()))?;
+        if self.trace {
+            eprintln!("serial caps: {caps:?}");
+        }
+        let dir = self.make_staging()?;
+        self.ready = Some(Ready {
+            caps,
+            dir,
+            tty: if has("stty") { Tty::Sane } else { Tty::NoStty },
+            prev: None,
+        });
+        if has("stty") {
+            let saved = self.save_tty(&caps)?;
+            if let Some(r) = self.ready.as_mut() {
+                r.tty = Tty::Saved(saved);
+            }
+        }
+        let (stty, sid) = (has("stty"), self.sid.clone());
+        let setup = move |tag: &str| setup_script(stty, &sid, tag);
+        if let Err(e) = self.guarded_simple(b'K', setup) {
+            if !matches!(e, Fail::Console(_) | Fail::Link(_)) {
+                self.restore();
+            }
+            return Err(e);
+        }
+        self.drain(Duration::from_millis(50))?;
+        // With echo now off, does the shell still answer `PING` (with its
+        // prompt)? If not, requests cannot ping it (see `send`).
+        self.learn_prompt()?;
+        self.drain(Duration::from_millis(50))?;
+        self.seen.clear();
+        Ok(())
+    }
+
+    /// Tool discovery, validated against a fixed vocabulary. A garbled
+    /// request reads as "absent", so the scan is repeated and merged.
+    fn discover_tools(&mut self) -> Result<Vec<String>, Fail> {
         const GENERAL: [&str; 9] = [
             "wc", "dd", "cat", "rm", "mkdir", "mv", "stty", "sh", "printf",
         ];
@@ -1518,51 +1651,13 @@ impl Proto {
                 break;
             }
         }
-        let has = |t: &str| tools.iter().any(|x| x == t);
-        if !has("printf")
-            || !(has("cat") || has("dd"))
-            || !["rm", "mkdir", "mv", "sh"].iter().all(|t| has(t))
-        {
-            return Err(Fail::Soft(E_NO_TOOLS.into()));
-        }
-        let down = if has("base64") && has("dd") {
-            Down::Base64
-        } else if has("od") {
-            Down::Od
-        } else if has("hexdump") {
-            Down::Hexdump
-        } else if has("base64") {
-            Down::Base64
-        } else {
-            return Err(Fail::Soft(E_NO_CODEC.into()));
-        };
-        let caps = Caps {
-            up: if has("base64") {
-                Up::Base64
-            } else {
-                Up::Printf
-            },
-            down,
-            tool: if has("cksum") {
-                Some(DigestTool::Cksum)
-            } else if has("sha256sum") {
-                Some(DigestTool::Sha256)
-            } else if has("md5sum") {
-                Some(DigestTool::Md5)
-            } else {
-                None
-            },
-            dd: has("dd"),
-            cat: has("cat"),
-            head: has("head"),
-            wc: has("wc"),
-        };
-        if self.trace {
-            eprintln!("serial caps: {caps:?}");
-        }
-        // Staging directory discovery. The owner marker (`o`: shell PID) is
-        // written together with the directory, so another session's cleanup
-        // can tell it is alive.
+        Ok(tools)
+    }
+
+    /// Finds or creates the staging directory and sets `$_spd` to it. The
+    /// owner marker (`o`: shell PID) is written together with the
+    /// directory, so another session's cleanup can tell it is alive.
+    fn make_staging(&mut self) -> Result<String, Fail> {
         let sid = self.sid.clone();
         let mut base = String::new();
         for _ in 0..3 {
@@ -1617,113 +1712,42 @@ impl Proto {
                 }
             },
         )?;
-        self.ready = Some(Ready {
-            caps,
-            dir: dir.clone(),
-            tty: if has("stty") { Tty::Sane } else { Tty::NoStty },
-            prev: None,
-        });
-        // Save tty settings (verified like any other reply).
-        if has("stty") {
-            let dig = caps.digest_of("${_spd}/y");
-            let saved = self.confirmed(
-                700,
-                |tag| {
-                    format!(
-                        r"stty -g >${{_spd:?}}/y 2>/dev/null;{dig}v=;read v<${{_spd}}/y;printf \\036G%s:%s:%s\\037 {tag} $1 $v;{}",
-                        "\r"
-                    )
-                },
-                |tag, f| {
-                    if f.kind != b'G' || f.tag != tag {
-                        return None;
-                    }
-                    let digest = f.fields.first()?;
-                    let value = f.fields[1..].join(":");
-                    let ok = !value.is_empty()
-                        && value.len() <= 600
-                        && value
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b":=,._-".contains(&b));
-                    let verified = match caps.tool {
-                        Some(t) => *digest == t.digest(format!("{value}\n").as_bytes()),
-                        None => digest == "-",
-                    };
-                    if ok && verified {
-                        Some(Ok(value))
-                    } else {
-                        Some(Err(()))
-                    }
-                },
-            )?;
-            if let Some(r) = self.ready.as_mut() {
-                r.tty = Tty::Saved(saved);
-            }
-        }
-        let stty = if has("stty") {
-            "stty -echo -ixon 2>/dev/null\nfor a in eof quit susp dsusp discard lnext; do stty $a undef 2>/dev/null; done\n"
-        } else {
-            ""
-        };
-        // Owner marker (shell PID and boot id), then cleanup of staging
-        // directories that are provably dead: from another boot, from an
-        // earlier session of this very shell, or whose owner shell no longer
-        // exists. Only what this tool provably created is ever removed: the
-        // exact generated name (prefix and eight lowercase letters, not a
-        // symlink), an owner marker, and nothing in it but regular files
-        // with the names staging uses. Anything else stays, however old
-        // (a user's `$HOME/.shell-projection-serial-notes`, say). The
-        // current directory is never touched.
-        let setup = move |tag: &str| {
-            format!(
-                r#"{stty}b=;read b 2>/dev/null </proc/sys/kernel/random/boot_id
-echo $$ ${{b:--}} >$_spd/o
-for d in {CANDIDATES}; do for f in $d/{STAGING_PREFIX}*; do
-case $f in *-{sid}) continue;; esac
-n=${{f##*/}}; n=${{n#{STAGING_PREFIX}}}
-case $n in ????????) ;; *) continue;; esac
-case $n in *[!abcdefghijklmnopqrstuvwxyz]*) continue;; esac
-[ -d "$f" ] && [ ! -L "$f" ] || continue
-p=; q=; read p q 2>/dev/null <"$f/o"
-case $p in ''|*[!0-9]*) continue;; esac
-k=1
-for e in "$f"/* "$f"/.[!.]* "$f"/..?*; do
-[ -e "$e" ] || [ -L "$e" ] || continue
-[ -f "$e" ] && [ ! -L "$e" ] || k=
-n=${{e##*/}}
-case $n in
-o|y|h|h.n|q|g|t|p) ;;
-g.*) case ${{n#g.}} in ''|*[!0-9]*) k=;; esac;;
-*) case ${{n%%.*}} in ''|*[!0-9]*) k=;; esac
-case ${{n#*.}} in [sioerbtpq]) ;; [si].*) case ${{n#*.?.}} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
-esac
-done
-[ -n "$k" ] || continue
-z=
-if [ "$p" = "$$" ]; then z=1
-elif [ -n "$b" ] && [ -n "$q" ] && [ "$q" != - ] && [ "$q" != "$b" ]; then z=1
-elif [ -d /proc/self ]; then [ -d /proc/$p ] || z=1
-else kill -0 $p 2>/dev/null || z=1
-fi
-[ -n "$z" ] && rm -rf "$f"
-done; done 2>/dev/null
-printf '\036K%s\037' {tag}
-"#
-            )
-        };
-        if let Err(e) = self.guarded_simple(b'K', setup) {
-            if !matches!(e, Fail::Console(_) | Fail::Link(_)) {
-                self.restore();
-            }
-            return Err(e);
-        }
-        self.drain(Duration::from_millis(50))?;
-        // With echo now off, does the shell still answer `PING` (with its
-        // prompt)? If not, requests cannot ping it (see `send`).
-        self.learn_prompt()?;
-        self.drain(Duration::from_millis(50))?;
-        self.seen.clear();
-        Ok(())
+        Ok(dir)
+    }
+
+    /// Saves the tty settings (`stty -g`), verified like any other reply.
+    fn save_tty(&mut self, caps: &Caps) -> Result<String, Fail> {
+        let dig = caps.digest_of("${_spd}/y");
+        self.confirmed(
+            700,
+            |tag| {
+                format!(
+                    r"stty -g >${{_spd:?}}/y 2>/dev/null;{dig}v=;read v<${{_spd}}/y;printf \\036G%s:%s:%s\\037 {tag} $1 $v;{}",
+                    "\r"
+                )
+            },
+            |tag, f| {
+                if f.kind != b'G' || f.tag != tag {
+                    return None;
+                }
+                let digest = f.fields.first()?;
+                let value = f.fields[1..].join(":");
+                let ok = !value.is_empty()
+                    && value.len() <= 600
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":=,._-".contains(&b));
+                let verified = match caps.tool {
+                    Some(t) => *digest == t.digest(format!("{value}\n").as_bytes()),
+                    None => digest == "-",
+                };
+                if ok && verified {
+                    Some(Ok(value))
+                } else {
+                    Some(Err(()))
+                }
+            },
+        )
     }
 
     /// Best effort: remove the staging directory and restore tty settings.
