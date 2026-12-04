@@ -378,7 +378,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, payload: Value) -> Result
             return Err("STALE_SESSION: 裝置連線已變更".into());
         }
         let path = absolute_path(&request.path)?;
-        let info = current.info.lock().map_err(|_| "装置資訊鎖錯誤")?.clone();
+        let info = current.info.lock().map_err(|_| "裝置資訊鎖錯誤")?.clone();
         shell_projection_core::api::require(&current.driver.capabilities(&info), "files.read")?;
         let document = current.driver.read.invoke(R::Read, json!(path))?.json()?;
         if !valid_session(app, &current) {

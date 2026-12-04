@@ -137,7 +137,6 @@ pub fn command(operation: &str) -> Option<&'static str> {
         "files.rename" => "rename",
         "files.remove" => "remove",
         "files.chmod" => "chmod",
-        "files.download" => "download",
         "processes.list" => "processes",
         "processes.terminate" => "terminate",
         "programs.run" => "run",
