@@ -115,23 +115,18 @@ enum Wait<R> {
 }
 
 /// Text that only appears when the device rebooted or a login prompt replaced
-/// the shell. None of it can occur in an echoed protocol line (bodies are
-/// base64 or octal escapes, where `:` and space are escaped).
-const BOOT_EVIDENCE: [&str; 9] = [
+/// the shell: [`BOOT_IN_PROGRESS`] and these prompts. None of it can occur in
+/// an echoed protocol line (bodies are base64 or octal escapes, where `:` and
+/// space are escaped).
+const LOGIN_PROMPTS: [&str; 3] = [
     "login: ",
     "Password: ",
     "Please press Enter to activate this console",
-    "Booting Linux",
-    "Linux version ",
-    "U-Boot ",
-    "[    0.000000]",
-    "reboot: Restarting system",
-    "Restarting system.",
 ];
-/// The subset of [`BOOT_EVIDENCE`] printed while the device is restarting
-/// (bootloader or kernel), before any shell or login prompt exists. Input
-/// then lands in a bootloader ("Hit any key to stop autoboot") or an early
-/// boot prompt, so the transport must not type probes into it.
+/// Printed while the device is restarting (bootloader or kernel), before any
+/// shell or login prompt exists. Input then lands in a bootloader ("Hit any
+/// key to stop autoboot") or an early boot prompt, so the transport must not
+/// type probes into it.
 const BOOT_IN_PROGRESS: [&str; 6] = [
     "Booting Linux",
     "Linux version ",
@@ -351,10 +346,18 @@ struct Ready {
     /// Staging directory; also the session marker (`$_spd`) checked after
     /// every resync to tell a replaced shell from line noise.
     dir: String,
-    /// Saved `stty -g`, and whether `stty` exists at all.
-    stty: Option<String>,
-    has_stty: bool,
+    tty: Tty,
     prev: Option<u64>,
+}
+
+/// How `restore` puts the tty settings back.
+enum Tty {
+    /// The target has no `stty`: nothing was changed.
+    NoStty,
+    /// `stty sane`: no `stty -g` snapshot was taken.
+    Sane,
+    /// The `stty -g` snapshot taken at takeover.
+    Saved(String),
 }
 
 #[derive(Debug)]
@@ -706,15 +709,27 @@ pub(super) struct Proto {
     trace: bool,
     /// When the target last sent a byte.
     last_rx: Option<Instant>,
-    /// Whether the session shell answers `PING` (it does unless echo is off
-    /// and its prompt is empty); without that, `send` cannot ping.
-    pings: bool,
-    /// The end of the session shell's prompt, learned at takeover. Only an
-    /// answer that ends in it counts: a kernel message printed meanwhile
-    /// (as during a shutdown) must not pass for the shell.
-    prompt: Option<Vec<u8>>,
+    /// What the session shell answers to `PING`, learned at takeover.
+    prompt: Prompt,
     /// When the target was found not taking input (see `not_reading`).
     mute: Option<Instant>,
+}
+
+/// The session shell's answer to `PING`.
+enum Prompt {
+    /// Not learned yet (takeover): any answer counts.
+    Unknown,
+    /// None: echo is off and the prompt is empty, so `send` cannot ping.
+    Silent,
+    /// The end of the prompt. Only an answer that holds it counts: a kernel
+    /// message printed meanwhile (as during a shutdown) must not pass for
+    /// the shell.
+    Ends(Vec<u8>),
+}
+impl Prompt {
+    fn pings(&self) -> bool {
+        !matches!(self, Prompt::Silent)
+    }
 }
 
 /// Retry budget of one exchange. A damaged or negative reply costs one
@@ -777,8 +792,7 @@ impl Proto {
             live,
             trace: std::env::var_os("SHELL_PROJECTION_SERIAL_TRACE").is_some(),
             last_rx: None,
-            pings: true,
-            prompt: None,
+            prompt: Prompt::Unknown,
             mute: None,
         }
     }
@@ -913,7 +927,7 @@ impl Proto {
             return Err(Fail::Console(E_REBOOTED.into()));
         }
         let typed = text.bytes().next().is_some_and(|b| b >= 0x20);
-        if may_ping && typed && idle && self.pings {
+        if may_ping && typed && idle && self.prompt.pings() {
             self.ping()?;
         }
         if self.trace {
@@ -976,10 +990,10 @@ impl Proto {
             // A line left open by noise answers with the continuation
             // prompt (PS2, "> ") instead.
             let done = match &self.prompt {
-                Some(p) => {
+                Prompt::Ends(p) => {
                     answer.windows(p.len()).any(|w| w == p.as_slice()) || answer.ends_with(b"> ")
                 }
-                None => !answer.is_empty(),
+                Prompt::Unknown | Prompt::Silent => !answer.is_empty(),
             };
             if done {
                 return Ok(true);
@@ -1001,7 +1015,7 @@ impl Proto {
         if self.boot_evidence() {
             return Ok(false);
         }
-        if !idle || !self.pings || self.pinged(STALL)? {
+        if !idle || !self.prompt.pings() || self.pinged(STALL)? {
             return Ok(true);
         }
         match self.link.pending()? {
@@ -1039,15 +1053,15 @@ impl Proto {
             .copied()
             .filter(|b| *b != b'\r')
             .collect::<Vec<u8>>();
-        self.prompt = (line.len() >= 2).then(|| line[line.len().saturating_sub(4)..].to_vec());
-        self.pings = self.prompt.is_some();
+        let end = (line.len() >= 2).then(|| line[line.len().saturating_sub(4)..].to_vec());
         if self.trace {
             eprintln!(
                 "serial: ping answer {:?}, prompt end {:?}",
                 String::from_utf8_lossy(&answer),
-                self.prompt.as_deref().map(String::from_utf8_lossy)
+                end.as_deref().map(String::from_utf8_lossy)
             );
         }
+        self.prompt = end.map_or(Prompt::Silent, Prompt::Ends);
         Ok(())
     }
 
@@ -1226,20 +1240,24 @@ impl Proto {
         Ok(None)
     }
 
-    fn boot_evidence(&self) -> bool {
+    fn seen_any(&self, patterns: &[&str]) -> bool {
         let text = String::from_utf8_lossy(&self.seen);
-        BOOT_EVIDENCE.iter().any(|p| text.contains(p)) || early_kernel_lines(&text)
+        patterns.iter().any(|p| text.contains(p))
     }
 
     /// Bootloader or kernel output: the device restarted.
     fn restarted(&self) -> bool {
-        let text = String::from_utf8_lossy(&self.seen);
-        BOOT_IN_PROGRESS.iter().any(|p| text.contains(p))
+        self.seen_any(&BOOT_IN_PROGRESS)
     }
 
+    /// A restart, or early kernel log lines: the device is still booting.
     fn booting(&self) -> bool {
-        let text = String::from_utf8_lossy(&self.seen);
-        BOOT_IN_PROGRESS.iter().any(|p| text.contains(p)) || early_kernel_lines(&text)
+        self.restarted() || early_kernel_lines(&String::from_utf8_lossy(&self.seen))
+    }
+
+    /// The device booted or a login prompt replaced the shell.
+    fn boot_evidence(&self) -> bool {
+        self.booting() || self.seen_any(&LOGIN_PROMPTS)
     }
 
     /// The shell stopped answering. A boot banner or login prompt means the
@@ -1384,8 +1402,7 @@ impl Proto {
 
     pub(super) fn takeover(&mut self) -> Result<(), Fail> {
         self.ready = None;
-        self.pings = true;
-        self.prompt = None;
+        self.prompt = Prompt::Unknown;
         self.seen.clear();
         self.drain(Duration::from_millis(100))?;
         // Kernel or bootloader output still arriving: typing now could stop
@@ -1585,18 +1602,16 @@ impl Proto {
         self.ready = Some(Ready {
             caps,
             dir: dir.clone(),
-            stty: None,
-            has_stty: has("stty"),
+            tty: if has("stty") { Tty::Sane } else { Tty::NoStty },
             prev: None,
         });
         // Save tty settings (verified like any other reply).
-        let mut saved = None;
         if has("stty") {
             let dig = caps
                 .tool
                 .map(|t| format!("set -- $({}<${{_spd}}/y);", t.name()))
                 .unwrap_or_else(|| "set -- -;".into());
-            saved = self.confirmed(
+            let saved = self.confirmed(
                 700,
                 |tag| {
                     format!(
@@ -1620,15 +1635,15 @@ impl Proto {
                         None => digest == "-",
                     };
                     if ok && verified {
-                        Some(Ok(Some(value)))
+                        Some(Ok(value))
                     } else {
                         Some(Err(()))
                     }
                 },
             )?;
-        }
-        if let Some(r) = self.ready.as_mut() {
-            r.stty = saved;
+            if let Some(r) = self.ready.as_mut() {
+                r.tty = Tty::Saved(saved);
+            }
         }
         let stty = if has("stty") {
             "stty -echo -ixon 2>/dev/null\nfor a in eof quit susp dsusp discard lnext; do stty $a undef 2>/dev/null; done\n"
@@ -1701,10 +1716,10 @@ printf '\036K%s\037' {tag}
         let Some(ready) = self.ready.as_ref() else {
             return;
         };
-        let stty = match (&ready.stty, ready.has_stty) {
-            (Some(s), _) => format!("stty {s} 2>/dev/null\n"),
-            (None, true) => "stty sane 2>/dev/null\n".to_string(),
-            (None, false) => String::new(),
+        let stty = match &ready.tty {
+            Tty::Saved(s) => format!("stty {s} 2>/dev/null\n"),
+            Tty::Sane => "stty sane 2>/dev/null\n".to_string(),
+            Tty::NoStty => String::new(),
         };
         let inner = move |tag: &str| {
             format!("rm -rf ${{_spd:?}}\n{stty}printf '\\036Z%s\\037' {tag}\nunset _spd\n")
