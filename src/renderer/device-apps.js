@@ -35,7 +35,7 @@ function renderDevices() {
   const shortcuts = $('#device-shortcuts'); shortcuts.replaceChildren();
   for (const entry of deviceApps.entries.filter(entry => entry.profile.type !== 'local')) {
     const { profile } = entry;
-    const title = `${profile.label}${profile.type === 'ssh' ? ` :${profile.port}` : ''}`;
+    const title = `${profile.label}${profile.type === 'ssh' ? ` :${profile.port || 22}` : ''}`;
     const shortcut = button('', () => {}, 'desktop-file shortcut'); shortcut.dataset.device = profile.id;
     shortcut.append(deviceIcon(), element('span', title), element('small', deviceConnectionLabel(entry)));
     desktopAction(shortcut, () => openDevice(entry)); shortcuts.append(shortcut);
