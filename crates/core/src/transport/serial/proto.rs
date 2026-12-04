@@ -99,6 +99,13 @@ pub(super) enum Fail {
     Console(String),
 }
 
+/// An I/O error on the byte link is a link failure.
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Fail::Link(e.to_string())
+    }
+}
+
 /// Result of waiting for one reply frame.
 enum Wait<R> {
     Got(R),
@@ -851,18 +858,18 @@ impl Proto {
         }
     }
 
+    /// Reads from the link for at most `timeout` and keeps what arrived (see
+    /// `absorb`). Returns the number of bytes read into `buf`.
+    fn receive(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Fail> {
+        let n = self.link.read(buf, timeout)?;
+        self.absorb(&buf[..n]);
+        Ok(n)
+    }
+
     fn take_pending(&mut self) -> Result<(), Fail> {
         let mut buf = [0u8; 4096];
-        loop {
-            let n = self
-                .link
-                .read(&mut buf, Duration::ZERO)
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            if n == 0 {
-                return Ok(());
-            }
-            self.absorb(&buf[..n]);
-        }
+        while self.receive(&mut buf, Duration::ZERO)? > 0 {}
+        Ok(())
     }
 
     /// Input typed into a console nobody reads is not lost: it waits, and
@@ -922,9 +929,7 @@ impl Proto {
         while !rest.is_empty() {
             let (piece, tail) = rest.split_at(size.min(rest.len()));
             self.take_pending()?;
-            self.link
-                .write_all(piece)
-                .map_err(|e| Fail::Link(e.to_string()))?;
+            self.link.write_all(piece)?;
             self.drained()?;
             rest = tail;
             size = (size * 2).min(PIECE);
@@ -950,9 +955,7 @@ impl Proto {
         if self.trace {
             eprintln!("serial> {:?} (ping)", String::from_utf8_lossy(PING));
         }
-        self.link
-            .write_all(PING)
-            .map_err(|e| Fail::Link(e.to_string()))?;
+        self.link.write_all(PING)?;
         let end = Instant::now() + wait;
         let mut answer = Vec::new();
         let mut buf = [0u8; 4096];
@@ -968,11 +971,7 @@ impl Proto {
                 }
                 return Ok(false);
             }
-            let n = self
-                .link
-                .read(&mut buf, (end - now).min(Duration::from_millis(100)))
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            self.absorb(&buf[..n]);
+            let n = self.receive(&mut buf, (end - now).min(Duration::from_millis(100)))?;
             answer.extend_from_slice(&buf[..n]);
             // A line left open by noise answers with the continuation
             // prompt (PS2, "> ") instead.
@@ -1005,7 +1004,7 @@ impl Proto {
         if !idle || !self.pings || self.pinged(STALL)? {
             return Ok(true);
         }
-        match self.link.pending().map_err(|e| Fail::Link(e.to_string()))? {
+        match self.link.pending()? {
             Some(left) if left > 0 => Err(self.not_reading(left)),
             _ => Ok(false),
         }
@@ -1014,9 +1013,7 @@ impl Proto {
     /// Learns what the session shell prints for `PING`: the end of its
     /// prompt (see `prompt`), or nothing if it prints no prompt.
     fn learn_prompt(&mut self) -> Result<(), Fail> {
-        self.link
-            .write_all(PING)
-            .map_err(|e| Fail::Link(e.to_string()))?;
+        self.link.write_all(PING)?;
         let end = Instant::now() + self.reply_timeout(PING.len(), 64);
         let mut answer: Vec<u8> = Vec::new();
         let mut buf = [0u8; 4096];
@@ -1028,14 +1025,10 @@ impl Proto {
             } else {
                 Duration::from_millis(150)
             };
-            let n = self
-                .link
-                .read(&mut buf, wait.min(Duration::from_millis(150)))
-                .map_err(|e| Fail::Link(e.to_string()))?;
+            let n = self.receive(&mut buf, wait.min(Duration::from_millis(150)))?;
             if n == 0 && !answer.is_empty() {
                 break;
             }
-            self.absorb(&buf[..n]);
             answer.extend_from_slice(&buf[..n]);
         }
         let line = answer
@@ -1078,8 +1071,7 @@ impl Proto {
     /// input for good when such a backlog meets the next boot.) So after
     /// `STALL` without progress the rest is discarded and GUI mode is left.
     fn drained(&mut self) -> Result<(), Fail> {
-        let link = |e: std::io::Error| Fail::Link(e.to_string());
-        let Some(mut left) = self.link.pending().map_err(link)? else {
+        let Some(mut left) = self.link.pending()? else {
             return Ok(());
         };
         let mut deadline = Instant::now() + STALL + self.wire(left) * 2;
@@ -1090,12 +1082,8 @@ impl Proto {
                 return Err(self.not_reading(left));
             }
             // Keep reading meanwhile (doubles as the 1 ms poll interval).
-            let n = self
-                .link
-                .read(&mut buf, Duration::from_millis(1))
-                .map_err(link)?;
-            self.absorb(&buf[..n]);
-            let now = self.link.pending().map_err(link)?.unwrap_or(0);
+            self.receive(&mut buf, Duration::from_millis(1))?;
+            let now = self.link.pending()?.unwrap_or(0);
             if now < left {
                 // Progress (a slow line): allow for the rest.
                 deadline = deadline.max(Instant::now() + self.wire(now) * 2 + STALL);
@@ -1135,11 +1123,7 @@ impl Proto {
             if now >= deadline {
                 return Ok(None);
             }
-            let n = self
-                .link
-                .read(&mut buf, (deadline - now).min(Duration::from_millis(100)))
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            self.absorb(&buf[..n]);
+            self.receive(&mut buf, (deadline - now).min(Duration::from_millis(100)))?;
         }
     }
 
@@ -1188,17 +1172,9 @@ impl Proto {
     fn drain(&mut self, quiet: Duration) -> Result<(), Fail> {
         let mut buf = [0u8; 4096];
         let end = Instant::now() + quiet * 4;
-        while Instant::now() < end {
-            let n = self
-                .link
-                .read(&mut buf, quiet)
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            // Kept for boot detection; callers clear `seen` as needed.
-            self.absorb(&buf[..n]);
-        }
+        // What arrives is kept for boot detection (`seen`); callers clear it
+        // as needed.
+        while Instant::now() < end && self.receive(&mut buf, quiet)? > 0 {}
         self.rx.clear();
         Ok(())
     }
