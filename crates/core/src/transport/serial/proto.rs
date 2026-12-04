@@ -263,24 +263,35 @@ fn new_sid() -> String {
         .collect()
 }
 
-/// Shell text (for a guarded script, never a typed line: it holds quotes
-/// and `[!`) that clears `k` unless the file name `$n` is one the staging
-/// directory uses: the session's bookkeeping, a guarded script and its
-/// pieces, and a run's files (`<id>.<s|i|o|e|r|b|t|p|q>`, upload pieces
-/// `<id>.<s|i>.<n>`).
-const STAGING_NAME: &str = r"case $n in
-o|y|h|h.n|q|g|t|p) ;;
-g.*) case ${n#g.} in ''|*[!0-9]*) k=;; esac;;
-*) case ${n%%.*} in ''|*[!0-9]*) k=;; esac
-case ${n#*.} in [sioerbtpq]) ;; [si].*) case ${n#*.?.} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
-esac";
-/// The same rule for a typed line (no quotes, no `[!`, see
-/// `typed_lines_are_short_and_inert`), used where nothing more can be staged
-/// (a full staging area): sets `k=1` if `$n` is a name [`STAGING_NAME`]
-/// accepts, other than the session's bookkeeping that must stay (`o`, `y`,
-/// `h`, `q`), and clears `k` otherwise. The numeric parts are checked by
-/// stripping one leading digit at a time; an empty part is `x`.
-const STAGING_NAME_TYPED: &str = "a=;b=;case $n in g|t|p|h.n) a=0;b=0;;g.*) a=0;b=${n#g.};;*.[sioerbtpq]) a=${n%.?};b=0;;*.[si].*) a=${n%.?.*};b=${n##*.};;esac;d=${a:-x}${b:-x};while case $d in [0-9]*) d=${d#?};;*) false;;esac;do :;done;k=;[ x$d = x ]&&k=1;";
+/// Shell text that sets `_s=1` if the file name `$n` is one this tool
+/// generates in the staging directory and may remove, and clears `_s`
+/// otherwise: a run's files (`<id>.<s|i|o|e|r|b|t|p|q>`, upload pieces
+/// `<id>.<s|i>.<n>`), a guarded script and its pieces (`g`, `g.<n>`), and
+/// the bookkeeping that is rewritten as needed (`t`, `p`, `h.n`); not the
+/// session's bookkeeping that must stay (`o`, `y`, `h`, `q`). Every number
+/// is ASCII digits, at least one. Usable in a typed line (no quotes, no `!`,
+/// see `typed_lines_are_short_and_inert`): `$n` and its parts are expanded
+/// only in assignments and `case` words, never word-split or globbed, so a
+/// name with spaces or glob characters is only ever rejected. The numeric
+/// parts are checked by stripping one leading digit at a time (no `[!`); an
+/// empty part is `x`. Sets `_a`, `_b`, `_d` and `_s`, nothing else.
+macro_rules! disposable_name_rule {
+    () => {
+        "_a=;_b=0;case $n in g|t|p|h.n) _a=0;;g.*) _a=${n#g.};;*) _a=${n%%.*};case ${n#*.} in [sioerbtpq]) ;;[si].*) _b=${n#*.?.};;*) _a=;;esac;;esac;_d=${_a:-x}${_b:-x};while case $_d in [0-9]*) _d=${_d#?};;*) false;;esac;do :;done;_s=;case x$_d in x) _s=1;;esac;"
+    };
+}
+/// Shell text that clears `k` unless the file name `$n` is one the staging
+/// directory uses: [`STAGING_NAME_TYPED`]'s names and the session's
+/// bookkeeping. It never sets `k` (the stale-directory sweep accumulates it
+/// over a directory's files).
+const STAGING_NAME: &str = concat!(
+    disposable_name_rule!(),
+    "case $n in o|y|h|q) _s=1;;esac;case $_s in 1) ;;*) k=;;esac"
+);
+/// The rule for a typed line, used where nothing more can be staged (a full
+/// staging area): sets `_s=1` for the generated names that may be removed
+/// (see `disposable_name_rule`).
+const STAGING_NAME_TYPED: &str = disposable_name_rule!();
 /// Largest piece written before the transport checks that the target took
 /// the previous one; each request starts with a smaller piece.
 const PIECE: usize = 128;
@@ -495,10 +506,13 @@ fn doubled(text: &str) -> Option<String> {
 
 /// Typed line that removes what was staged after a staging write failed for
 /// lack of space: regular files with exact staging names (see
-/// `STAGING_NAME_TYPED`), not the session's bookkeeping; answers `C`.
+/// `STAGING_NAME_TYPED`), not the session's bookkeeping; answers `C` with
+/// `0`, or `1` if an `rm` failed. `$f` is expanded unquoted only once the
+/// name passed the rule, which accepts only digits, dots and letters (and
+/// `$_spd` is a generated path of the same kind).
 fn full_staging_cleanup(tag: &str) -> String {
     format!(
-        r"for f in ${{_spd:?}}/*;do n=${{f##*/}};{STAGING_NAME_TYPED}[ x$k = x1 ]&&[ -f $f ]&&[ ! -L $f ]&&rm -f $f;done;printf \\036C%s\\037 {tag};",
+        r"_e=0;for f in ${{_spd:?}}/*;do n=${{f##*/}};{STAGING_NAME_TYPED}case $_s in 1) [ -f $f ]&&[ ! -L $f ]&&{{ rm -f $f||_e=1;}};;esac;done;printf \\036C%s:%s\\037 {tag} $_e;",
     )
 }
 
@@ -1824,16 +1838,29 @@ impl Proto {
         // Remove what was staged, except the session's own bookkeeping:
         // regular files with exact staging names only (a typed line: nothing
         // more can be staged, see `STAGING_NAME_TYPED`).
-        let _ = self.request(40, full_staging_cleanup, |tag, f| {
-            (f.kind == b'C' && f.tag == tag).then_some(Ok(()))
+        // Reported as cleared only if the target said every `rm` succeeded.
+        let cleared = self.request(40, full_staging_cleanup, |tag, f| {
+            if f.kind != b'C' || f.tag != tag {
+                return None;
+            }
+            match f.fields.as_slice() {
+                [e] if e == "0" => Some(Ok(true)),
+                [e] if e == "1" => Some(Ok(false)),
+                _ => Some(Err(())),
+            }
         });
+        let cleanup = match cleared {
+            Ok(true) => "已清除本次暫存檔",
+            Ok(false) | Err(Fail::Soft(_)) => "未能確認已清除本次暫存檔",
+            Err(fail) => return Err(fail),
+        };
         let free = match df_available(&df) {
             Some(kib) => format!("可用 {kib} KiB"),
             None => "可用空間未知".to_string(),
         };
         let lead = if known { E_COPY_FULL } else { E_STAGING_FULL };
         Ok(Some(Fail::Soft(format!(
-            "{lead}：{dir}（{free}）；已清除本次暫存檔，連線仍可使用"
+            "{lead}：{dir}（{free}）；{cleanup}，連線仍可使用"
         ))))
     }
 
@@ -2769,46 +2796,366 @@ mod tests {
         assert!(!line.contains("[!"), "{line}");
     }
 
-    /// The typed staging-name rule accepts exactly what the guarded one
-    /// accepts, except the bookkeeping a full-staging cleanup keeps.
+    /// The staging-name grammar, written independently of the shell rules:
+    /// every name the staging directory uses (bookkeeping `o y h h.n q g t
+    /// p`, `g.<n>`, `<id>.<s|i|o|e|r|b|t|p|q>`, `<id>.<s|i>.<n>`, all
+    /// numbers ASCII digits, at least one).
+    fn generated_staging_name(n: &str) -> bool {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        match n {
+            "o" | "y" | "h" | "h.n" | "q" | "g" | "t" | "p" => true,
+            _ => match n.strip_prefix("g.") {
+                Some(id) => digits(id),
+                None => match n.split_once('.') {
+                    Some((id, rest)) => {
+                        digits(id)
+                            && match rest.as_bytes() {
+                                [c] => b"sioerbtpq".contains(c),
+                                [b's' | b'i', b'.', ..] => digits(&rest[2..]),
+                                _ => false,
+                            }
+                    }
+                    None => false,
+                },
+            },
+        }
+    }
+
+    /// Names the full-staging cleanup may remove: generated names other than
+    /// the session's bookkeeping that must stay.
+    fn disposable_staging_name(n: &str) -> bool {
+        generated_staging_name(n) && !matches!(n, "o" | "y" | "h" | "q")
+    }
+
+    /// Every generated-name form for each id in `ids` (pieces numbered by
+    /// `pieces`).
+    fn generated_forms(ids: &[String], pieces: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = ["o", "y", "h", "h.n", "q", "g", "t", "p"]
+            .map(String::from)
+            .to_vec();
+        for id in ids {
+            out.push(format!("g.{id}"));
+            for c in "sioerbtpq".chars() {
+                out.push(format!("{id}.{c}"));
+            }
+            for c in ["s", "i"] {
+                for p in pieces {
+                    out.push(format!("{id}.{c}.{p}"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Generated names and systematic mutations of them: every deletion,
+    /// insertion and replacement of one character (dots, spaces, glob and
+    /// shell characters, dashes, digits, letters, control characters), extra
+    /// suffixes and prefixes, plus names reviewers found.
+    fn staging_name_candidates(
+        ids: &[String],
+        pieces: &[&str],
+        chars: &[char],
+    ) -> std::collections::BTreeSet<String> {
+        let valid = generated_forms(ids, pieces);
+        let mut names = std::collections::BTreeSet::new();
+        for v in &valid {
+            names.insert(v.clone());
+            for suffix in [
+                ".", ".x", ".3", ".s", ".s.1", "x", " ", "*", "-", "..", ".extra.3",
+            ] {
+                names.insert(format!("{v}{suffix}"));
+            }
+            for prefix in ["-", " ", ".", "x", "0", "*", "-rf "] {
+                names.insert(format!("{prefix}{v}"));
+            }
+            let cs: Vec<char> = v.chars().collect();
+            for i in 0..=cs.len() {
+                if i < cs.len() {
+                    let mut d = cs.clone();
+                    d.remove(i);
+                    names.insert(d.into_iter().collect());
+                }
+                for &c in chars {
+                    let mut d = cs.clone();
+                    d.insert(i, c);
+                    names.insert(d.into_iter().collect());
+                    if i < cs.len() {
+                        let mut d = cs.clone();
+                        d[i] = c;
+                        names.insert(d.into_iter().collect());
+                    }
+                }
+            }
+        }
+        for n in [
+            "12.s.extra.3",
+            "1.s. = x -o x",
+            "1.s.2 3",
+            "1..s.2",
+            "1.s..2",
+            "1.s.2.",
+            "g.1 -o x",
+            "x -o 1.s",
+            "1 2.s",
+            "1.s.* *",
+            "1.s.$(id)",
+            "1.s.`id`",
+            "1.s.;id",
+            "1.s.2\n3",
+            "-1.s",
+            "1-2.s",
+            "12.notes",
+            "12.notes.s",
+            "1x.o",
+            "g.1x",
+            "g.1.2",
+            "3.i.2.4",
+            "h.n.1",
+            "t.s",
+            "notes.txt",
+            "9.o ",
+            "g x",
+            "s",
+            "12",
+            "12.",
+            ".s",
+            "*",
+            "?.s",
+            "[1].s",
+            "1.[s]",
+            "1.s.[0-9]",
+            "=",
+            "-o",
+            "x",
+            "1.s.\\",
+            "1.s.'",
+            "1.s.\"",
+        ] {
+            names.insert(n.to_string());
+        }
+        names
+    }
+
+    /// The POSIX shells installed here among `/bin/sh`, `dash`, `bash
+    /// --posix` and `busybox sh`, as a label and an argv.
+    #[cfg(unix)]
+    fn posix_shells() -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
+        let find = |name: &str| {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|d| d.join(name))
+                    .find(|p| p.is_file())
+            })
+        };
+        let mut shells = vec![("/bin/sh", vec!["/bin/sh".into()])];
+        if let Some(p) = find("dash") {
+            shells.push(("dash", vec![p.into()]));
+        }
+        if let Some(p) = find("bash") {
+            shells.push(("bash --posix", vec![p.into(), "--posix".into()]));
+        }
+        if let Some(p) = find("busybox") {
+            shells.push(("busybox sh", vec![p.into(), "sh".into()]));
+        }
+        shells
+    }
+
+    /// Runs `script` (fed on stdin, it can be large) in `shell`.
+    #[cfg(unix)]
+    fn run_shell(
+        shell: &[std::ffi::OsString],
+        script: &str,
+        cwd: &std::path::Path,
+    ) -> std::process::Output {
+        use std::io::Write;
+        let mut child = std::process::Command::new(&shell[0])
+            .args(&shell[1..])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let script = script.to_string();
+        let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        out
+    }
+
+    fn sh_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+
+    /// Both staging-name rules agree with the name grammar on generated
+    /// names and their mutations, in every POSIX shell installed here, and
+    /// print nothing on stderr. The guarded rule only ever clears `k` (the
+    /// stale-directory sweep accumulates it over a directory's files).
     #[cfg(unix)]
     #[test]
-    fn typed_staging_name_rule_matches_the_guarded_one() {
-        let names: Vec<&str> = concat!(
-            "o|y|h|h.n|q|g|t|p|g.0|g.12|g.|g.1x|g.1.2|1.s|12.i|3.o|3.e|3.r|3.b|3.t|3.p|3.q|",
-            "3.x|3.ss|3.s.0|3.i.17|3.o.1|3.s.|3.s.1x|3.i.2.4|3.s.s|12.notes|12.notes.s|1x.o|",
-            "x.s|.s|s|12|12.|-1.s|1-2.s|h.n.1|t.s|notes.txt|9.o |g x|1.s.2 3"
-        )
-        .split('|')
-        .collect();
-        let script: String = names
-            .iter()
-            .map(|n| {
-                format!(
-                    "n='{n}'; k=1\n{STAGING_NAME}\ng=$k\n{STAGING_NAME_TYPED}\necho \"{n}|$g|$k\"\n"
-                )
+    fn staging_name_rules_match_the_grammar_in_every_shell() {
+        let mut ids: Vec<String> = [
+            "0",
+            "1",
+            "9",
+            "10",
+            "07",
+            "4294967295",
+            "18446744073709551615",
+            "18446744073709551616",
+        ]
+        .map(String::from)
+        .to_vec();
+        let chars = [
+            '.', ' ', '*', '?', '[', ']', '-', 'x', '0', 's', 'S', '\n', '\t', '\\', '$', ';', '=',
+            '!',
+        ];
+        let mut names = staging_name_candidates(&ids, &["0", "1", "10", "99999"], &chars);
+        // Very long numbers: generated forms and a few mutations.
+        ids = vec!["9".repeat(1000)];
+        for v in generated_forms(&ids, &["7", &"3".repeat(1000)]) {
+            names.insert(format!("{v}x"));
+            names.insert(format!("{v} "));
+            names.insert(format!("{v}.3"));
+            names.insert(v);
+        }
+        let names: Vec<String> = names.into_iter().collect();
+        let mut script = format!(
+            "c() {{ n=$1; k=1\n{STAGING_NAME}\nr1=$k; k=\n{STAGING_NAME}\nr2=$k; k=7; _s=x\n{STAGING_NAME_TYPED}\necho \"$2 ${{r1:-0}}${{r2:-0}}${{k}}${{_s:-0}}\"\n}}\n"
+        );
+        for (i, n) in names.iter().enumerate() {
+            script += &format!("c {} {i}\n", sh_quote(n));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shells = posix_shells();
+        println!(
+            "staging-name rules checked under: {:?} ({} names)",
+            shells.iter().map(|s| s.0).collect::<Vec<_>>(),
+            names.len()
+        );
+        for (label, shell) in &shells {
+            let out = run_shell(shell, &script, dir.path());
+            assert!(out.status.success(), "{label}: {:?}", out.status);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(text.lines().count(), names.len(), "{label}");
+            let mut wrong = Vec::new();
+            for (i, (line, name)) in text.lines().zip(&names).enumerate() {
+                // Guarded rule from k=1, guarded rule from k= (must stay
+                // empty), `k` after the typed rule (untouched), typed rule.
+                let g = u8::from(generated_staging_name(name));
+                let d = u8::from(disposable_staging_name(name));
+                let expect = format!("{i} {g}07{d}");
+                if line != expect {
+                    wrong.push(format!("{name:?}: got {line:?}, grammar says {expect:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{label}: {}", wrong.join("\n"));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "",
+                "{label}: stderr is not empty"
+            );
+        }
+    }
+
+    /// The full-staging cleanup line, run for real on a directory holding a
+    /// file of every candidate name: removes exactly the disposable names,
+    /// nothing outside the directory (a word-split name could name files in
+    /// the working directory), prints nothing on stderr and reports success.
+    #[cfg(unix)]
+    #[test]
+    fn full_staging_cleanup_removes_exactly_disposable_names_in_every_shell() {
+        let ids: Vec<String> = ["0", "12"].map(String::from).to_vec();
+        // Lower case only: the host file system may ignore case.
+        let chars = [
+            '.', ' ', '*', '?', '[', '-', 'x', '0', 's', '\n', '\t', '\\', '$', ';', '=',
+        ];
+        let names: Vec<String> = staging_name_candidates(&ids, &["0", "3"], &chars)
+            .into_iter()
+            .filter(|n| {
+                !n.is_empty()
+                    && !n.contains('/')
+                    && n != "."
+                    && n != ".."
+                    && n.len() < 250
+                    && *n == n.to_lowercase()
             })
             .collect();
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .unwrap();
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(text.lines().count(), names.len(), "{text}");
-        for line in text.lines() {
-            let mut parts = line.rsplitn(3, '|');
-            let (typed, guarded, name) = (
-                parts.next().unwrap(),
-                parts.next().unwrap(),
-                parts.next().unwrap(),
+        let decoys = ["x", "=", "-o", "1.s.", "3", "-rf", "1.s.2", "id"];
+        let shells = posix_shells();
+        println!(
+            "full-staging cleanup checked under: {:?} ({} files)",
+            shells.iter().map(|s| s.0).collect::<Vec<_>>(),
+            names.len()
+        );
+        for (label, shell) in &shells {
+            let root = tempfile::tempdir().unwrap();
+            let spd = root.path().join("spd");
+            let cwd = root.path().join("cwd");
+            std::fs::create_dir(&spd).unwrap();
+            std::fs::create_dir(&cwd).unwrap();
+            for n in &names {
+                std::fs::write(spd.join(n), "x").unwrap();
+            }
+            for n in decoys {
+                std::fs::write(cwd.join(n), "x").unwrap();
+            }
+            assert_eq!(std::fs::read_dir(&spd).unwrap().count(), names.len());
+            let tag = "abcdefgh123";
+            let script = format!("_spd={}\n{}\n", spd.display(), full_staging_cleanup(tag));
+            let out = run_shell(shell, &script, &cwd);
+            assert!(out.status.success(), "{label}: {:?}", out.status);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("\x1eC{tag}:0\x1f"),
+                "{label}"
             );
-            let kept = ["o", "y", "h", "q"].contains(&name);
-            let expect = if kept { "" } else { guarded };
-            assert_eq!(typed, expect, "{name:?}: guarded rule says {guarded:?}");
+            let mut wrong = Vec::new();
+            for n in &names {
+                let kept = spd.join(n).exists();
+                if kept == disposable_staging_name(n) {
+                    wrong.push(format!("{n:?} kept: {kept}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{label}: {}", wrong.join("\n"));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "",
+                "{label}: stderr is not empty"
+            );
+            for n in decoys {
+                assert!(cwd.join(n).exists(), "{label}: decoy {n:?} removed");
+            }
         }
-        // Spot checks of the guarded rule itself.
-        assert!(text.contains("3.s.0|1|1") && text.contains("12.notes||"));
+    }
+
+    /// A staged file the cleanup could not remove is reported (`1`), so the
+    /// caller does not claim the staged files were cleared.
+    #[cfg(unix)]
+    #[test]
+    fn full_staging_cleanup_reports_a_file_it_could_not_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        for (label, shell) in &posix_shells() {
+            let root = tempfile::tempdir().unwrap();
+            let spd = root.path().join("spd");
+            std::fs::create_dir(&spd).unwrap();
+            std::fs::write(spd.join("12.o"), "x").unwrap();
+            std::fs::write(spd.join("o"), "x").unwrap();
+            std::fs::set_permissions(&spd, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let tag = "abcdefgh123";
+            let script = format!("_spd={}\n{}\n", spd.display(), full_staging_cleanup(tag));
+            let out = run_shell(shell, &script, root.path());
+            std::fs::set_permissions(&spd, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // As root the `rm` succeeds; either way the answer is the truth.
+            let left = spd.join("12.o").exists();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("\x1eC{tag}:{}\x1f", if left { 1 } else { 0 }),
+                "{label}"
+            );
+            assert!(spd.join("o").exists(), "{label}");
+        }
     }
 
     #[test]
