@@ -114,7 +114,7 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
         "custom-save" | "custom-remove" => {
             let _gate = state
                 .custom_execution
-                .try_lock()
+                .try_write()
                 .map_err(|_| "App 操作執行中，請稍後修改定義")?;
             let store = state.custom_apps.lock().map_err(|_| "App 設定鎖錯誤")?;
             let result = if command == "custom-save" {
@@ -147,10 +147,13 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
         "custom-read" | "custom-write" | "custom-preview-read" | "custom-preview-write" => {}
         _ => return Err("不支援的自訂 App 操作".into()),
     }
+    // Shared: commands of different apps and devices run side by side (writes
+    // to one device stay serial through `Session::writes`). Only a save or
+    // remove of a definition excludes them.
     let _gate = state
         .custom_execution
-        .try_lock()
-        .map_err(|_| "另一個 App 操作執行中，請稍後重試")?;
+        .try_read()
+        .map_err(|_| "App 定義正在修改，請稍後重試")?;
     let def = if command.starts_with("custom-preview-") {
         definition(&payload["definition"])?
     } else {
@@ -259,6 +262,47 @@ mod tests {
             "views":[{"label":"Output","kind":"output","source":"read"}]
         })).unwrap().as_bytes()).unwrap()
     }
+    struct QuietHost;
+    impl crate::Host for QuietHost {
+        fn emit(&self, _: Event) -> bool {
+            true
+        }
+        fn confirm(&self, _: crate::Prompt) -> bool {
+            false
+        }
+    }
+    const BUSY: &str = "另一個 App 操作執行中，請稍後重試";
+
+    #[test]
+    fn a_running_command_does_not_reject_other_commands_but_blocks_saves() {
+        let dir = directory("gate");
+        let service = Service::new(
+            crate::ServiceConfig {
+                data_dir: dir.clone(),
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let preview = json!({
+            "definition": definition(),
+            "parameters": {},
+            "bindings": {"reader": "profile-other"},
+            "operation": "read",
+        });
+        // One command is running (holds the gate).
+        let running = service.custom_execution.try_read().unwrap();
+        let other = dispatch(&service, "custom-preview-read", preview.clone()).unwrap_err();
+        assert_ne!(other, BUSY, "another app must not be rejected as busy");
+        // A save or remove is still refused while a command runs.
+        let save = dispatch(&service, "custom-save", json!({"definition": definition()}));
+        assert_eq!(save.unwrap_err(), "App 操作執行中，請稍後修改定義");
+        drop(running);
+        dispatch(&service, "custom-save", json!({"definition": definition()})).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn directory(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "sp-export-{name}-{}-{}",

@@ -33,6 +33,8 @@ enum Msg {
         done: Sender<Result<()>>,
     },
     Barrier(Sender<()>),
+    /// Everything before this is written; then the writer thread ends.
+    Stop(Sender<()>),
 }
 
 pub struct ConsoleLog {
@@ -245,7 +247,7 @@ impl Writer {
                 let result = clear_files(&self.dir, &id);
                 let _ = done.send(result);
             }
-            Msg::Barrier(done) => {
+            Msg::Barrier(done) | Msg::Stop(done) => {
                 let _ = done.send(());
             }
         }
@@ -307,7 +309,11 @@ impl ConsoleLog {
             .name("console-log".into())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
+                    let stop = matches!(msg, Msg::Stop(_));
                     writer.handle(msg);
+                    if stop {
+                        break;
+                    }
                 }
             })
             .expect("spawn console-log writer");
@@ -411,6 +417,33 @@ impl ConsoleLog {
             })
             .map_err(|_| "主控台紀錄寫入器已停止")?;
         wait.recv().map_err(|_| "主控台紀錄寫入器已停止")?
+    }
+    /// At process exit: refuse new chunks (the producers are gone by now: the
+    /// sessions are closed), write everything already queued and end the
+    /// writer thread. Gives up after `limit` (a stuck disk must not hold the
+    /// exit); returns whether the writer finished.
+    pub fn shutdown(&self, limit: std::time::Duration) -> bool {
+        self.enabled.store(false, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + limit;
+        let (done, wait) = channel();
+        let mut stop = Msg::Stop(done);
+        // `send` would block on a full queue behind a stuck writer: retry
+        // until the deadline instead.
+        loop {
+            match self.tx.try_send(stop) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return true,
+                Err(TrySendError::Full(back)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    stop = back;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+        wait.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .is_ok()
     }
     /// Wait until everything queued so far is on disk (tests, tail reads).
     pub fn sync(&self) {

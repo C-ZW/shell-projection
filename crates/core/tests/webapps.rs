@@ -18,6 +18,10 @@ fn accepts_web_addresses_and_rejects_privileged_schemes() {
         "https://user:secret@example.com",
         "http://tauri.localhost",
         "http://ipc.localhost",
+        "http://htmlapp.localhost",
+        "https://htmlapp.localhost:8443/x",
+        "http://HTMLAPP.localhost./",
+        "http://tauri.localhost./",
         "https://example.com\n/inject",
         "https:\\example.com",
     ] {

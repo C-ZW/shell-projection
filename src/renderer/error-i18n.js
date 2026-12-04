@@ -198,7 +198,7 @@ const errorI18nExact = new Map([
   ['App 定義已變更，請重新開啟編輯器', 'The app definition has changed. Reopen the editor.'],
   ['App 已變更或不存在', 'The app has changed or no longer exists.'],
   ['App 操作執行中，請稍後修改定義', 'An app operation is running. Wait before changing the definition.'],
-  ['另一個 App 操作執行中，請稍後重試', 'Another app operation is running. Try again later.'],
+  ['App 定義正在修改，請稍後重試', 'The app definition is being changed. Try again shortly.'],
   ['App 草稿狀態無效', 'Invalid app draft state.'],
   ['App 使用設定格式無效', 'Invalid app preferences.'],
   ['表單參數格式無效', 'Invalid form parameters.'],
