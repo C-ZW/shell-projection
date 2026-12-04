@@ -291,6 +291,17 @@ const PING: &[u8] = b"\r";
 /// After the target was found not reading, nothing more is typed until it
 /// prints something or this much time has passed.
 const MUTE: Duration = Duration::from_secs(10);
+/// Printed (ACK) by a request for each step of work whose number grows with
+/// its input: the join of an upload prints one per piece appended. How long
+/// such work takes depends on the target (slow flash, a slow disk) and has
+/// no fixed bound, so the host waits for the reply as long as these keep
+/// coming: after each, for the latency plus as long as the request has run
+/// so far (what is left after the last step, the checksum of the joined
+/// file, reads what the steps wrote). A lost request prints none and times
+/// out after the latency like any other. The host never types this byte (no
+/// echo holds it), the shell prints it for nothing else, and no single bit
+/// flip turns it into a frame marker.
+const PROGRESS: u8 = 0x06;
 
 struct Ready {
     caps: Caps,
@@ -680,6 +691,8 @@ pub(super) struct Proto {
     trace: bool,
     /// When the target last sent a byte.
     last_rx: Option<Instant>,
+    /// When the target last sent `PROGRESS`.
+    progress: Option<Instant>,
     /// What the session shell answers to `PING`, learned at takeover.
     prompt: Prompt,
     /// When the target was found not taking input (see `not_reading`).
@@ -757,6 +770,7 @@ impl Proto {
             live,
             trace: std::env::var_os("SHELL_PROJECTION_SERIAL_TRACE").is_some(),
             last_rx: None,
+            progress: None,
             prompt: Prompt::Unknown,
             mute: None,
         }
@@ -823,6 +837,9 @@ impl Proto {
     fn absorb(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
             self.heard();
+        }
+        if bytes.contains(&PROGRESS) {
+            self.progress = self.last_rx;
         }
         self.rx.extend_from_slice(bytes);
         self.remember(bytes);
@@ -1120,10 +1137,14 @@ impl Proto {
     /// `early`, a damaged frame arriving meanwhile ends the wait at once: the
     /// reply was most likely hit by line noise, and waiting out the timeout
     /// would only delay the retry. Only idempotent requests use `early`.
+    /// With `paced` (the time the request was sent and the time its reply
+    /// needs after its last step), the request prints `PROGRESS` for each
+    /// step, and each one moves the deadline (see `PROGRESS`).
     fn wait_frame<R>(
         &mut self,
-        deadline: Instant,
+        mut deadline: Instant,
         early: bool,
+        paced: Option<(Instant, Duration)>,
         mut accept: impl FnMut(&Frame) -> Option<R>,
     ) -> Result<Wait<R>, Fail> {
         let start = self.broken;
@@ -1138,8 +1159,16 @@ impl Proto {
                     }
                     None => self.broken += 1,
                 },
-                None if Instant::now() >= deadline => return Ok(Wait::Timeout),
-                None => {}
+                None => {
+                    if let Some((sent, after)) = paced
+                        && let Some(at) = self.progress.filter(|at| *at >= sent)
+                    {
+                        deadline = deadline.max(at + after + (at - sent));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(Wait::Timeout);
+                    }
+                }
             }
             if early && self.broken != start {
                 return Ok(Wait::Broken);
@@ -1149,17 +1178,20 @@ impl Proto {
 
     /// Sends the idempotent request `text` and waits (`early`, see
     /// `wait_frame`) for the reply `accept` takes, allowing for `expect`
-    /// reply bytes and `extra` time on the target.
+    /// reply bytes. A `paced` request prints `PROGRESS` for each step of
+    /// its work.
     fn exchange<R>(
         &mut self,
         text: &str,
         expect: usize,
-        extra: Duration,
+        paced: bool,
         accept: impl FnMut(&Frame) -> Option<R>,
     ) -> Result<Wait<R>, Fail> {
         self.send(text)?;
-        let deadline = Instant::now() + self.reply_timeout(text.len(), expect) + extra;
-        self.wait_frame(deadline, true, accept)
+        let sent = Instant::now();
+        let deadline = sent + self.reply_timeout(text.len(), expect);
+        let paced = paced.then(|| (sent, self.reply_timeout(0, expect)));
+        self.wait_frame(deadline, true, paced, accept)
     }
 
     /// Counts a missed reply against `budget`: a damaged one (retried at
@@ -1205,7 +1237,7 @@ impl Proto {
         self.send_as(&line, false)?;
         let deadline = Instant::now() + self.reply_timeout(line.len() + prelude.len(), 340);
         Ok(
-            match self.wait_frame(deadline, true, |f| {
+            match self.wait_frame(deadline, true, None, |f| {
                 (f.kind == b'P' && f.tag == tag).then(|| doubled(&f.fields.join(":")))
             })? {
                 Wait::Got(Some(marker)) => Some(marker),
@@ -1334,14 +1366,15 @@ impl Proto {
         line: impl FnMut(&str) -> String,
         accept: impl FnMut(&str, &Frame) -> Option<Result<R, ()>>,
     ) -> Result<R, Fail> {
-        self.request_slow(expect, Duration::ZERO, line, accept)
+        self.request_paced(expect, false, line, accept)
     }
 
-    /// `request` for commands that take `extra` time on the target.
-    fn request_slow<R>(
+    /// `request`; a `paced` command prints `PROGRESS` for each step of its
+    /// work (see `exchange`).
+    fn request_paced<R>(
         &mut self,
         expect: usize,
-        extra: Duration,
+        paced: bool,
         mut line: impl FnMut(&str) -> String,
         mut accept: impl FnMut(&str, &Frame) -> Option<Result<R, ()>>,
     ) -> Result<R, Fail> {
@@ -1349,7 +1382,7 @@ impl Proto {
         loop {
             let tag = self.tag();
             let text = format!("{}\r", line(&tag));
-            match self.exchange(&text, expect, extra, |f| accept(&tag, f))? {
+            match self.exchange(&text, expect, paced, |f| accept(&tag, f))? {
                 Wait::Got(Ok(result)) => return Ok(result),
                 Wait::Got(Err(())) | Wait::Broken => self.missed(&mut budget, false)?,
                 Wait::Timeout => self.missed(&mut budget, true)?,
@@ -1788,7 +1821,7 @@ impl Proto {
             } else {
                 size * 3 + 80
             };
-            let result = self.exchange(&text, expect, Duration::ZERO, |f| {
+            let result = self.exchange(&text, expect, false, |f| {
                 if f.kind != b'A' || f.tag != tag {
                     return None;
                 }
@@ -1848,13 +1881,15 @@ impl Proto {
             let append = caps.append("$x.$i", "$x");
             let whole = caps.tool.map(|t| t.digest(data));
             let report = caps.digest_of("$x");
-            // Assembly runs one `cat` per part: allow for it.
-            let (written, ok) = self.request_slow(
+            // The join appends every part and reports each (`PROGRESS`): its
+            // time grows with the parts and with the target's storage, and
+            // a retry starts it over, so no fixed allowance would do.
+            let (written, ok) = self.request_paced(
                 64,
-                Duration::from_millis(10) * parts as u32,
+                true,
                 |tag| {
                     format!(
-                        r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;",
+                        r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};printf \\{PROGRESS:03o};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;",
                     )
                 },
                 |tag, f| {
@@ -1927,7 +1962,7 @@ impl Proto {
         };
         let expect = count * BLOCK * 4 + 100;
         let off = offset.to_string();
-        let got = self.exchange(&line, expect, Duration::ZERO, |f| {
+        let got = self.exchange(&line, expect, false, |f| {
             if f.kind != b'D' || f.tag != tag {
                 return None;
             }
@@ -2143,7 +2178,7 @@ impl Proto {
             let (tag, sent) = self.send_guarded(&inner)?;
             let deadline = Instant::now() + self.reply_timeout(sent, 32);
             // Not `early`: a guarded command is not idempotent.
-            match self.wait_frame(deadline, false, |f| {
+            match self.wait_frame(deadline, false, None, |f| {
                 if f.tag != tag {
                     None
                 } else if f.kind == kind {
