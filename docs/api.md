@@ -88,7 +88,7 @@ Descriptors include source kind, description, JSON input/output schemas, result 
 | Read | `files.read` | Absolute file path | `{path, content, version, bytes}` |
 | Read | `files.search` | `{root, query, mode, recursive, budget?}` | Folder-shaped result with `entries`, `root`, `query`, `mode`, `search`, `truncated`, `warning`, `fetchedAt`, `strategy`; PC-side content search adds `budget` |
 | Write | `files.create` | `{path, content}` | New text file (mode `600`); fails with `CONFLICT` if the path exists, whatever its type. The content is written to a private sibling first and published only when complete, so a failed write leaves nothing at the path; the path itself is never opened. Publishing claims the name with `ln`; where hard links are unavailable, the absence is re-tested in the same command as the `mv` |
-| Write | `files.write` | `{path, content, version}` | Verified file with its new version; `CONFLICT` when the content no longer has `version`, re-tested in the same device command as the final move (with the device's `sha256sum`; without one, the metadata signature observed before the content was read) |
+| Write | `files.write` | `{path, content, version}` | Verified file with its new version; `CONFLICT` when the content no longer has `version`, re-tested by content in the same device command as the final move (with the device's `sha256sum`; else its `md5sum`; with neither, against a copy the device took before the content was read; never by metadata) |
 | Write | `files.mkdir` | Absolute path | `null` |
 | Write | `files.rename` | `{from, to}` | `null`; destination must not exist |
 | Write | `files.remove` | `{path, directory}` | `null`; directories must be empty |

@@ -111,7 +111,8 @@ fn stat_input(input: &Value) -> Result<(String, bool)> {
             .as_bool()
             .ok_or("INVALID_REQUEST: strong must be a boolean")?,
     };
-    Ok((absolute_path(string_input(&object["path"])?)?, strong))
+    let path = object.get("path").unwrap_or(&Value::Null);
+    Ok((absolute_path(string_input(path)?)?, strong))
 }
 impl ShellTarget {
     /// `files.stat`. Input is a path, or `{path, strong}`. A plain stat never
@@ -288,6 +289,8 @@ impl ShellTarget {
         if content.len() > crate::target::MAX_FILE || content.contains('\0') {
             return Err("文字內容無效或超過 1 MiB".into());
         }
+        // The tools discovery requires (see the `files.create` rule).
+        self.plan("files.create")?;
         // Write a private sibling first and publish it only when it holds all
         // of the content, so a failed write (a full filesystem) leaves nothing
         // at the name. The name is never opened: noclobber would still write

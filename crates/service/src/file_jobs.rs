@@ -359,6 +359,76 @@ mod tests {
         json!({"apiVersion":1,"kind":job["kind"],"source":job["source"],"destination":job["destination"],"input":input})
     }
 
+    /// A local shell that refuses every command naming `forbidden`: the
+    /// source endpoint is never sent the destination folder, and the reverse,
+    /// so swapped endpoints fail instead of passing unnoticed on one machine.
+    #[cfg(target_os = "macos")]
+    struct Fenced {
+        local: shell_projection_core::transport::LocalTransport,
+        forbidden: String,
+    }
+    #[cfg(target_os = "macos")]
+    impl shell_projection_core::transport::Transport for Fenced {
+        fn exec(
+            &self,
+            command: &str,
+            options: shell_projection_core::transport::ExecOptions,
+        ) -> Result<shell_projection_core::transport::CommandOutput> {
+            if command.contains(&self.forbidden) {
+                return Err(format!("sent to the wrong endpoint: {command}"));
+            }
+            self.local.exec(command, options)
+        }
+        fn connected(&self) -> bool {
+            self.local.connected()
+        }
+        fn disconnect(&self) {
+            self.local.disconnect();
+        }
+    }
+    /// Register a connected session `id` whose shell refuses `forbidden`;
+    /// returns its session reference.
+    #[cfg(target_os = "macos")]
+    fn fenced_session(
+        service: &Arc<Service>,
+        id: &str,
+        generation: u64,
+        forbidden: &std::path::Path,
+    ) -> Value {
+        use shell_projection_core::{
+            target::{Driver, Platform},
+            transport::{LocalTransport, silent_events},
+        };
+        let driver = Driver::new(
+            Arc::new(Fenced {
+                local: LocalTransport::new(silent_events()),
+                forbidden: forbidden.to_str().unwrap().to_owned(),
+            }),
+            Platform::Mac,
+            "local",
+        )
+        .unwrap();
+        let info = driver
+            .read
+            .invoke(R::Info, Value::Null)
+            .unwrap()
+            .json()
+            .unwrap();
+        service.sessions.lock().unwrap().insert(
+            id.into(),
+            Arc::new(crate::Session {
+                profile: json!({"type":"local","label":id}),
+                info: Mutex::new(info),
+                profile_id: id.into(),
+                driver,
+                generation,
+                writes: Mutex::new(()),
+                serial: None,
+            }),
+        );
+        json!({"id":id,"generation":generation})
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn retry_after_a_committed_root_targets_the_original_destination_session() {
@@ -390,8 +460,10 @@ mod tests {
             },
             Arc::new(QuietHost),
         );
-        let local = crate::connect(&service, json!({"type":"local"})).unwrap();
-        let session = json!({"id":local["profile"]["id"],"generation":local["generation"]});
+        // Two endpoints: the source session never sees the destination
+        // folder, the destination session never sees the source folder.
+        let from = fenced_session(&service, "source-device", 11, &destination);
+        let to = fenced_session(&service, "destination-device", 22, &source);
         let input = json!({
             "paths":[first.to_str().unwrap(),second.to_str().unwrap()],
             "directory":destination.to_str().unwrap(),
@@ -401,15 +473,15 @@ mod tests {
         let started = dispatch(
             &service,
             "device-job-start",
-            json!({"apiVersion":1,"kind":"transfer","source":session,"destination":session,"input":input}),
+            json!({"apiVersion":1,"kind":"transfer","source":from,"destination":to,"input":input}),
         )
         .unwrap();
         let job = wait_for_end(&service, started["id"].as_u64().unwrap());
         assert_eq!(job["state"], "failed", "{job}");
         assert_eq!(job["completedPaths"], json!([first.to_str().unwrap()]));
         // The stored request is what Retry sends back; progress must not change it.
-        assert_eq!(job["source"], session, "{job}");
-        assert_eq!(job["destination"], session, "{job}");
+        assert_eq!(job["source"], from, "{job}");
+        assert_eq!(job["destination"], to, "{job}");
         assert_eq!(job["input"], input, "{job}");
 
         std::fs::remove_file(&second).unwrap();

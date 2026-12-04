@@ -15,6 +15,7 @@ use std::{
 };
 pub const MAX_FILE: usize = 1024 * 1024;
 const SAVE_CONFLICT: &str = "CONFLICT: 檔案已被其他程序修改。請重新開啟並合併变更後再儲存。";
+const NOT_REGULAR: &str = "僅支援一般檔案，不直接編輯符號連結";
 pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -206,10 +207,7 @@ impl ShellTarget {
             )
         };
         let data = self.checked(
-            &format!(
-                "{} || {{ printf '僅支援一般檔案，不直接編輯符號連結' >&2; exit 1; }}; {take}",
-                regular_file(&p)
-            ),
+            &format!("{}{take}", fail_unless(&regular_file(&p), NOT_REGULAR)),
             ExecOptions {
                 max_bytes: MAX_FILE + 8192,
                 ..Default::default()
@@ -252,38 +250,24 @@ impl ShellTarget {
             return Err("INVALID_REQUEST: 文字內容或版本無效".into());
         }
         let path = absolute_path(&save.path)?;
-        // The version is re-tested in the moving command below, so an edit
-        // made while the new content is uploaded is not overwritten. With
-        // `sha256sum` the device re-tests the content itself; without it, the
-        // metadata signature observed before the content was read.
-        let device_hash = self.facts()?.has("sha256sum");
-        let observed = if device_hash {
-            Value::Null
-        } else {
-            self.stat_file(&json!(path))?["signature"].clone()
-        };
-        if self.read_file(&path)?["version"] != save.version {
-            return Err(SAVE_CONFLICT.into());
-        }
         let p = quote(&path);
-        let guard = if device_hash {
-            fail_unless(
-                &format!(
-                    "{} && {}",
-                    regular_file(&p),
-                    digest_test("sha256sum", &p, &save.version.to_ascii_lowercase())
-                ),
-                SAVE_CONFLICT,
+        let staging = || {
+            join(
+                parent(&path),
+                &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
             )
-        } else {
-            self.retest(&path, &observed)?
         };
-        let temp = join(
-            parent(&path),
-            &format!(".shell-projection-{}", uuid::Uuid::new_v4().simple()),
-        );
+        // The content the version was read from is re-tested in the moving
+        // command below, so an edit made while the new content is uploaded is
+        // not overwritten. The device repeats that comparison itself: with
+        // `sha256sum` against the version, with `md5sum` against the MD5 of
+        // the bytes read, and with neither against a copy it took before the
+        // version was read (same size, and the same text; the files saved
+        // here hold no NUL byte). Metadata is never enough: an in-place edit
+        // can keep the size, the inode and the second.
+        let facts = self.facts()?;
+        let temp = staging();
         let t = quote(&temp);
-        let cleanup = quote(&format!("rm -f {t}"));
         let preserve = if self.plan("files.write")?.method == "cp" {
             format!("cp -p {p} {t}")
         } else {
@@ -295,9 +279,75 @@ impl ShellTarget {
                 .to_owned();
             format!("chmod {mode} {t}")
         };
+        let snapshot = (!facts.has("sha256sum") && !facts.has("md5sum")).then(staging);
+        let read = match &snapshot {
+            Some(copy) => {
+                let o = quote(copy);
+                let taken = self
+                    .checked(
+                        &format!(
+                            "set -e; {}{}[ ! -e {o} ]; (umask 077; set -C; : > {o}); trap {} 0; cat {p} > {o}; trap - 0",
+                            fail_unless(&regular_file(&p), NOT_REGULAR),
+                            // Never copy more than the editor can open.
+                            fail_unless(
+                                &format!("n=$(wc -c < {p}) && [ \"$((n+0))\" -le {MAX_FILE} ]"),
+                                "文字編輯器上限為 1 MiB"
+                            ),
+                            quote(&format!("rm -f {o}"))
+                        ),
+                        ExecOptions::default(),
+                    )
+                    .and_then(|_| self.read_file(copy));
+                if taken.is_err() {
+                    let _ = self.checked(&format!("rm -f {o}"), ExecOptions::default());
+                }
+                taken?
+            }
+            None => self.read_file(&path)?,
+        };
+        // From here the snapshot is removed by the save command (on every
+        // exit), or here when the save does not start.
+        if read["version"] != save.version {
+            if let Some(copy) = &snapshot {
+                let _ = self.checked(&format!("rm -f {}", quote(copy)), ExecOptions::default());
+            }
+            return Err(SAVE_CONFLICT.into());
+        }
+        let (same, early, cleanup, done) = match &snapshot {
+            Some(copy) => {
+                let o = quote(copy);
+                (
+                    format!(
+                        "[ \"$(wc -c < {p})\" -eq \"$(wc -c < {o})\" ] && [ \"$(cat {p}; printf x)\" = \"$(cat {o}; printf x)\" ]"
+                    ),
+                    format!("trap {} 0; ", quote(&format!("rm -f {o}"))),
+                    format!("rm -f {t} {o}"),
+                    format!("rm -f {o} || :; "),
+                )
+            }
+            None if facts.has("sha256sum") => (
+                digest_test("sha256sum", &p, &save.version.to_ascii_lowercase()),
+                String::new(),
+                format!("rm -f {t}"),
+                String::new(),
+            ),
+            None => {
+                // `read` holds exactly the bytes whose SHA-256 is the version.
+                let content = read["content"].as_str().unwrap_or_default();
+                let md5 = format!("{:x}", md5::Md5::digest(content.as_bytes()));
+                (
+                    digest_test("md5sum", &p, &md5),
+                    String::new(),
+                    format!("rm -f {t}"),
+                    String::new(),
+                )
+            }
+        };
+        let guard = fail_unless(&format!("{} && {same}", regular_file(&p)), SAVE_CONFLICT);
         let script = format!(
-            "set -e; {}; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {cleanup} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; trap - 0",
+            "set -e; {early}{}; [ ! -e {t} ]; (umask 077; set -C; : > {t}); trap {} 0; {preserve}; cat > {t}; n=$(wc -c < {t}); [ \"$n\" -eq {} ]; {guard}mv -f {t} {p}; {done}trap - 0",
             regular_file(&p),
+            quote(&cleanup),
             save.content.len()
         );
         self.checked(
