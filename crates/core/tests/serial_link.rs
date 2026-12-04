@@ -135,6 +135,11 @@ struct Faults {
     /// `i=$((i+1))` becomes `i=$((i+0))` (one flipped bit), and the target
     /// appends and prints `PROGRESS` without end.
     endless_join: AtomicBool,
+    /// Damage the next download request so that its `dd` becomes `ed`
+    /// (one flipped bit, as seed 0x18ee0a0ce6cc7d48 did in the fault
+    /// rounds): the target starts the line editor, which ignores Ctrl-C
+    /// and reads the console.
+    dd_to_ed: AtomicBool,
     /// Damage the next N target frames of this kind (inserts ESC after the
     /// kind byte, so the frame no longer parses).
     mangle_kind: AtomicU8,
@@ -1396,6 +1401,24 @@ impl SerialLink for TestLink {
             }
             _ => data,
         };
+        // The `dd` of a download request, in whichever piece it arrives.
+        const DOWNLOAD: &[u8] = b";dd if=$x/";
+        let dd = self
+            .line
+            .windows(DOWNLOAD.len())
+            .position(|w| w == DOWNLOAD)
+            .map(|at| at + 1)
+            .filter(|at| *at >= start && *at < start + data.len());
+        let editor;
+        let data = match dd {
+            Some(at) if f.dd_to_ed.swap(false, Ordering::SeqCst) => {
+                let mut d = data.to_vec();
+                d[at - start] = b'e';
+                editor = d;
+                &editor[..]
+            }
+            _ => data,
+        };
         self.learn_session_id();
         if let Some(end) = self.line.iter().rposition(|b| *b == b'\r') {
             self.line.drain(..=end);
@@ -2556,6 +2579,152 @@ fn serial_command_timeout_interrupts_and_keeps_session() {
         .exec("echo alive", ExecOptions::default())
         .unwrap();
     assert_eq!(out.stdout, b"alive\n");
+}
+
+// ---- a program that ignores Ctrl-C reads the console ----------------------
+
+/// Every process: (pid, parent pid, command).
+fn processes() -> Vec<(u32, u32, String)> {
+    let out = Command::new("/bin/ps")
+        .args(["-ax", "-o", "pid=,ppid=,comm="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((
+                f.next()?.parse().ok()?,
+                f.next()?.parse().ok()?,
+                f.next()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// The rig's login shells (started by its init, see `spawn_on`).
+fn login_shells(r: &Rig) -> Vec<u32> {
+    processes()
+        .into_iter()
+        .filter(|(_, ppid, _)| *ppid == r.child.id())
+        .map(|(pid, _, _)| pid)
+        .collect()
+}
+
+/// Whether a line editor (`ed`) started by the rig's login shell still runs.
+fn editor_running(r: &Rig) -> bool {
+    let shells = login_shells(r);
+    processes()
+        .iter()
+        .any(|(_, ppid, comm)| shells.contains(ppid) && (comm == "ed" || comm.ends_with("/ed")))
+}
+
+/// A download request damaged so that `dd` becomes `ed` (one flipped bit;
+/// seed 0x18ee0a0ce6cc7d48 did this in `serial_faults_full_toolset_rounds_0_to_3`
+/// and the link was closed). The line editor gets the request's redirections,
+/// so it prints nothing; it ignores Ctrl-C and reads every probe. The
+/// resync then types EOF, which ends `ed` (the session shell ignores EOF),
+/// and the pull is retried in the same session. With `stty` (full toolset)
+/// the setup leaves the `eof` key defined because the shell ignores EOF;
+/// without it (OpenWrt-like) the key is the tty's default.
+fn editor_from_a_damaged_line(profile: Profile) {
+    let r = build(Opts {
+        profile,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let file = r.dir.join("lines.txt");
+    let data: String = (0..300).map(|n| format!("line {n}\n")).collect();
+    fs::write(&file, &data).unwrap();
+    r.faults.dd_to_ed.store(true, Ordering::SeqCst);
+    let out = r
+        .transport
+        .exec(&format!("cat {}", file.display()), ExecOptions::default());
+    assert!(
+        !r.faults.dd_to_ed.load(Ordering::SeqCst),
+        "no download request was sent"
+    );
+    let out = out.unwrap();
+    assert_eq!(out.stdout, data.as_bytes());
+    assert!(r.transport.connected() && r.transport.gui_active());
+    assert!(
+        !editor_running(&r),
+        "the line editor still reads the console"
+    );
+    let out = r
+        .transport
+        .exec("echo next", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"next\n");
+}
+
+#[test]
+fn serial_editor_from_a_damaged_line_is_ended_full_toolset() {
+    editor_from_a_damaged_line(Profile::Full);
+}
+#[test]
+fn serial_editor_from_a_damaged_line_is_ended_openwrt_toolset() {
+    editor_from_a_damaged_line(Profile::OpenWrt);
+}
+
+/// The EOF of a resync must not log out a session shell that sits at its
+/// prompt (it ignores EOF for the session). Here a command runs past its
+/// timeout; the replies to the six interrupt probes that follow are damaged,
+/// so the resync goes on to EOF with the shell at its prompt. A logged-out
+/// shell would be replaced by a new one (the rig's init starts it), whose
+/// missing session marker returns the session to the console.
+fn eof_at_the_prompt(profile: Profile) {
+    let r = build(Opts {
+        profile,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let shells = login_shells(&r);
+    assert_eq!(shells.len(), 1, "{shells:?}");
+    r.faults.mangle_kind.store(b'P', Ordering::SeqCst);
+    r.faults.mangle_count.store(6, Ordering::SeqCst);
+    let error = r
+        .transport
+        .exec(
+            "sleep 30",
+            ExecOptions {
+                timeout: Duration::from_secs(1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(r.faults.mangle_count.load(Ordering::SeqCst), 0);
+    assert_eq!(error, "Serial 命令逾時，已中斷命令");
+    assert!(r.transport.connected() && r.transport.gui_active());
+    assert!(r.notices().is_empty(), "{:?}", r.notices());
+    assert_eq!(login_shells(&r), shells, "the session shell was replaced");
+    let out = r
+        .transport
+        .exec("echo alive", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"alive\n");
+    // Leaving GUI mode turns `ignoreeof` off again: EOF at the prompt then
+    // ends the shell, as it did before the session.
+    r.transport.gui_mode(false).unwrap();
+    r.transport.terminal_write("\x04").unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while login_shells(&r) == shells && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_ne!(
+        login_shells(&r),
+        shells,
+        "EOF at the prompt after the session did not end the shell"
+    );
+}
+
+#[test]
+fn serial_eof_at_the_prompt_keeps_the_shell_full_toolset() {
+    eof_at_the_prompt(Profile::Full);
+}
+#[test]
+fn serial_eof_at_the_prompt_keeps_the_shell_openwrt_toolset() {
+    eof_at_the_prompt(Profile::OpenWrt);
 }
 
 // ---- exclusive access ---------------------------------------------------

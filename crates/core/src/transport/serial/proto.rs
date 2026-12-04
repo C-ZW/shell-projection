@@ -45,6 +45,10 @@ const FRAME: usize = 900;
 /// line noise hit the first (on its own, `:` is a no-op command).
 const HEREDOC_END: &str = ":\r:\r";
 const TRIES: usize = 8;
+/// EOFs a failed resync types at most (see `Proto::resync`): one ends a
+/// program reading lines from the console (`ed` with an unchanged buffer,
+/// `cat`); `ed` wants a second one when its buffer was changed.
+const EOF_STEPS: usize = 2;
 /// Download block unit (dd bs). Small, so block counts can adapt finely.
 const BLOCK: usize = 64;
 const RUN_ATTEMPTS: usize = 4;
@@ -59,7 +63,9 @@ pub(super) const E_NO_TOOLS: &str =
     "Target 缺少 Serial 傳輸必要工具（printf、cat 或 dd、rm、mv、mkdir）";
 pub(super) const E_NO_STAGING: &str =
     "Target 沒有可寫入的暫存目錄（/tmp、/var/tmp、/run、/dev/shm、$HOME、/）";
-pub(super) const E_EXHAUSTED: &str = "Serial 傳輸重試次數已用盡，已關閉連線";
+/// The shell answered no resync, not after Ctrl-C nor (where it is safe)
+/// EOF, and nothing showed a reboot or login prompt.
+pub(super) const E_EXHAUSTED: &str = "Serial 傳輸重試次數已用盡：Target shell 對中斷與同步探測都沒有回應（可能有程式正在讀取主控台輸入），已關閉連線";
 pub(super) const E_UNKNOWN: &str = "Serial 逾時或中斷，結果未知；已關閉連線";
 pub(super) const E_TIMEOUT: &str = "Serial 命令逾時，已中斷命令";
 pub(super) const E_NO_STATUS: &str = "Serial 命令已執行，但無法取得結束狀態";
@@ -363,6 +369,10 @@ struct Ready {
     /// at 0 at takeover and only grows). A status reply showing `h` below
     /// it, or no `h` at all, means the run evidence was lost.
     floor: u64,
+    /// The session shell ignores end-of-file (`set -o ignoreeof`, confirmed
+    /// by the setup) and the console's `eof` key is left defined: the
+    /// resync may then type EOF (see `resync`).
+    eof: bool,
 }
 
 /// How `restore` puts the tty settings back.
@@ -694,9 +704,20 @@ fn run_inner(
     s
 }
 
-/// Session setup, run guarded at takeover: tty settings (`stty`: the
-/// target has it), the owner marker (shell PID and boot id), then cleanup
-/// of staging directories that are provably dead: from another boot, from
+/// Setup part: `ignoreeof` only where `set +o` lists it (a shell without
+/// the option would abort the script at `set -o`); `_spi` remembers that
+/// the session turned it on, for `RESTORE_IGNOREEOF`. `e` is `eof` unless
+/// the shell now ignores EOF: that key is then left defined (`stty`), and
+/// the reply says which (see `Ready::eof`).
+const SETUP_IGNOREEOF: &str = "case $(set +o) in *+o\\ ignoreeof*) set -o ignoreeof;_spi=1;;esac\ne=eof;case $(set +o) in *-o\\ ignoreeof*) e=;;esac\n";
+/// Release part (see `restore`): `ignoreeof` off again if the session
+/// turned it on.
+const RESTORE_IGNOREEOF: &str = "[ -z \"$_spi\" ] || set +o ignoreeof\nunset _spi\n";
+
+/// Session setup, run guarded at takeover: `ignoreeof` for the session
+/// shell, tty settings (`stty`: the target has it), the owner marker (shell
+/// PID and boot id), then cleanup of staging directories that are provably
+/// dead: from another boot, from
 /// an earlier session of this very shell, or whose owner shell no longer
 /// exists. Only what this tool provably created is ever removed: the exact
 /// generated name (prefix and eight lowercase letters, not a symlink), an
@@ -707,12 +728,12 @@ fn run_inner(
 /// missing `h` means the run evidence was lost (see `parse_status`).
 fn setup_script(stty: bool, sid: &str, tag: &str) -> String {
     let stty = if stty {
-        "stty -echo -ixon 2>/dev/null\nfor a in eof quit susp dsusp discard lnext; do stty $a undef 2>/dev/null; done\n"
+        "stty -echo -ixon 2>/dev/null\nfor a in $e quit susp dsusp discard lnext; do stty $a undef 2>/dev/null; done\n"
     } else {
         ""
     };
     format!(
-        r#"{stty}b=;read b 2>/dev/null </proc/sys/kernel/random/boot_id
+        r#"{SETUP_IGNOREEOF}{stty}b=;read b 2>/dev/null </proc/sys/kernel/random/boot_id
 echo $$ ${{b:--}} >$_spd/o
 echo 0 >$_spd/h
 for d in {CANDIDATES}; do for f in $d/{STAGING_PREFIX}*; do
@@ -739,7 +760,7 @@ else kill -0 $p 2>/dev/null || z=1
 fi
 [ -n "$z" ] && rm -rf "$f"
 done; done 2>/dev/null
-printf '\036K%s\037' {tag}
+printf '\036K%s:%s\037' {tag} ${{e:-ignoreeof}}
 "#
     )
 }
@@ -1360,7 +1381,14 @@ impl Proto {
     }
 
     /// Re-establishes a clean prompt: kill line, interrupt, then close
-    /// constructs a damaged line may have left open.
+    /// constructs a damaged line may have left open. If that fails, a
+    /// program that ignores Ctrl-C may be reading the console: a damaged
+    /// line can turn a command into another one (`dd` into the line editor
+    /// `ed`, one flipped bit). Like `expect`-style automation (Ctrl-C, then
+    /// EOF, then give up), the resync then types EOF on an empty line (kill
+    /// line first), at most `EOF_STEPS` times, before the caller declares
+    /// the shell lost. Only in a GUI session whose shell ignores EOF
+    /// (`Ready::eof`): EOF at the prompt of any other shell logs it out.
     fn resync(&mut self) -> Result<Option<String>, Fail> {
         self.retries += 1;
         for prelude in [
@@ -1373,6 +1401,16 @@ impl Proto {
         ] {
             if let Some(marker) = self.probe(prelude)? {
                 return Ok(Some(marker));
+            }
+        }
+        if self.ready.as_ref().is_some_and(|r| r.eof) {
+            for _ in 0..EOF_STEPS {
+                if self.trace {
+                    eprintln!("serial: no answer to interrupts, typing EOF");
+                }
+                if let Some(marker) = self.probe("\x15\x04")? {
+                    return Ok(Some(marker));
+                }
             }
         }
         Ok(None)
@@ -1571,6 +1609,7 @@ impl Proto {
             tty: if has("stty") { Tty::Sane } else { Tty::NoStty },
             prev: None,
             floor: 0,
+            eof: false,
         });
         if has("stty") {
             // `ready` is set already because the request needs its caps.
@@ -1596,11 +1635,21 @@ impl Proto {
         }
         let (stty, sid) = (has("stty"), self.sid.clone());
         let setup = move |tag: &str| setup_script(stty, &sid, tag);
-        if let Err(e) = self.guarded_simple(b'K', setup) {
-            if !matches!(e, Fail::Console(_) | Fail::Link(_)) {
-                self.restore();
+        match self.guarded_simple(b'K', setup) {
+            Ok(fields) => {
+                // The reply has no checksum: only the exact word counts, and
+                // noise cannot make it out of `eof`.
+                let eof = fields.first().is_some_and(|f| f == "ignoreeof");
+                if let Some(r) = self.ready.as_mut() {
+                    r.eof = eof;
+                }
             }
-            return Err(e);
+            Err(e) => {
+                if !matches!(e, Fail::Console(_) | Fail::Link(_)) {
+                    self.restore();
+                }
+                return Err(e);
+            }
         }
         self.drain(Duration::from_millis(50))?;
         // With echo now off, does the shell still answer `PING` (with its
@@ -1790,7 +1839,8 @@ impl Proto {
     }
 
     /// Best effort: remove the staging files, then the staging directory if
-    /// nothing else is left in it, and restore tty settings. Only regular
+    /// nothing else is left in it, restore tty settings, and turn
+    /// `ignoreeof` off if the session turned it on. Only regular
     /// files with the names staging uses are removed (the same rule as the
     /// stale cleanup at takeover): anything else found in the directory
     /// stays, and so does the directory.
@@ -1805,7 +1855,7 @@ impl Proto {
         };
         let inner = move |tag: &str| {
             format!(
-                "for e in ${{_spd:?}}/* $_spd/.[!.]* $_spd/..?*; do\n[ -f \"$e\" ] && [ ! -L \"$e\" ] || continue\nn=${{e##*/}}; k=1\n{STAGING_NAME}\n[ -n \"$k\" ] && rm -f \"$e\"\ndone\nrmdir $_spd 2>/dev/null\n{stty}printf '\\036Z%s\\037' {tag}\nunset _spd\n"
+                "for e in ${{_spd:?}}/* $_spd/.[!.]* $_spd/..?*; do\n[ -f \"$e\" ] && [ ! -L \"$e\" ] || continue\nn=${{e##*/}}; k=1\n{STAGING_NAME}\n[ -n \"$k\" ] && rm -f \"$e\"\ndone\nrmdir $_spd 2>/dev/null\n{stty}{RESTORE_IGNOREEOF}printf '\\036Z%s\\037' {tag}\nunset _spd\n"
             )
         };
         let _ = self.guarded_simple_tries(b'Z', inner, 2);
@@ -2286,7 +2336,13 @@ impl Proto {
         }
     }
 
-    fn guarded_simple(&mut self, kind: u8, inner: impl Fn(&str) -> String) -> Result<(), Fail> {
+    /// Runs a guarded script that answers with a frame of `kind`; returns
+    /// that frame's fields (not checksummed).
+    fn guarded_simple(
+        &mut self,
+        kind: u8,
+        inner: impl Fn(&str) -> String,
+    ) -> Result<Vec<String>, Fail> {
         self.guarded_simple_tries(kind, inner, TRIES)
     }
 
@@ -2295,7 +2351,7 @@ impl Proto {
         kind: u8,
         inner: impl Fn(&str) -> String,
         tries: usize,
-    ) -> Result<(), Fail> {
+    ) -> Result<Vec<String>, Fail> {
         for _ in 0..tries {
             let (tag, sent) = self.send_guarded(&inner)?;
             let deadline = Instant::now() + self.reply_timeout(sent, 32);
@@ -2304,15 +2360,15 @@ impl Proto {
                 if f.tag != tag {
                     None
                 } else if f.kind == kind {
-                    Some(None)
+                    Some(Ok(f.fields.clone()))
                 } else if f.kind == b'N' {
-                    Some(Some(f.fields.first().is_some_and(|w| w == "1")))
+                    Some(Err(f.fields.first().is_some_and(|w| w == "1")))
                 } else {
                     None
                 }
             })? {
-                Wait::Got(None) => return Ok(()),
-                Wait::Got(Some(write_failed)) => {
+                Wait::Got(Ok(fields)) => return Ok(fields),
+                Wait::Got(Err(write_failed)) => {
                     self.retries += 1;
                     if write_failed && let Some(fail) = self.check_staging()? {
                         return Err(fail);
@@ -3175,6 +3231,30 @@ mod tests {
             );
             for n in decoys {
                 assert!(cwd.join(n).exists(), "{label}: decoy {n:?} removed");
+            }
+        }
+    }
+
+    /// The setup turns `ignoreeof` on and says so (`e`), and the release
+    /// turns it off again, in every POSIX shell here.
+    #[cfg(unix)]
+    #[test]
+    fn ignoreeof_is_on_for_the_session_and_put_back_in_every_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = "case $(set +o) in *-o\\ ignoreeof*) echo on;; *) echo off;; esac\n";
+        for (label, shell) in posix_shells() {
+            // A shell that had the option on keeps it after the release.
+            for (before, after) in [("", "off"), ("set -o ignoreeof\n", "on")] {
+                let script = format!(
+                    "{before}{SETUP_IGNOREEOF}echo ${{e:-ignoreeof}}\n{state}{RESTORE_IGNOREEOF}{state}"
+                );
+                let out = run_shell(&shell, &script, dir.path());
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    format!("ignoreeof\non\n{after}\n"),
+                    "{label} {before:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
             }
         }
     }
