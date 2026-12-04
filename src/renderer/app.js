@@ -27,7 +27,7 @@ $('#action-form').addEventListener('submit', event => { event.preventDefault(); 
 $('#action-cancel').addEventListener('click', () => finishAction(null));
 $('#action-dialog').addEventListener('cancel', event => { event.preventDefault(); finishAction(null); });
 const windows = new DesktopWindowManager({
-  onFocus: view => { if (view.startsWith('device-')) { for (const runtime of deviceApps.runtimes.values()) if ([...runtime.tools.values()].some(tool => tool.id === view)) deviceApps.selected = runtime.id; } $('#view-title').textContent = names[view] || windows.windows.get(view)?.label || 'App'; },
+  onFocus: view => { const device = windows.windows.get(view)?.device; if (device) deviceApps.selected = device; $('#view-title').textContent = names[view] || windows.windows.get(view)?.label || 'App'; },
 });
 function showView(view) {
   closeMenus();

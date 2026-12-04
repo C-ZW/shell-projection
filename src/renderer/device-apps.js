@@ -137,6 +137,7 @@ class DeviceApp {
     body.append(toolbar); node.append(body); $('#window-layer').append(node); windows.register(id, title, view === 'files' ? 'folder' : view, node);
     const result = { id, node, body, status, connection }; this.tools.set(view, result);
     const dockWindow = windows.windows.get(id);
+    dockWindow.device = this.id; // focusing the window selects this device (onFocus in app.js)
     const toolLabel = {files:t("檔案","File"),editor:t("編輯器","Editor"),launcher:t("執行命令","Run Command"),processes:t("程序","Processes"),terminal:t("終端機","Terminal")}[view] || names[view];
     dockWindow.dockLabel = `${this.entry.profile.label} · ${toolLabel}`;
     dockWindow.dockTitle = `${this.entry.profile.label} · ${names[view]} · ${location.address}`;
@@ -148,8 +149,6 @@ class DeviceApp {
       }
       return true;
     };
-    node.addEventListener('pointerdown', () => deviceApps.selected = this.id);
-    node.addEventListener('focusin', () => deviceApps.selected = this.id);
     if (view === 'files') this.buildFiles(body);
     if (view === 'editor') this.buildEditor(body);
     if (view === 'launcher') this.buildLauncher(body);
@@ -160,7 +159,6 @@ class DeviceApp {
     body.append(status); return result;
   }
   open(view) {
-    deviceApps.selected = this.id;
     const tool = this.tools.get(view) || this.create(view); windows.open(tool.id);
     if (view === 'files' && !this.listing && this.online) this.loadFiles(this.entry.info.home);
     if (view === 'terminal') requestAnimationFrame(() => this.fit?.fit());
