@@ -48,6 +48,8 @@ Tool definitions include operation-specific JSON input schemas and read-only/des
 
 ### Local example
 
+The local driver drives the Mac the server runs on, so `{"type":"local"}` is accepted on macOS only. On another system `session_connect` fails with the same message as the desktop app (本機 driver 目前支援 macOS); connect to SSH targets instead.
+
 Call `session_connect` with:
 
 ```json
