@@ -537,32 +537,27 @@ fn text(bytes: &[u8]) -> Option<&str> {
 
 /// Largest file read from the device for comparison or restore checks.
 const READ_LIMIT: u64 = 16 * 1024 * 1024;
-/// Current device content for a diff.
-struct Current {
-    exists: bool,
-    kind: String,
-    bytes: Option<Vec<u8>>,
-}
-fn current(driver: &Driver, path: &str) -> Result<Current> {
+/// The current device side of a diff of `path`.
+fn current_side(driver: &Driver, path: &str) -> Result<Side> {
     let stat = driver.read.invoke(R::Stat, json!(path))?.json()?;
-    let exists = stat["exists"] == true;
-    let kind = stat["type"].as_str().unwrap_or("").to_owned();
-    let bytes = if exists && kind == "file" && stat["size"].as_u64().unwrap_or(0) <= READ_LIMIT {
-        Some(driver.read.invoke(R::Download, json!(path))?.bytes()?)
+    let kind = stat["type"].as_str().unwrap_or("");
+    Ok(if stat["exists"] != true {
+        Side::Absent
+    } else if kind != "file" {
+        Side::Unknown(format!("current path is a {kind}"))
+    } else if stat["size"].as_u64().unwrap_or(0) <= READ_LIMIT {
+        Side::Content(Arc::new(
+            driver.read.invoke(R::Download, json!(path))?.bytes()?,
+        ))
     } else {
-        None
-    };
-    Ok(Current {
-        exists,
-        kind,
-        bytes,
+        Side::Unknown("current file is too large to compare".into())
     })
 }
 
 // ---------- snapshots ----------
 
-/// (path, size, mode, content when requested)
-type WalkedFile = (String, u64, Option<String>, Option<Arc<Vec<u8>>>);
+/// (path, size, mode, content)
+type WalkedFile = (String, u64, Option<String>, Arc<Vec<u8>>);
 const ENTRY_LIMIT: &str = "entry limit reached (20000)";
 /// Skip reason of a walk root that does not exist: nothing is at or below it.
 const ABSENT: &str = "does not exist";
@@ -574,15 +569,14 @@ struct Walked {
     /// or below them was visited.
     unvisited: Vec<String>,
 }
-/// Walk regular files under `roots` without following symbolic links. Content
-/// is read only for paths accepted by `want`.
+/// Walk regular files under `roots` without following symbolic links, reading
+/// their content.
 fn walk(
     driver: &Driver,
     roots: &[String],
     max_files: usize,
     max_bytes: u64,
     max_file_bytes: u64,
-    want: &dyn Fn(&str) -> bool,
 ) -> Result<Walked> {
     let mut walked = Walked {
         files: Vec::new(),
@@ -684,26 +678,22 @@ fn walk(
                     );
                     continue;
                 }
-                let bytes = if want(&path) {
-                    match driver
-                        .read
-                        .invoke(R::Download, json!(path))
-                        .and_then(ReadOutput::bytes)
-                    {
-                        Ok(bytes) if bytes.len() as u64 <= max_file_bytes => Some(Arc::new(bytes)),
-                        Ok(_) => {
-                            skip(&mut walked, &path, "grew beyond maxFileBytes while reading");
-                            continue;
-                        }
-                        Err(error) => {
-                            skip(&mut walked, &path, &format!("read failed: {error}"));
-                            continue;
-                        }
+                let bytes = match driver
+                    .read
+                    .invoke(R::Download, json!(path))
+                    .and_then(ReadOutput::bytes)
+                {
+                    Ok(bytes) if bytes.len() as u64 <= max_file_bytes => Arc::new(bytes),
+                    Ok(_) => {
+                        skip(&mut walked, &path, "grew beyond maxFileBytes while reading");
+                        continue;
                     }
-                } else {
-                    None
+                    Err(error) => {
+                        skip(&mut walked, &path, &format!("read failed: {error}"));
+                        continue;
+                    }
                 };
-                let size = bytes.as_ref().map_or(size, |b| b.len() as u64);
+                let size = bytes.len() as u64;
                 total += size;
                 walked
                     .files
@@ -735,12 +725,10 @@ fn create_snapshot(
         max_files,
         max_bytes,
         history.config.max_file_bytes,
-        &|_| true,
     )?;
     let mut blobs = Vec::new();
     let mut files = Vec::new();
     for (path, size, mode, bytes) in walked.files {
-        let bytes = bytes.ok_or("snapshot content missing")?;
         files.push(SnapshotFile {
             path,
             size,
@@ -880,17 +868,7 @@ fn diff(
         (Ref::Version { version }, Ref::Current { current: true }) => {
             let version = history.version(device, version)?;
             let driver = driver.ok_or("INVALID_REQUEST: current needs a session")?;
-            let now = current(driver, &version.path)?;
-            let side = if !now.exists {
-                Side::Absent
-            } else if now.kind != "file" {
-                Side::Unknown(format!("current path is a {}", now.kind))
-            } else {
-                match now.bytes {
-                    Some(bytes) => Side::Content(Arc::new(bytes)),
-                    None => Side::Unknown("current file is too large to compare".into()),
-                }
-            };
+            let side = current_side(driver, &version.path)?;
             let mut file = compare(
                 &version.path,
                 &side_of_version(history, device, &version)?,
@@ -956,61 +934,41 @@ fn diff(
                 &roots,
                 history.config.snapshot_max_files,
                 history.config.snapshot_max_bytes.max(snapshot.max_bytes),
-                history.config.max_file_bytes.max(snapshot.max_file_bytes),
                 // Added files are read too: their hash is the precondition for
                 // deleting them in a restore.
-                &|_| true,
+                history.config.max_file_bytes.max(snapshot.max_file_bytes),
             )?;
             let mut files = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for (path, _, _, bytes) in &walked.files {
                 seen.insert(path.clone());
                 let labels = (format!("{path}@{}", snapshot.id), format!("{path}@current"));
-                match recorded.get(path.as_str()) {
-                    None => {
-                        // Outside its roots, below a path it skipped, or past
-                        // a truncation, the snapshot knows nothing.
-                        if let Some(why) = not_covered(&snapshot, path) {
-                            files.push(json!({"path":path,"status":"unknown","reason":format!("not covered by the snapshot ({why})")}));
-                            continue;
-                        }
-                        let file = match bytes {
-                            Some(bytes) => {
-                                let mut file = compare(
-                                    path,
-                                    &Side::Absent,
-                                    &Side::Content(bytes.clone()),
-                                    (&labels.0, &labels.1),
-                                    context,
-                                );
-                                file["currentSha256"] = json!(sha256(bytes));
-                                file
-                            }
-                            None => json!({"path":path,"status":"added"}),
-                        };
-                        files.push(file);
-                    }
-                    Some(entry) => {
-                        let bytes = bytes.clone().ok_or("current content missing")?;
-                        let mut file = if sha256(&bytes) == entry.sha256 {
-                            json!({"path":path,"status":"unchanged"})
-                        } else {
-                            compare(
-                                path,
-                                &Side::Content(Arc::new(history.blob(device, &entry.sha256)?)),
-                                &Side::Content(bytes.clone()),
-                                (&labels.0, &labels.1),
-                                context,
-                            )
-                        };
-                        file["currentSha256"] = json!(sha256(&bytes));
-                        files.push(file);
-                    }
+                let entry = recorded.get(path.as_str());
+                // Not captured, and outside its roots, below a path it
+                // skipped, or past a truncation: the snapshot knows nothing.
+                if entry.is_none()
+                    && let Some(why) = not_covered(&snapshot, path)
+                {
+                    files.push(json!({"path":path,"status":"unknown","reason":format!("not covered by the snapshot ({why})")}));
+                    continue;
                 }
+                let sha = sha256(bytes);
+                let mut file = match entry {
+                    None => compare(path, &Side::Absent, &Side::Content(bytes.clone()), (&labels.0, &labels.1), context),
+                    Some(entry) if sha == entry.sha256 => json!({"path":path,"status":"unchanged"}),
+                    Some(entry) => compare(
+                        path,
+                        &Side::Content(Arc::new(history.blob(device, &entry.sha256)?)),
+                        &Side::Content(bytes.clone()),
+                        (&labels.0, &labels.1),
+                        context,
+                    ),
+                };
+                file["currentSha256"] = json!(sha);
+                files.push(file);
             }
             for entry in &snapshot.files {
-                let in_scope = roots.iter().any(|r| entry.path == *r || entry.path.starts_with(&format!("{}/", r.trim_end_matches('/'))));
-                if !in_scope || seen.contains(&entry.path) {
+                if !roots.iter().any(|r| under(&entry.path, r)) || seen.contains(&entry.path) {
                     continue;
                 }
                 // Not found as a regular file now: removed, or skipped or
