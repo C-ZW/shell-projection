@@ -162,7 +162,9 @@ struct Faults {
     /// corruption of one of its letters flips a bit that makes the same
     /// class of character whatever the letter was: bit 5 (another letter)
     /// on the way to the target, bit 5 or bit 7 (a byte that is not ASCII)
-    /// in a frame (tag or staging path) on the way back.
+    /// in a frame (tag or staging path) on the way back. (Uploads that carry
+    /// the id are handled whether or not names are pinned: see
+    /// `corrupt_base64`.)
     pinned: bool,
     trace: Mutex<FaultTrace>,
     /// Keep the raw log of a passing rig too (its temporary file is then
@@ -514,6 +516,120 @@ fn rig_checksum_faults_do_not_depend_on_its_length() {
     assert!((60..140).contains(&hits), "{hits}");
 }
 
+/// What a host byte is, for the corruption it gets (see `TestLink::tx_fault`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxClass {
+    /// Any bit but bit 7 may flip.
+    Plain,
+    /// A letter of the transport's session id (see `Faults::pinned`).
+    IdLetter,
+    /// A character of a base64 here-document body (see `corrupt_base64`).
+    Base64,
+}
+
+/// The base64 alphabet, in the order of the values it encodes.
+const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// A host line holding both of these starts a base64 here-document (the
+/// transport's upload writer); its body lines follow, up to a line that is
+/// only the delimiter.
+const BASE64_WRITER: &[u8] = b"base64 -d>";
+const HEREDOC_START: &[u8] = br"<<\:";
+const HEREDOC_END_LINE: &[u8] = b":";
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A corrupted character of a base64 here-document body, picked by `draw`.
+///
+/// The content of some uploads differs between runs: a script carries the
+/// transport's session id and a checksum of another such script, whose
+/// length (9 or 10 digits) moves every later byte, so the same position
+/// holds a different character in each run. A flipped bit then makes a
+/// character of the alphabet in one run and something else in another
+/// (`y` to `{`, `X` to `Z`), and the decoder fails in one run only: the
+/// write status in the target's reply differs, and so does what the
+/// transport does next (a staging probe or a plain retry). The macOS
+/// decoder (`base64 -d`) counts alphabet characters to find whole groups of
+/// four, decodes those and drops a partial group at the end, and fails when
+/// a group holds a character outside the alphabet or a padded group has
+/// bits left over; so whether a damaged body decodes depends on the
+/// positions and on whether the damaged character is in the alphabet, and,
+/// before padding, on its low bits.
+///
+/// So the class of the result depends on `draw` alone: either `.`, outside
+/// the alphabet whatever the character was, or the character whose value
+/// differs in bit 4 or 5 (the low bits stay, so padding stays valid). The
+/// decoded content is wrong either way, as with any corruption.
+fn corrupt_base64(byte: u8, draw: u64) -> u8 {
+    let value = BASE64
+        .iter()
+        .position(|&c| c == byte)
+        .expect("a base64 character");
+    if draw.is_multiple_of(2) {
+        b'.'
+    } else {
+        BASE64[value ^ (0x10 << (draw >> 1 & 1))]
+    }
+}
+
+#[test]
+fn rig_base64_faults_do_not_depend_on_the_character() {
+    for draw in 0..64 {
+        let valid = draw % 2 == 1;
+        for (value, &c) in BASE64.iter().enumerate() {
+            let v = corrupt_base64(c, draw);
+            assert_ne!(v, c);
+            assert_eq!(BASE64.contains(&v), valid, "{c} {draw}");
+            if valid {
+                let w = BASE64.iter().position(|&x| x == v).unwrap();
+                assert_eq!(w & 0xf, value & 0xf);
+            }
+        }
+    }
+    // The decoder the test shell uses: at a given position, every character
+    // that may be there decodes or fails the same way once corrupted.
+    let decodes = |line: &[u8]| -> bool {
+        let mut child = Command::new("/usr/bin/base64")
+            .arg("-d")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        io::Write::write_all(child.stdin.as_mut().unwrap(), &[line, b"\n"].concat()).unwrap();
+        child.wait().unwrap().success()
+    };
+    let data: Vec<u8> = (0..225u64).map(|i| mix(i) as u8).collect();
+    let whole = STANDARD.encode(&data).into_bytes();
+    // One `=` of padding: the character before it has two low bits unused.
+    let padded = STANDARD.encode(&data[..224]).into_bytes();
+    let cases = [
+        (&whole, 0, 0),
+        (&whole, 150, 0),
+        (&whole, 299, 0),
+        (&padded, padded.len() - 2, 3),
+    ];
+    for (line, at, unused) in cases {
+        for draw in 0..4 {
+            let outcomes: Vec<bool> = BASE64
+                .iter()
+                .enumerate()
+                .filter(|(value, _)| value & unused == 0)
+                .map(|(_, &c)| {
+                    let mut l = line.clone();
+                    l[at] = corrupt_base64(c, draw);
+                    decodes(&l)
+                })
+                .collect();
+            assert!(
+                outcomes.iter().all(|o| *o == outcomes[0]),
+                "position {at}, draw {draw}: {outcomes:?}"
+            );
+        }
+    }
+}
+
 /// The transport's session id in what the host writes (see `Faults::pinned`).
 #[derive(Default)]
 struct SessionId {
@@ -704,6 +820,11 @@ struct TestLink {
     tx_recent: u128,
     tx_number: Vec<u8>,
     tx_number_since: Option<Instant>,
+    /// The current host line as the transport wrote it (before faults), and
+    /// whether it is a line of a base64 here-document body (see
+    /// `corrupt_base64`).
+    tx_text: Vec<u8>,
+    tx_base64: bool,
     sid: SessionId,
     rawlog: Arc<Mutex<RawLog>>,
 }
@@ -760,6 +881,23 @@ impl TestLink {
         let f = self.faults.clone();
         let mut out = Vec::with_capacity(bytes.len());
         for (&byte, &in_id) in bytes.iter().zip(in_id) {
+            let class = if in_id {
+                TxClass::IdLetter
+            } else if self.tx_base64 && BASE64.contains(&byte) {
+                TxClass::Base64
+            } else {
+                TxClass::Plain
+            };
+            if byte == b'\r' {
+                let text = std::mem::take(&mut self.tx_text);
+                self.tx_base64 = if self.tx_base64 {
+                    text != HEREDOC_END_LINE
+                } else {
+                    contains(&text, BASE64_WRITER) && contains(&text, HEREDOC_START)
+                };
+            } else {
+                self.tx_text.push(byte);
+            }
             // A checksum the host compares: held until it ends (see `Stream`).
             let starts = recent_ends_with(self.tx_recent, NUMBER_AFTER);
             self.tx_recent = self.tx_recent << 8 | byte as u128;
@@ -775,7 +913,7 @@ impl TestLink {
                 self.tx_lines += 1;
                 self.tx_off = 0;
             }
-            if let Some(b) = self.tx_fault(&f, at, byte, in_id) {
+            if let Some(b) = self.tx_fault(&f, at, byte, class) {
                 out.push(b);
             }
         }
@@ -824,7 +962,7 @@ impl TestLink {
         f: &Faults,
         at: (Stream, u64, u64),
         byte: u8,
-        in_id: bool,
+        class: TxClass,
     ) -> Option<u8> {
         let (s, a, b) = at;
         if f.hit(s, a, b, Kind::Drop, &f.tx_drop) {
@@ -833,12 +971,12 @@ impl TestLink {
         }
         let mut v = byte;
         if f.hit(s, a, b, Kind::Corrupt, &f.tx_corrupt) {
-            let bit = if in_id {
-                5
-            } else {
-                f.draw(s, a, b, Kind::Bit) % 7
+            let draw = f.draw(s, a, b, Kind::Bit);
+            v = match class {
+                TxClass::Plain => byte ^ 1 << (draw % 7),
+                TxClass::IdLetter => byte ^ 1 << 5,
+                TxClass::Base64 => corrupt_base64(byte, draw),
             };
-            v ^= 1 << bit;
             // Line noise turning into VINTR would legitimately interrupt the
             // target; that is reported (not silent) but makes runs flaky.
             // Likewise VEOF (logs the shell out when stty is missing),
@@ -1257,7 +1395,10 @@ impl SerialLink for TestLink {
             let at = (Stream::Ping, self.pings, 0);
             self.pings += 1;
             let before = f.injected.load(Ordering::Relaxed);
-            let out: Vec<u8> = self.tx_fault(&f, at, PING[0], false).into_iter().collect();
+            let out: Vec<u8> = self
+                .tx_fault(&f, at, PING[0], TxClass::Plain)
+                .into_iter()
+                .collect();
             if f.injected.load(Ordering::Relaxed) != before {
                 f.leak(self.rx_frames, self.tx_lines);
             }
@@ -1547,6 +1688,8 @@ fn test_link(master: OwnedFd, faults: Arc<Faults>, rawlog: Arc<Mutex<RawLog>>) -
         tx_recent: 0,
         tx_number: Vec::new(),
         tx_number_since: None,
+        tx_text: Vec::new(),
+        tx_base64: false,
         sid: SessionId::default(),
         rawlog,
     }
