@@ -75,6 +75,8 @@ function deviceTool(view) {
   }
   runtime.open(view); return true;
 }
+// DeviceApp.rpc short name -> core operation name (scripts/check-operation-names.cjs compares it with the Rust sources).
+const deviceOperationNames = { list:'files.list', read:'files.read', stat:'files.stat', save:'files.write', create:'files.create', chmod:'files.chmod', mkdir:'files.mkdir', rename:'files.rename', remove:'files.remove', processes:'processes.list', terminate:'processes.terminate', run:'programs.run', 'terminal-open':'terminal.open', 'terminal-write':'terminal.write', 'terminal-resize':'terminal.resize', 'serial-probe':'serial.probe' };
 class DeviceApp {
   constructor(entry) {
     this.entry = entry; this.id = entry.profile.id; this.editorId = `device-${this.id}-editor`;
