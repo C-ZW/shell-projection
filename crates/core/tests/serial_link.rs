@@ -135,6 +135,11 @@ struct Faults {
     /// kind byte, so the frame no longer parses).
     mangle_kind: AtomicU8,
     mangle_count: AtomicU32,
+    /// Turn the kind byte of the next N target frames of kind `retype_from`
+    /// into `retype_to` (line noise on the kind, which no checksum covers).
+    retype_from: AtomicU8,
+    retype_to: AtomicU8,
+    retype_count: AtomicU32,
     /// Resync probe lines and interrupts (Ctrl-C, Ctrl-U) written by the host.
     probes: AtomicU32,
     /// Every byte the host wrote (pings, console input and protocol lines).
@@ -1076,6 +1081,21 @@ impl TestLink {
             if stray_end || v == RS || v == US {
                 f.leak(self.rx_frames, self.tx_lines);
             }
+        }
+        if self.mangle == 1
+            && v != 0
+            && v == f.retype_from.load(Ordering::SeqCst)
+            && f.retype_count
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+        {
+            let to = f.retype_to.load(Ordering::SeqCst);
+            self.fault(
+                at,
+                Kind::Corrupt,
+                format!("kind {:?}->{:?}", v as char, to as char),
+            );
+            v = to;
         }
         self.backlog.push_back(v);
         let kind = f.mangle_kind.load(Ordering::SeqCst);
@@ -3900,4 +3920,358 @@ fn serial_console_keeps_characters_split_across_reads() {
     assert!(r.wait_terminal("B-25", Duration::from_secs(5)));
     let text = r.terminal_text();
     assert!(text.contains("A中B-25"), "{text:?}");
+}
+
+// ---- review round: run acknowledgement, empty streams, boot, cleanup, races --
+
+/// The kind byte of a reply frame has no checksum of its own. Line noise
+/// that turns the run's start acknowledgement (`B`) into "the run id could
+/// not be recorded" (`Z`) must not make a command that ran pass for one that
+/// did not run: a caller would run it again.
+fn corrupted_start_ack(profile: Profile) {
+    let r = build(Opts {
+        profile,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let runs = r.dir.join("runs");
+    r.faults.retype_from.store(b'B', Ordering::SeqCst);
+    r.faults.retype_to.store(b'Z', Ordering::SeqCst);
+    r.faults.retype_count.store(1, Ordering::SeqCst);
+    let result = r.transport.exec(
+        &format!("echo ran >>{}; echo hi", runs.display()),
+        ExecOptions::default(),
+    );
+    assert_eq!(
+        r.faults.retype_count.load(Ordering::SeqCst),
+        0,
+        "{profile:?}: no start acknowledgement arrived"
+    );
+    assert_eq!(
+        fs::read_to_string(&runs).unwrap_or_default(),
+        "ran\n",
+        "{profile:?}: {result:?}"
+    );
+    let out = result.unwrap_or_else(|e| panic!("{profile:?}: a command that ran failed: {e}"));
+    assert_eq!((out.stdout.as_slice(), out.code), (&b"hi\n"[..], 0));
+    assert!(r.transport.connected() && r.transport.gui_active());
+}
+#[test]
+fn serial_corrupted_start_ack_is_resolved_by_the_run_status_full_toolset() {
+    corrupted_start_ack(Profile::Full);
+}
+#[test]
+fn serial_corrupted_start_ack_is_resolved_by_the_run_status_openwrt_toolset() {
+    corrupted_start_ack(Profile::OpenWrt);
+}
+#[test]
+fn serial_corrupted_start_ack_is_resolved_by_the_run_status_bare_toolset() {
+    corrupted_start_ack(Profile::Bare);
+}
+
+/// A finished run whose saved stdout disappeared while its completion
+/// record survived: output is never returned truncated, so this is never an
+/// empty stdout with the exit code. Without `wc` (and without a checksum
+/// tool) the status only says whether a stream is empty; with `wc` it gives
+/// the length. The run's own status reply is dropped so that the host asks,
+/// and the file is deleted right before it does.
+fn missing_output_file(profile: Profile) {
+    let r = build(Opts {
+        profile,
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    r.transport.gui_mode(true).unwrap();
+    let spd = active_staging(&r.dir);
+    r.faults.drop_s.store(1, Ordering::SeqCst);
+    *r.faults.on_write.lock().unwrap() = Some((
+        status_query,
+        Box::new(move || {
+            for entry in fs::read_dir(&spd).unwrap().flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".o") {
+                    fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }),
+    ));
+    let ran = r.dir.join("ran");
+    let result = r.transport.exec(
+        &format!("echo x >> {}; echo hello", ran.display()),
+        ExecOptions {
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    );
+    assert!(
+        r.faults.on_write.lock().unwrap().is_none(),
+        "{profile:?}: no status query was typed"
+    );
+    assert_eq!(fs::read_to_string(&ran).unwrap(), "x\n", "{profile:?}");
+    match result {
+        Ok(out) => panic!(
+            "{profile:?}: lost output returned as {} bytes of stdout with exit code {}",
+            out.stdout.len(),
+            out.code
+        ),
+        Err(error) => assert_eq!(error, E_OUTPUT_LOST, "{profile:?}"),
+    }
+    assert!(r.transport.connected() && r.transport.gui_active());
+    let out = r
+        .transport
+        .exec("echo next", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"next\n");
+}
+#[test]
+fn serial_missing_output_file_is_never_an_empty_stream_without_wc() {
+    missing_output_file(Profile::NoWc);
+}
+#[test]
+fn serial_missing_output_file_is_never_an_empty_stream_full_toolset() {
+    missing_output_file(Profile::Full);
+}
+#[test]
+fn serial_missing_output_file_is_never_an_empty_stream_openwrt_toolset() {
+    missing_output_file(Profile::OpenWrt);
+}
+
+/// A reboot banner that arrives while a long line is being typed piece by
+/// piece stops the typing: nothing more is written once the console showed
+/// that the device is restarting.
+fn boot_banner_between_pieces(profile: Profile) {
+    let r = build(Opts {
+        profile,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let console = fs::File::from(r._slave.try_clone().unwrap());
+    let faults = r.faults.clone();
+    let typed = Arc::new(AtomicU64::new(u64::MAX));
+    let seen = typed.clone();
+    *r.faults.on_write.lock().unwrap() = Some((
+        // The first piece of the first staged piece of the run request.
+        |line| line.starts_with(b"f=${_spd:?}/g."),
+        Box::new(move || {
+            let mut console = console;
+            io::Write::write_all(
+                &mut console,
+                b"\r\n[    0.000000] Booting Linux on physical CPU 0x0\r\n",
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            // Everything written so far, the piece being written included.
+            seen.store(faults.tx_bytes.load(Ordering::SeqCst), Ordering::SeqCst);
+        }),
+    ));
+    let result = r.transport.exec("echo hi", ExecOptions::default());
+    let at_banner = typed.load(Ordering::SeqCst);
+    assert_ne!(
+        at_banner,
+        u64::MAX,
+        "{profile:?}: the run request was never typed"
+    );
+    assert_eq!(
+        r.faults.tx_bytes.load(Ordering::SeqCst) - at_banner,
+        0,
+        "{profile:?}: typed on after the boot banner: {result:?}"
+    );
+    assert_eq!(result.unwrap_err(), E_REBOOTED, "{profile:?}");
+    assert!(r.transport.connected() && !r.transport.gui_active());
+}
+#[test]
+fn serial_boot_banner_between_pieces_stops_typing_full_toolset() {
+    boot_banner_between_pieces(Profile::Full);
+}
+#[test]
+fn serial_boot_banner_between_pieces_stops_typing_bare_toolset() {
+    boot_banner_between_pieces(Profile::Bare);
+}
+
+/// The run files of the previous command are removed by exact staging name
+/// only: a file in the staging directory that merely starts with the run id
+/// (`12.notes`) is not this tool's and stays.
+fn previous_run_cleanup(profile: Profile) {
+    let r = build(Opts {
+        profile,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let spd = active_staging(&r.dir);
+    let out = r
+        .transport
+        .exec("echo one", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"one\n");
+    let xid: u64 = fs::read_dir(&spd)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".r").and_then(|id| id.parse().ok())
+        })
+        .max()
+        .expect("no status file of the run");
+    let foreign = [
+        format!("{xid}.notes"),
+        format!("{xid}.s.notes"),
+        format!("{xid}.o.1"),
+        format!("{xid}.ss"),
+    ];
+    for name in &foreign {
+        fs::write(spd.join(name), "mine\n").unwrap();
+    }
+    let out = r
+        .transport
+        .exec("echo two", ExecOptions::default())
+        .unwrap();
+    assert_eq!(out.stdout, b"two\n");
+    for name in &foreign {
+        assert_eq!(
+            fs::read_to_string(spd.join(name)).unwrap_or_default(),
+            "mine\n",
+            "{profile:?}: {name} was removed"
+        );
+    }
+    for own in ["r", "o", "e", "b"] {
+        assert!(
+            !spd.join(format!("{xid}.{own}")).exists(),
+            "{profile:?}: {xid}.{own} of the previous run left behind"
+        );
+    }
+}
+#[test]
+fn serial_previous_run_cleanup_removes_only_staging_names_full_toolset() {
+    previous_run_cleanup(Profile::Full);
+}
+#[test]
+fn serial_previous_run_cleanup_removes_only_staging_names_openwrt_toolset() {
+    previous_run_cleanup(Profile::OpenWrt);
+}
+#[test]
+fn serial_previous_run_cleanup_removes_only_staging_names_bare_toolset() {
+    previous_run_cleanup(Profile::Bare);
+}
+
+/// The cleanup after a full staging area removes staging files by exact
+/// name too: names the generated-name rule rejects stay, even where a
+/// shorter pattern (`[0-9]*.s`, `g.[0-9]*`) would match them.
+#[test]
+fn serial_full_staging_cleanup_removes_only_staging_names() {
+    let disk = SmallDisk::new();
+    let r = build(Opts {
+        tmpdir: Some(disk.mount.clone()),
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let spd = active_staging(&disk.mount);
+    // Ids no run of this test reaches (the previous run's cleanup is
+    // another test's subject).
+    let foreign = [
+        "999999.notes.s",
+        "1x.o",
+        "g.1x",
+        "999999.s.1x",
+        "999999.i.2.4",
+    ];
+    for name in foreign {
+        fs::write(spd.join(name), "mine\n").unwrap();
+    }
+    let fillers = disk.fill("filler", 96 * 1024);
+    let data = random_bytes(&r.faults, 300 * 1024);
+    let target = r.dir.join("big.bin");
+    let error = write_binary(&r.driver, target.to_str().unwrap(), &data).unwrap_err();
+    assert!(error.starts_with(E_FULL), "{error}");
+    assert!(r.transport.connected() && r.transport.gui_active());
+    for name in foreign {
+        assert_eq!(
+            fs::read_to_string(spd.join(name)).unwrap_or_default(),
+            "mine\n",
+            "{name} was removed"
+        );
+    }
+    let left: Vec<String> = fs::read_dir(&spd)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !foreign.contains(&n.as_str()))
+        .collect();
+    assert!(
+        left.iter()
+            .all(|n| ["h", "h.n", "o", "q", "y"].contains(&n.as_str())),
+        "{left:?}"
+    );
+    for file in &fillers {
+        let _ = fs::remove_file(file);
+    }
+}
+
+/// Two disconnects at the same time: one of them restores and closes, and
+/// the disconnection is reported once.
+#[test]
+fn serial_concurrent_disconnects_report_once() {
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let callers: Vec<_> = (0..2)
+        .map(|_| {
+            let (transport, barrier) = (r.transport.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                transport.disconnect();
+            })
+        })
+        .collect();
+    for caller in callers {
+        caller.join().unwrap();
+    }
+    assert!(!r.transport.connected());
+    let reported = r
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| *e == "D")
+        .count();
+    assert_eq!(reported, 1, "{:?}", r.events.lock().unwrap());
+}
+
+/// Console input typed while a takeover is under way is not refused as "GUI
+/// mode active" when the takeover then fails: GUI mode never became active.
+#[test]
+fn serial_console_input_during_a_failed_takeover_is_not_refused() {
+    let r = build(Opts {
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    // Kernel-style lines for about 2.4 s: the takeover finds a booting
+    // device (after listening for at least 100 ms) and fails.
+    r.transport
+        .terminal_write(
+            "k='[    0.0000''00]'; i=0; while [ $i -lt 80 ]; do echo \"$k boot line $i\"; sleep 0.03; i=$((i+1)); done; echo boot-done-$((3+4))\r",
+        )
+        .unwrap();
+    assert!(r.wait_terminal("boot line 5", Duration::from_secs(5)));
+    let transport = r.transport.clone();
+    let takeover = std::thread::spawn(move || transport.gui_mode(true));
+    std::thread::sleep(Duration::from_millis(40));
+    // Nothing is typed (an empty write): only the check is exercised.
+    let typed = r.transport.terminal_write("");
+    assert_eq!(takeover.join().unwrap().unwrap_err(), E_BOOTING);
+    assert!(
+        typed.is_ok(),
+        "console input refused during a takeover that failed: {typed:?}"
+    );
+    assert!(!r.transport.gui_active() && r.transport.connected());
+    assert!(r.wait_terminal("boot-done-7", Duration::from_secs(10)));
+    r.transport.gui_mode(true).unwrap();
+    assert!(
+        r.transport.terminal_write("echo x\r").is_err(),
+        "console input accepted while GUI mode is active"
+    );
 }
