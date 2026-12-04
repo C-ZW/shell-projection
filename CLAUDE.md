@@ -30,7 +30,7 @@ CI (`.github/workflows/ci.yml`) runs `npm run check`, `npm test`, `npm run test:
 
 - Reproduce first. A reported defect gets a test that fails on current code before any fix. If it does not reproduce, do not change the code.
 - Test on the weak device, not on macOS tools. The reference device is BusyBox without `stat`, `base64`, `od`, `cksum`, `stty`. Tests in `crates/core/tests/history.rs` and `substitution.rs` run on PATH-restricted tool profiles; a new test for file operations, signatures or restore must run on the OpenWrt-like and the hashless profiles as well as natively. A round of fixes that was tested only natively broke restore on the reference device.
-- Never weaken an assertion, lower a fault-injection rate, or add a retry around a product call to make a test pass. A flaky test has a cause; find it (`SP_FAULT_SEED` replays a fault run, `SP_SERIAL_RAWLOG` logs raw bytes).
+- Never weaken an assertion, lower a fault-injection rate, or add a retry around a product call to make a test pass. A flaky test has a cause; find it (a failing serial test prints and keeps its raw byte log; `SP_FAULT_SEED` reruns a fault run with the same fault plan, exact until a timing-dependent event listed in `docs/testing.md`).
 - Signatures have a different text format per stat strategy (native `stat`, `ls -lnid` fallback, with or without a digest). Code that parses or compares one must be tested against all of them.
 - Modes are octal text with at least three digits, four when special bits are set, on every strategy.
 
