@@ -3,7 +3,7 @@
 use crate::{
     Result,
     capability::{Facts, Resolution, WALK_DEPTH, parse_ls},
-    file_ops::{fail_unless, regular_file},
+    file_ops::{NATIVE_DIGEST, fail_unless, regular_file},
     target::{ShellTarget, quote},
     transport::ExecOptions,
 };
@@ -27,7 +27,7 @@ pub(crate) fn weak_signature(signature: &Value) -> bool {
         }
         // Native: `file:<stat fields>|<mtime>|<ctime>[|sha256:<digest>]`.
         s.strip_prefix("file:").is_some_and(|rest| {
-            !rest.contains("|sha256:")
+            !rest.contains(NATIVE_DIGEST)
                 && rest.split('|').skip(1).all(|time| {
                     time.split_once('.').is_none_or(|(_, fraction)| {
                         fraction

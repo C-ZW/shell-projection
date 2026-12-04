@@ -15,7 +15,7 @@ const FILE_CHANGED: &str = "CONFLICT: 檔案已變更或是符號連結，請重
 const EXISTS: &str = "CONFLICT: 目的項目已存在";
 const DESTINATION_CHANGED: &str = "CONFLICT: 目的項目已變更或不是一般檔案";
 /// Marks the content digest inside a strong native signature.
-const NATIVE_DIGEST: &str = "|sha256:";
+pub(crate) const NATIVE_DIGEST: &str = "|sha256:";
 /// Shell test that the quoted path `p` is a regular file, not a symbolic link.
 pub(crate) fn regular_file(p: &str) -> String {
     format!("[ -f {p} ] && [ ! -L {p} ]")
@@ -178,6 +178,11 @@ impl ShellTarget {
         }
         Ok(result)
     }
+    /// `files.stat` of `path`, strong or plain as `signature` was taken, so
+    /// that the two compare equal while nothing changed.
+    fn stat_like(&self, path: &str, signature: &Value) -> Result<Value> {
+        self.stat_file(&json!({"path":path,"strong":strong_signature(signature)}))
+    }
     /// For a write guarded by `expected` (a `files.stat` signature of a
     /// regular file): compare it now, then return a shell prefix that
     /// re-tests it inside the mutating command and fails with `CONFLICT`.
@@ -185,7 +190,7 @@ impl ShellTarget {
     /// on the PC cannot be re-tested there, so on such targets the prefix
     /// re-tests the metadata and the content was compared just before.
     pub(crate) fn unchanged_guard(&self, path: &str, expected: &Value) -> Result<String> {
-        let current = self.stat_file(&json!({"path":path,"strong":strong_signature(expected)}))?;
+        let current = self.stat_like(path, expected)?;
         if current["type"] != "file" || current["signature"] != *expected {
             return Err(FILE_CHANGED.into());
         }
@@ -281,8 +286,7 @@ impl ShellTarget {
             return Err("INVALID_REQUEST: 請輸入三位八進位權限，例如 644 或 755".into());
         }
         // chmod accepts metadata-only tokens; compare in the form supplied.
-        let strong = strong_signature(&input["signature"]);
-        let current = self.stat_file(&json!({"path":path,"strong":strong}))?;
+        let current = self.stat_like(&path, &input["signature"])?;
         if current["signature"] != input["signature"]
             || current["type"] == "link"
             || current["exists"] != true
@@ -336,8 +340,7 @@ impl ShellTarget {
         if from == to || to == "/" {
             return Err("目的路徑無效".into());
         }
-        let strong = strong_signature(&input["expected"]);
-        let target = self.stat_file(&json!({"path":to,"strong":strong}))?;
+        let target = self.stat_like(&to, &input["expected"])?;
         let absent = input["expected"].is_null();
         if absent {
             if target["exists"] == true {
