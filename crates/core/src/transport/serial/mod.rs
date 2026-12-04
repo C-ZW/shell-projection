@@ -6,14 +6,15 @@
 //! failure means the session shell is gone (logout, reboot, replaced), so GUI
 //! mode is left with a notice and the console stream resumes; a *fatal* or
 //! *link* failure disconnects.
+mod codec;
 mod link;
 mod proto;
 
 use super::*;
+pub use codec::{DigestTool, posix_cksum};
 #[cfg(unix)]
 pub use link::FdLink;
 pub use link::{PortLink, SerialLink, open_device};
-pub use proto::{DigestTool, posix_cksum};
 use proto::{Fail, Proto};
 use std::{
     sync::{
@@ -131,6 +132,14 @@ impl SerialTransport {
         self.connected() && self.gui.load(Ordering::SeqCst)
     }
 
+    fn ensure_connected(&self) -> Result<()> {
+        if self.connected() {
+            Ok(())
+        } else {
+            Err("Serial 已中斷".into())
+        }
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Proto>> {
         self.proto.lock().map_err(|_| "Serial 鎖錯誤".into())
     }
@@ -181,9 +190,7 @@ impl Transport for SerialTransport {
     /// directory and resume the console event stream. Waits for an operation
     /// in flight to finish first. GUI mode can be entered again afterwards.
     fn gui_mode(&self, value: bool) -> Result<()> {
-        if !self.connected() {
-            return Err("Serial 已中斷".into());
-        }
+        self.ensure_connected()?;
         if value {
             self.gui.store(true, Ordering::SeqCst);
             let mut proto = self.lock()?;
@@ -204,9 +211,7 @@ impl Transport for SerialTransport {
         }
     }
     fn exec(&self, command: &str, options: ExecOptions) -> Result<CommandOutput> {
-        if !self.connected() {
-            return Err("Serial 已中斷".into());
-        }
+        self.ensure_connected()?;
         let mut proto = self.lock()?;
         if !self.gui.load(Ordering::SeqCst) || !proto.is_ready() {
             return Err("請先登入並啟用 Serial GUI 模式".into());
@@ -216,15 +221,10 @@ impl Transport for SerialTransport {
         result.map_err(|e| self.fail(e))
     }
     fn terminal_open(&self) -> Result<()> {
-        if !self.connected() {
-            return Err("Serial 已中斷".into());
-        }
-        Ok(())
+        self.ensure_connected()
     }
     fn terminal_write(&self, value: &str) -> Result<()> {
-        if !self.connected() {
-            return Err("Serial 已中斷".into());
-        }
+        self.ensure_connected()?;
         if self.gui.load(Ordering::SeqCst) {
             return Err(E_GUI_ACTIVE.into());
         }

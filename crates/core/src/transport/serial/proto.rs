@@ -1,7 +1,8 @@
 //! Verified, staged command protocol over a login shell on a serial console.
 //!
 //! Design summary (see docs/drivers.md for the user-facing description):
-//! - Every line sent to the target is at most ~400 bytes, and everything the
+//! - Every line sent to the target is short (here-document body lines at most
+//!   `LINE` characters, command lines under 500 bytes), and everything the
 //!   host sends before the target answers (one "frame") is at most ~900 bytes,
 //!   below small tty input queues. Lines contain no shell quote characters, so a
 //!   corrupted or dropped byte cannot open a quote that a later line closes.
@@ -27,10 +28,9 @@
 //!   streams in verified blocks; an empty stream costs no exchange.
 //! - Failures are graded (`Fail`): soft (retries ran out, shell still
 //!   answers), console (session marker gone: logout, reboot), fatal/link.
+use super::codec::{Caps, DigestTool, Down, Frame, Up, parse_frame, take_frame};
 use super::link::{ClosedLink, SerialLink};
 use crate::transport::CommandOutput;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use sha2::{Digest as _, Sha256};
 use std::{
     sync::{
         Arc,
@@ -39,13 +39,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RS: u8 = 0x1e;
-const US: u8 = 0x1f;
-/// Maximum characters of one here-document body line.
-const LINE: usize = 300;
 /// Maximum bytes sent before the target answers.
 const FRAME: usize = 900;
-const MAX_FRAME_IN: usize = 512 * 1024;
+/// Ends a here-document body: the delimiter line, then a spare one in case
+/// line noise hit the first (on its own, `:` is a no-op command).
+const HEREDOC_END: &str = ":\r:\r";
 const TRIES: usize = 8;
 /// Download block unit (dd bs). Small, so block counts can adapt finely.
 const BLOCK: usize = 64;
@@ -99,6 +97,13 @@ pub(super) enum Fail {
     Console(String),
 }
 
+/// An I/O error on the byte link is a link failure.
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Fail::Link(e.to_string())
+    }
+}
+
 /// Result of waiting for one reply frame.
 enum Wait<R> {
     Got(R),
@@ -108,23 +113,18 @@ enum Wait<R> {
 }
 
 /// Text that only appears when the device rebooted or a login prompt replaced
-/// the shell. None of it can occur in an echoed protocol line (bodies are
-/// base64 or octal escapes, where `:` and space are escaped).
-const BOOT_EVIDENCE: [&str; 9] = [
+/// the shell: [`BOOT_IN_PROGRESS`] and these prompts. None of it can occur in
+/// an echoed protocol line (bodies are base64 or octal escapes, where `:` and
+/// space are escaped).
+const LOGIN_PROMPTS: [&str; 3] = [
     "login: ",
     "Password: ",
     "Please press Enter to activate this console",
-    "Booting Linux",
-    "Linux version ",
-    "U-Boot ",
-    "[    0.000000]",
-    "reboot: Restarting system",
-    "Restarting system.",
 ];
-/// The subset of [`BOOT_EVIDENCE`] printed while the device is restarting
-/// (bootloader or kernel), before any shell or login prompt exists. Input
-/// then lands in a bootloader ("Hit any key to stop autoboot") or an early
-/// boot prompt, so the transport must not type probes into it.
+/// Printed while the device is restarting (bootloader or kernel), before any
+/// shell or login prompt exists. Input then lands in a bootloader ("Hit any
+/// key to stop autoboot") or an early boot prompt, so the transport must not
+/// type probes into it.
 const BOOT_IN_PROGRESS: [&str; 6] = [
     "Booting Linux",
     "Linux version ",
@@ -180,249 +180,23 @@ const PING: &[u8] = b"\r";
 /// prints something or this much time has passed.
 const MUTE: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum DigestTool {
-    Cksum,
-    Sha256,
-    Md5,
-}
-impl DigestTool {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Cksum => "cksum",
-            Self::Sha256 => "sha256sum",
-            Self::Md5 => "md5sum",
-        }
-    }
-    /// The first output token the target tool prints for `data`.
-    pub fn digest(self, data: &[u8]) -> String {
-        match self {
-            Self::Cksum => posix_cksum(data).to_string(),
-            Self::Sha256 => format!("{:x}", Sha256::digest(data)),
-            Self::Md5 => format!("{:x}", md5::Md5::digest(data)),
-        }
-    }
-}
-
-/// POSIX `cksum`: CRC-32/CKSUM (crc-catalog) over the data followed by its
-/// length in octets, least significant first, without leading zero octets.
-pub fn posix_cksum(data: &[u8]) -> u32 {
-    const CKSUM: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_CKSUM);
-    let mut digest = CKSUM.digest();
-    digest.update(data);
-    let mut n = data.len() as u64;
-    while n > 0 {
-        digest.update(&[(n & 0xff) as u8]);
-        n >>= 8;
-    }
-    digest.finalize()
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Up {
-    Base64,
-    Printf,
-}
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Down {
-    Base64,
-    Od,
-    Hexdump,
-}
-
-/// Capabilities negotiated at takeover.
-#[derive(Clone, Copy, Debug)]
-struct Caps {
-    up: Up,
-    down: Down,
-    tool: Option<DigestTool>,
-    dd: bool,
-    cat: bool,
-    head: bool,
-    wc: bool,
-}
-impl Caps {
-    /// Encoder writing the file `f` (a shell word) to stdout.
-    fn enc(&self, f: &str) -> String {
-        match self.down {
-            Down::Base64 => format!("base64<{f}"),
-            Down::Od => format!("od -An -v -tx1 {f}"),
-            Down::Hexdump => format!(r#"hexdump -v -e 1/1\ \"%02x\" {f}"#),
-        }
-    }
-    fn decode(&self, text: &str) -> Option<Vec<u8>> {
-        let clean: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        match self.down {
-            Down::Base64 => STANDARD.decode(clean).ok(),
-            Down::Od | Down::Hexdump => {
-                if !clean.len().is_multiple_of(2) {
-                    return None;
-                }
-                (0..clean.len())
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(clean.get(i..i + 2)?, 16).ok())
-                    .collect()
-            }
-        }
-    }
-    /// Shell prefix that stores the following here-document in `f`. `w` is
-    /// left at 1 when the file could not be written (full disk, quota,
-    /// read-only), so a write failure is reported as such instead of looking
-    /// like line noise.
-    fn writer(&self, f: &str) -> String {
-        match self.up {
-            Up::Base64 => format!(r"w=0;base64 -d>{f}<<\:||w=1"),
-            Up::Printf => format!(r"w=0;while read -r l;do printf $l||w=1;done>{f}<<\:||w=1"),
-        }
-    }
-    /// Encodes a prefix of `data` into here-document lines of at most
-    /// `budget` bytes. Returns (bytes consumed, body with `\r` line ends).
-    fn body(&self, data: &[u8], budget: usize) -> (usize, String) {
-        match self.up {
-            Up::Base64 => {
-                let lines = (budget / (LINE + 1)).max(1);
-                let max = lines * LINE / 4 * 3;
-                let take = data.len().min(max).min(budget.max(8) / 4 * 3);
-                let take = take.max(1).min(data.len());
-                (take, wrap_b64(&data[..take]))
-            }
-            Up::Printf => {
-                let mut body = String::new();
-                let mut line = String::new();
-                let mut used = 0;
-                let mut escaped = false;
-                for &b in data {
-                    // Plain bytes must stay inert in `printf $l` (no IFS,
-                    // glob, printf or here-doc specials) and keep the line a
-                    // single harmless word even if it were ever executed.
-                    let plain = b.is_ascii_alphabetic()
-                        || (b.is_ascii_digit() && !escaped)
-                        || (b"/._=,+{}]~@#".contains(&b))
-                        || (b == b'-' && !line.is_empty());
-                    let mut token = if plain {
-                        (b as char).to_string()
-                    } else {
-                        format!("\\{b:03o}")
-                    };
-                    if line.len() + token.len() > LINE {
-                        body.push_str(&line);
-                        body.push('\r');
-                        line.clear();
-                        // A line must not start with `-` (`printf --` would
-                        // swallow it as an option terminator).
-                        if b == b'-' {
-                            token = format!("\\{b:03o}");
-                        }
-                    }
-                    escaped = token.len() > 1;
-                    if used > 0 && body.len() + line.len() + token.len() + 1 > budget {
-                        break;
-                    }
-                    line.push_str(&token);
-                    used += 1;
-                }
-                if !line.is_empty() {
-                    body.push_str(&line);
-                    body.push('\r');
-                }
-                (used, body)
-            }
-        }
-    }
-    /// Command appending file `src` to `dst`.
-    fn append(&self, src: &str, dst: &str) -> String {
-        if self.cat {
-            format!("cat {src}>>{dst}")
-        } else {
-            format!("dd if={src} 2>/dev/null>>{dst}")
-        }
-    }
-}
-
 struct Ready {
     caps: Caps,
     /// Staging directory; also the session marker (`$_spd`) checked after
     /// every resync to tell a replaced shell from line noise.
     dir: String,
-    /// Saved `stty -g`, and whether `stty` exists at all.
-    stty: Option<String>,
-    has_stty: bool,
+    tty: Tty,
     prev: Option<u64>,
 }
 
-#[derive(Debug)]
-struct Frame {
-    kind: u8,
-    tag: String,
-    fields: Vec<String>,
-}
-
-/// Extracts the next complete frame from `rx`, discarding unrelated bytes.
-/// Evidence of a damaged frame (an end marker without a start, or a second
-/// start before the end) increments `broken`.
-fn take_frame(rx: &mut Vec<u8>, broken: &mut u64) -> Option<Vec<u8>> {
-    loop {
-        let Some(start) = rx.iter().position(|b| *b == RS) else {
-            if rx.contains(&US) {
-                *broken += 1;
-            }
-            rx.clear();
-            return None;
-        };
-        if rx[..start].contains(&US) {
-            *broken += 1;
-        }
-        rx.drain(..start);
-        match rx[1..].iter().position(|b| *b == US || *b == RS) {
-            Some(i) if rx[i + 1] == RS => {
-                // A new start marker before the end: the earlier frame is broken.
-                *broken += 1;
-                rx.drain(..=i);
-            }
-            Some(i) => {
-                let frame = rx[1..i + 1].to_vec();
-                rx.drain(..i + 2);
-                return Some(frame);
-            }
-            None => {
-                if rx.len() > MAX_FRAME_IN {
-                    rx.clear();
-                }
-                return None;
-            }
-        }
-    }
-}
-
-fn parse_frame(raw: &[u8]) -> Option<Frame> {
-    if raw.is_empty()
-        || !raw
-            .iter()
-            .all(|b| (0x20..0x7f).contains(b) || *b == b'\r' || *b == b'\n')
-    {
-        return None;
-    }
-    let text = std::str::from_utf8(&raw[1..]).ok()?;
-    let mut parts = text.split(':');
-    let tag = parts.next()?.to_string();
-    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some(Frame {
-        kind: raw[0],
-        tag,
-        fields: parts.map(str::to_string).collect(),
-    })
-}
-
-fn wrap_b64(data: &[u8]) -> String {
-    let encoded = STANDARD.encode(data);
-    let mut out = String::with_capacity(encoded.len() + encoded.len() / LINE + 2);
-    for line in encoded.as_bytes().chunks(LINE) {
-        out.push_str(std::str::from_utf8(line).unwrap_or_default());
-        out.push('\r');
-    }
-    out
+/// How `restore` puts the tty settings back.
+enum Tty {
+    /// The target has no `stty`: nothing was changed.
+    NoStty,
+    /// `stty sane`: no `stty -g` snapshot was taken.
+    Sane,
+    /// The `stty -g` snapshot taken at takeover.
+    Saved(String),
 }
 
 fn safe_path(value: &str) -> bool {
@@ -467,16 +241,15 @@ fn status_line(caps: &Caps, tag: &str, xid: u64) -> String {
     } else {
         "lo=0;le=0;[ -s $x.o ]&&lo=-;[ -s $x.e ]&&le=-;"
     };
-    let (digs, dig_q) = match caps.tool {
-        Some(t) => {
-            let t = t.name();
-            (
-                format!("set -- $({t}<$x.o);po=$1;set -- $({t}<$x.e);pe=$1;"),
-                format!("set -- $({t}<${{_spd}}/q);"),
-            )
-        }
-        None => ("po=-;pe=-;".to_string(), "set -- -;".to_string()),
+    let digs = match caps.tool {
+        Some(_) => format!(
+            "{}po=$1;{}pe=$1;",
+            caps.digest_of("$x.o"),
+            caps.digest_of("$x.e")
+        ),
+        None => "po=-;pe=-;".to_string(),
     };
+    let dig_q = caps.digest_of("${_spd}/q");
     format!(
         r"x=${{_spd:?}}/{xid};if [ -f $x.r ];then c=;read c<$x.r;{lens}{digs}printf done:%s:%s:%s:%s:%s ${{c:-e}} ${{lo:-x}} ${{po:-x}} ${{le:-x}} ${{pe:-x}};elif [ -f $x.b ];then printf started;else printf none;fi>${{_spd}}/q;{dig_q}v=;read v<${{_spd}}/q;printf \\036S%s:%s:%s:%s\\037 {tag} {xid} $1 $v;"
     )
@@ -675,6 +448,59 @@ fn run_inner(
     s
 }
 
+/// Session setup, run guarded at takeover: tty settings (`stty`: the
+/// target has it), the owner marker (shell PID and boot id), then cleanup
+/// of staging directories that are provably dead: from another boot, from
+/// an earlier session of this very shell, or whose owner shell no longer
+/// exists. Only what this tool provably created is ever removed: the exact
+/// generated name (prefix and eight lowercase letters, not a symlink), an
+/// owner marker, and nothing in it but regular files with the names
+/// staging uses. Anything else stays, however old (a user's
+/// `$HOME/.shell-projection-serial-notes`, say). The current directory
+/// (`sid`) is never touched.
+fn setup_script(stty: bool, sid: &str, tag: &str) -> String {
+    let stty = if stty {
+        "stty -echo -ixon 2>/dev/null\nfor a in eof quit susp dsusp discard lnext; do stty $a undef 2>/dev/null; done\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"{stty}b=;read b 2>/dev/null </proc/sys/kernel/random/boot_id
+echo $$ ${{b:--}} >$_spd/o
+for d in {CANDIDATES}; do for f in $d/{STAGING_PREFIX}*; do
+case $f in *-{sid}) continue;; esac
+n=${{f##*/}}; n=${{n#{STAGING_PREFIX}}}
+case $n in ????????) ;; *) continue;; esac
+case $n in *[!abcdefghijklmnopqrstuvwxyz]*) continue;; esac
+[ -d "$f" ] && [ ! -L "$f" ] || continue
+p=; q=; read p q 2>/dev/null <"$f/o"
+case $p in ''|*[!0-9]*) continue;; esac
+k=1
+for e in "$f"/* "$f"/.[!.]* "$f"/..?*; do
+[ -e "$e" ] || [ -L "$e" ] || continue
+[ -f "$e" ] && [ ! -L "$e" ] || k=
+n=${{e##*/}}
+case $n in
+o|y|h|h.n|q|g|t|p) ;;
+g.*) case ${{n#g.}} in ''|*[!0-9]*) k=;; esac;;
+*) case ${{n%%.*}} in ''|*[!0-9]*) k=;; esac
+case ${{n#*.}} in [sioerbtpq]) ;; [si].*) case ${{n#*.?.}} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
+esac
+done
+[ -n "$k" ] || continue
+z=
+if [ "$p" = "$$" ]; then z=1
+elif [ -n "$b" ] && [ -n "$q" ] && [ "$q" != - ] && [ "$q" != "$b" ]; then z=1
+elif [ -d /proc/self ]; then [ -d /proc/$p ] || z=1
+else kill -0 $p 2>/dev/null || z=1
+fi
+[ -n "$z" ] && rm -rf "$f"
+done; done 2>/dev/null
+printf '\036K%s\037' {tag}
+"#
+    )
+}
+
 pub(super) struct Proto {
     link: Box<dyn SerialLink>,
     baud: u32,
@@ -699,15 +525,27 @@ pub(super) struct Proto {
     trace: bool,
     /// When the target last sent a byte.
     last_rx: Option<Instant>,
-    /// Whether the session shell answers `PING` (it does unless echo is off
-    /// and its prompt is empty); without that, `send` cannot ping.
-    pings: bool,
-    /// The end of the session shell's prompt, learned at takeover. Only an
-    /// answer that ends in it counts: a kernel message printed meanwhile
-    /// (as during a shutdown) must not pass for the shell.
-    prompt: Option<Vec<u8>>,
+    /// What the session shell answers to `PING`, learned at takeover.
+    prompt: Prompt,
     /// When the target was found not taking input (see `not_reading`).
     mute: Option<Instant>,
+}
+
+/// The session shell's answer to `PING`.
+enum Prompt {
+    /// Not learned yet (takeover): any answer counts.
+    Unknown,
+    /// None: echo is off and the prompt is empty, so `send` cannot ping.
+    Silent,
+    /// The end of the prompt. Only an answer that holds it counts: a kernel
+    /// message printed meanwhile (as during a shutdown) must not pass for
+    /// the shell.
+    Ends(Vec<u8>),
+}
+impl Prompt {
+    fn pings(&self) -> bool {
+        !matches!(self, Prompt::Silent)
+    }
 }
 
 /// Retry budget of one exchange. A damaged or negative reply costs one
@@ -770,8 +608,7 @@ impl Proto {
             live,
             trace: std::env::var_os("SHELL_PROJECTION_SERIAL_TRACE").is_some(),
             last_rx: None,
-            pings: true,
-            prompt: None,
+            prompt: Prompt::Unknown,
             mute: None,
         }
     }
@@ -851,18 +688,18 @@ impl Proto {
         }
     }
 
+    /// Reads from the link for at most `timeout` and keeps what arrived (see
+    /// `absorb`). Returns the number of bytes read into `buf`.
+    fn receive(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Fail> {
+        let n = self.link.read(buf, timeout)?;
+        self.absorb(&buf[..n]);
+        Ok(n)
+    }
+
     fn take_pending(&mut self) -> Result<(), Fail> {
         let mut buf = [0u8; 4096];
-        loop {
-            let n = self
-                .link
-                .read(&mut buf, Duration::ZERO)
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            if n == 0 {
-                return Ok(());
-            }
-            self.absorb(&buf[..n]);
-        }
+        while self.receive(&mut buf, Duration::ZERO)? > 0 {}
+        Ok(())
     }
 
     /// Input typed into a console nobody reads is not lost: it waits, and
@@ -906,7 +743,7 @@ impl Proto {
             return Err(Fail::Console(E_REBOOTED.into()));
         }
         let typed = text.bytes().next().is_some_and(|b| b >= 0x20);
-        if may_ping && typed && idle && self.pings {
+        if may_ping && typed && idle && self.prompt.pings() {
             self.ping()?;
         }
         if self.trace {
@@ -922,9 +759,7 @@ impl Proto {
         while !rest.is_empty() {
             let (piece, tail) = rest.split_at(size.min(rest.len()));
             self.take_pending()?;
-            self.link
-                .write_all(piece)
-                .map_err(|e| Fail::Link(e.to_string()))?;
+            self.link.write_all(piece)?;
             self.drained()?;
             rest = tail;
             size = (size * 2).min(PIECE);
@@ -950,9 +785,7 @@ impl Proto {
         if self.trace {
             eprintln!("serial> {:?} (ping)", String::from_utf8_lossy(PING));
         }
-        self.link
-            .write_all(PING)
-            .map_err(|e| Fail::Link(e.to_string()))?;
+        self.link.write_all(PING)?;
         let end = Instant::now() + wait;
         let mut answer = Vec::new();
         let mut buf = [0u8; 4096];
@@ -968,19 +801,15 @@ impl Proto {
                 }
                 return Ok(false);
             }
-            let n = self
-                .link
-                .read(&mut buf, (end - now).min(Duration::from_millis(100)))
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            self.absorb(&buf[..n]);
+            let n = self.receive(&mut buf, (end - now).min(Duration::from_millis(100)))?;
             answer.extend_from_slice(&buf[..n]);
             // A line left open by noise answers with the continuation
             // prompt (PS2, "> ") instead.
             let done = match &self.prompt {
-                Some(p) => {
+                Prompt::Ends(p) => {
                     answer.windows(p.len()).any(|w| w == p.as_slice()) || answer.ends_with(b"> ")
                 }
-                None => !answer.is_empty(),
+                Prompt::Unknown | Prompt::Silent => !answer.is_empty(),
             };
             if done {
                 return Ok(true);
@@ -1002,10 +831,10 @@ impl Proto {
         if self.boot_evidence() {
             return Ok(false);
         }
-        if !idle || !self.pings || self.pinged(STALL)? {
+        if !idle || !self.prompt.pings() || self.pinged(STALL)? {
             return Ok(true);
         }
-        match self.link.pending().map_err(|e| Fail::Link(e.to_string()))? {
+        match self.link.pending()? {
             Some(left) if left > 0 => Err(self.not_reading(left)),
             _ => Ok(false),
         }
@@ -1014,9 +843,7 @@ impl Proto {
     /// Learns what the session shell prints for `PING`: the end of its
     /// prompt (see `prompt`), or nothing if it prints no prompt.
     fn learn_prompt(&mut self) -> Result<(), Fail> {
-        self.link
-            .write_all(PING)
-            .map_err(|e| Fail::Link(e.to_string()))?;
+        self.link.write_all(PING)?;
         let end = Instant::now() + self.reply_timeout(PING.len(), 64);
         let mut answer: Vec<u8> = Vec::new();
         let mut buf = [0u8; 4096];
@@ -1028,14 +855,10 @@ impl Proto {
             } else {
                 Duration::from_millis(150)
             };
-            let n = self
-                .link
-                .read(&mut buf, wait.min(Duration::from_millis(150)))
-                .map_err(|e| Fail::Link(e.to_string()))?;
+            let n = self.receive(&mut buf, wait.min(Duration::from_millis(150)))?;
             if n == 0 && !answer.is_empty() {
                 break;
             }
-            self.absorb(&buf[..n]);
             answer.extend_from_slice(&buf[..n]);
         }
         let line = answer
@@ -1046,15 +869,15 @@ impl Proto {
             .copied()
             .filter(|b| *b != b'\r')
             .collect::<Vec<u8>>();
-        self.prompt = (line.len() >= 2).then(|| line[line.len().saturating_sub(4)..].to_vec());
-        self.pings = self.prompt.is_some();
+        let end = (line.len() >= 2).then(|| line[line.len().saturating_sub(4)..].to_vec());
         if self.trace {
             eprintln!(
                 "serial: ping answer {:?}, prompt end {:?}",
                 String::from_utf8_lossy(&answer),
-                self.prompt.as_deref().map(String::from_utf8_lossy)
+                end.as_deref().map(String::from_utf8_lossy)
             );
         }
+        self.prompt = end.map_or(Prompt::Silent, Prompt::Ends);
         Ok(())
     }
 
@@ -1078,8 +901,7 @@ impl Proto {
     /// input for good when such a backlog meets the next boot.) So after
     /// `STALL` without progress the rest is discarded and GUI mode is left.
     fn drained(&mut self) -> Result<(), Fail> {
-        let link = |e: std::io::Error| Fail::Link(e.to_string());
-        let Some(mut left) = self.link.pending().map_err(link)? else {
+        let Some(mut left) = self.link.pending()? else {
             return Ok(());
         };
         let mut deadline = Instant::now() + STALL + self.wire(left) * 2;
@@ -1090,12 +912,8 @@ impl Proto {
                 return Err(self.not_reading(left));
             }
             // Keep reading meanwhile (doubles as the 1 ms poll interval).
-            let n = self
-                .link
-                .read(&mut buf, Duration::from_millis(1))
-                .map_err(link)?;
-            self.absorb(&buf[..n]);
-            let now = self.link.pending().map_err(link)?.unwrap_or(0);
+            self.receive(&mut buf, Duration::from_millis(1))?;
+            let now = self.link.pending()?.unwrap_or(0);
             if now < left {
                 // Progress (a slow line): allow for the rest.
                 deadline = deadline.max(Instant::now() + self.wire(now) * 2 + STALL);
@@ -1135,11 +953,7 @@ impl Proto {
             if now >= deadline {
                 return Ok(None);
             }
-            let n = self
-                .link
-                .read(&mut buf, (deadline - now).min(Duration::from_millis(100)))
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            self.absorb(&buf[..n]);
+            self.receive(&mut buf, (deadline - now).min(Duration::from_millis(100)))?;
         }
     }
 
@@ -1174,31 +988,41 @@ impl Proto {
         }
     }
 
-    fn wait<R>(
+    /// Sends the idempotent request `text` and waits (`early`, see
+    /// `wait_frame`) for the reply `accept` takes, allowing for `expect`
+    /// reply bytes and `extra` time on the target.
+    fn exchange<R>(
         &mut self,
-        deadline: Instant,
+        text: &str,
+        expect: usize,
+        extra: Duration,
         accept: impl FnMut(&Frame) -> Option<R>,
-    ) -> Result<Option<R>, Fail> {
-        Ok(match self.wait_frame(deadline, false, accept)? {
-            Wait::Got(result) => Some(result),
-            Wait::Timeout | Wait::Broken => None,
-        })
+    ) -> Result<Wait<R>, Fail> {
+        self.send(text)?;
+        let deadline = Instant::now() + self.reply_timeout(text.len(), expect) + extra;
+        self.wait_frame(deadline, true, accept)
+    }
+
+    /// Counts a missed reply against `budget`: a damaged one (retried at
+    /// once) or, with `timeout`, none at all (resync first). Fails once the
+    /// budget is spent.
+    fn missed(&mut self, budget: &mut Budget, timeout: bool) -> Result<(), Fail> {
+        let more = if timeout {
+            self.recover()?;
+            budget.timeout()
+        } else {
+            self.retries += 1;
+            budget.damaged()
+        };
+        if more { Ok(()) } else { Err(self.exhausted()) }
     }
 
     fn drain(&mut self, quiet: Duration) -> Result<(), Fail> {
         let mut buf = [0u8; 4096];
         let end = Instant::now() + quiet * 4;
-        while Instant::now() < end {
-            let n = self
-                .link
-                .read(&mut buf, quiet)
-                .map_err(|e| Fail::Link(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            // Kept for boot detection; callers clear `seen` as needed.
-            self.absorb(&buf[..n]);
-        }
+        // What arrives is kept for boot detection (`seen`); callers clear it
+        // as needed.
+        while Instant::now() < end && self.receive(&mut buf, quiet)? > 0 {}
         self.rx.clear();
         Ok(())
     }
@@ -1250,20 +1074,24 @@ impl Proto {
         Ok(None)
     }
 
-    fn boot_evidence(&self) -> bool {
+    fn seen_any(&self, patterns: &[&str]) -> bool {
         let text = String::from_utf8_lossy(&self.seen);
-        BOOT_EVIDENCE.iter().any(|p| text.contains(p)) || early_kernel_lines(&text)
+        patterns.iter().any(|p| text.contains(p))
     }
 
     /// Bootloader or kernel output: the device restarted.
     fn restarted(&self) -> bool {
-        let text = String::from_utf8_lossy(&self.seen);
-        BOOT_IN_PROGRESS.iter().any(|p| text.contains(p))
+        self.seen_any(&BOOT_IN_PROGRESS)
     }
 
+    /// A restart, or early kernel log lines: the device is still booting.
     fn booting(&self) -> bool {
-        let text = String::from_utf8_lossy(&self.seen);
-        BOOT_IN_PROGRESS.iter().any(|p| text.contains(p)) || early_kernel_lines(&text)
+        self.restarted() || early_kernel_lines(&String::from_utf8_lossy(&self.seen))
+    }
+
+    /// The device booted or a login prompt replaced the shell.
+    fn boot_evidence(&self) -> bool {
+        self.booting() || self.seen_any(&LOGIN_PROMPTS)
     }
 
     /// The shell stopped answering. A boot banner or login prompt means the
@@ -1337,7 +1165,8 @@ impl Proto {
         }
     }
 
-    /// Simple request/response with retries. `accept` returns Some(Ok) on
+    /// Simple request/response with retries. `line` builds the command line
+    /// for a tag (sent with a `\r` appended); `accept` returns Some(Ok) on
     /// success, Some(Err) for a negative/garbled answer (retry at once).
     /// Requests must be idempotent: a damaged reply is retried at once.
     fn request<R>(
@@ -1360,22 +1189,11 @@ impl Proto {
         let mut budget = Budget::default();
         loop {
             let tag = self.tag();
-            let text = line(&tag);
-            self.send(&text)?;
-            let deadline = Instant::now() + self.reply_timeout(text.len(), expect) + extra;
-            let more = match self.wait_frame(deadline, true, |f| accept(&tag, f))? {
+            let text = format!("{}\r", line(&tag));
+            match self.exchange(&text, expect, extra, |f| accept(&tag, f))? {
                 Wait::Got(Ok(result)) => return Ok(result),
-                Wait::Got(Err(())) | Wait::Broken => {
-                    self.retries += 1;
-                    budget.damaged()
-                }
-                Wait::Timeout => {
-                    self.recover()?;
-                    budget.timeout()
-                }
-            };
-            if !more {
-                return Err(self.exhausted());
+                Wait::Got(Err(())) | Wait::Broken => self.missed(&mut budget, false)?,
+                Wait::Timeout => self.missed(&mut budget, true)?,
             }
         }
     }
@@ -1408,8 +1226,7 @@ impl Proto {
 
     pub(super) fn takeover(&mut self) -> Result<(), Fail> {
         self.ready = None;
-        self.pings = true;
-        self.prompt = None;
+        self.prompt = Prompt::Unknown;
         self.seen.clear();
         self.drain(Duration::from_millis(100))?;
         // Kernel or bootloader output still arriving: typing now could stop
@@ -1428,8 +1245,45 @@ impl Proto {
         if self.resync()?.is_none() {
             return Err(Fail::Soft(E_SYNC.into()));
         }
-        // Tool discovery, validated against a fixed vocabulary. A garbled
-        // request reads as "absent", so the scan is repeated and merged.
+        let tools = self.discover_tools()?;
+        let has = |t: &str| tools.iter().any(|x| x == t);
+        let caps = Caps::select(&tools).map_err(|e| Fail::Soft(e.into()))?;
+        if self.trace {
+            eprintln!("serial caps: {caps:?}");
+        }
+        let dir = self.make_staging()?;
+        self.ready = Some(Ready {
+            caps,
+            dir,
+            tty: if has("stty") { Tty::Sane } else { Tty::NoStty },
+            prev: None,
+        });
+        if has("stty") {
+            let saved = self.save_tty(&caps)?;
+            if let Some(r) = self.ready.as_mut() {
+                r.tty = Tty::Saved(saved);
+            }
+        }
+        let (stty, sid) = (has("stty"), self.sid.clone());
+        let setup = move |tag: &str| setup_script(stty, &sid, tag);
+        if let Err(e) = self.guarded_simple(b'K', setup) {
+            if !matches!(e, Fail::Console(_) | Fail::Link(_)) {
+                self.restore();
+            }
+            return Err(e);
+        }
+        self.drain(Duration::from_millis(50))?;
+        // With echo now off, does the shell still answer `PING` (with its
+        // prompt)? If not, requests cannot ping it (see `send`).
+        self.learn_prompt()?;
+        self.drain(Duration::from_millis(50))?;
+        self.seen.clear();
+        Ok(())
+    }
+
+    /// Tool discovery, validated against a fixed vocabulary. A garbled
+    /// request reads as "absent", so the scan is repeated and merged.
+    fn discover_tools(&mut self) -> Result<Vec<String>, Fail> {
         const GENERAL: [&str; 9] = [
             "wc", "dd", "cat", "rm", "mkdir", "mv", "stty", "sh", "printf",
         ];
@@ -1439,9 +1293,8 @@ impl Proto {
                 200,
                 |tag| {
                     format!(
-                        r"hash -r 2>/dev/null;printf \\036T%s: {tag};for t in {};do command -v $t>/dev/null 2>&1&&printf %s, $t;done;printf \\037;{}",
+                        r"hash -r 2>/dev/null;printf \\036T%s: {tag};for t in {};do command -v $t>/dev/null 2>&1&&printf %s, $t;done;printf \\037;",
                         GENERAL.join(" "),
-                        "\r"
                     )
                 },
                 |tag, f| {
@@ -1472,8 +1325,7 @@ impl Proto {
                 300,
                 |tag| {
                     format!(
-                        r#"printf \\036U%s: {tag};case $(printf A|base64 2>/dev/null)$(printf QUJD|base64 -d 2>/dev/null) in QQ==ABC) printf base64,;;esac;case $(printf A|od -An -v -tx1 2>/dev/null) in *41*) printf od,;;esac;case $(printf A|hexdump -v -e 1/1\ \"%02x\" 2>/dev/null) in 41) printf hexdump,;;esac;case $(printf ABC|head -c 2 2>/dev/null) in AB) printf head,;;esac;for t in cksum sha256sum md5sum;do set -- $(printf A|$t 2>/dev/null);printf %s=%s, $t $1;done;printf \\037;{}"#,
-                        "\r"
+                        r#"printf \\036U%s: {tag};case $(printf A|base64 2>/dev/null)$(printf QUJD|base64 -d 2>/dev/null) in QQ==ABC) printf base64,;;esac;case $(printf A|od -An -v -tx1 2>/dev/null) in *41*) printf od,;;esac;case $(printf A|hexdump -v -e 1/1\ \"%02x\" 2>/dev/null) in 41) printf hexdump,;;esac;case $(printf ABC|head -c 2 2>/dev/null) in AB) printf head,;;esac;for t in cksum sha256sum md5sum;do set -- $(printf A|$t 2>/dev/null);printf %s=%s, $t $1;done;printf \\037;"#,
                     )
                 },
                 |tag, f| {
@@ -1507,51 +1359,13 @@ impl Proto {
                 break;
             }
         }
-        let has = |t: &str| tools.iter().any(|x| x == t);
-        if !has("printf")
-            || !(has("cat") || has("dd"))
-            || !["rm", "mkdir", "mv", "sh"].iter().all(|t| has(t))
-        {
-            return Err(Fail::Soft(E_NO_TOOLS.into()));
-        }
-        let down = if has("base64") && has("dd") {
-            Down::Base64
-        } else if has("od") {
-            Down::Od
-        } else if has("hexdump") {
-            Down::Hexdump
-        } else if has("base64") {
-            Down::Base64
-        } else {
-            return Err(Fail::Soft(E_NO_CODEC.into()));
-        };
-        let caps = Caps {
-            up: if has("base64") {
-                Up::Base64
-            } else {
-                Up::Printf
-            },
-            down,
-            tool: if has("cksum") {
-                Some(DigestTool::Cksum)
-            } else if has("sha256sum") {
-                Some(DigestTool::Sha256)
-            } else if has("md5sum") {
-                Some(DigestTool::Md5)
-            } else {
-                None
-            },
-            dd: has("dd"),
-            cat: has("cat"),
-            head: has("head"),
-            wc: has("wc"),
-        };
-        if self.trace {
-            eprintln!("serial caps: {caps:?}");
-        }
-        // Staging directory discovery. The owner marker (`o`: shell PID) is
-        // written together with the directory, so another session's cleanup
-        // can tell it is alive.
+        Ok(tools)
+    }
+
+    /// Finds or creates the staging directory and sets `$_spd` to it. The
+    /// owner marker (`o`: shell PID) is written together with the
+    /// directory, so another session's cleanup can tell it is alive.
+    fn make_staging(&mut self) -> Result<String, Fail> {
         let sid = self.sid.clone();
         let mut base = String::new();
         for _ in 0..3 {
@@ -1559,8 +1373,7 @@ impl Proto {
                 120,
                 |tag| {
                     format!(
-                        r"w=;for d in {CANDIDATES};do if [ -d $d ]&&[ -w $d ]&&{{ [ -d $d/{STAGING_PREFIX}{sid} ]||(umask 077;mkdir $d/{STAGING_PREFIX}{sid}&&echo $$ >$d/{STAGING_PREFIX}{sid}/o) 2>/dev/null;}};then w=$d;break;fi;done;printf \\036W%s:%s\\037 {tag} $w;{}",
-                        "\r"
+                        r"w=;for d in {CANDIDATES};do if [ -d $d ]&&[ -w $d ]&&{{ [ -d $d/{STAGING_PREFIX}{sid} ]||(umask 077;mkdir $d/{STAGING_PREFIX}{sid}&&echo $$ >$d/{STAGING_PREFIX}{sid}/o) 2>/dev/null;}};then w=$d;break;fi;done;printf \\036W%s:%s\\037 {tag} $w;",
                     )
                 },
                 |tag, f| {
@@ -1592,8 +1405,7 @@ impl Proto {
             dir.len() + 40,
             |tag| {
                 format!(
-                    r"_spd={dir};[ -d $_spd ]&&[ -w $_spd ]&&printf \\036V%s:%s\\037 {tag} $_spd;{}",
-                    "\r"
+                    r"_spd={dir};[ -d $_spd ]&&[ -w $_spd ]&&printf \\036V%s:%s\\037 {tag} $_spd;",
                 )
             },
             |tag, f| {
@@ -1606,118 +1418,41 @@ impl Proto {
                 }
             },
         )?;
-        self.ready = Some(Ready {
-            caps,
-            dir: dir.clone(),
-            stty: None,
-            has_stty: has("stty"),
-            prev: None,
-        });
-        // Save tty settings (verified like any other reply).
-        let mut saved = None;
-        if has("stty") {
-            let dig = caps
-                .tool
-                .map(|t| format!("set -- $({}<${{_spd}}/y);", t.name()))
-                .unwrap_or_else(|| "set -- -;".into());
-            saved = self.confirmed(
-                700,
-                |tag| {
-                    format!(
-                        r"stty -g >${{_spd:?}}/y 2>/dev/null;{dig}v=;read v<${{_spd}}/y;printf \\036G%s:%s:%s\\037 {tag} $1 $v;{}",
-                        "\r"
-                    )
-                },
-                |tag, f| {
-                    if f.kind != b'G' || f.tag != tag {
-                        return None;
-                    }
-                    let digest = f.fields.first()?;
-                    let value = f.fields[1..].join(":");
-                    let ok = !value.is_empty()
-                        && value.len() <= 600
-                        && value
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b":=,._-".contains(&b));
-                    let verified = match caps.tool {
-                        Some(t) => *digest == t.digest(format!("{value}\n").as_bytes()),
-                        None => digest == "-",
-                    };
-                    if ok && verified {
-                        Some(Ok(Some(value)))
-                    } else {
-                        Some(Err(()))
-                    }
-                },
-            )?;
-        }
-        if let Some(r) = self.ready.as_mut() {
-            r.stty = saved;
-        }
-        let stty = if has("stty") {
-            "stty -echo -ixon 2>/dev/null\nfor a in eof quit susp dsusp discard lnext; do stty $a undef 2>/dev/null; done\n"
-        } else {
-            ""
-        };
-        // Owner marker (shell PID and boot id), then cleanup of staging
-        // directories that are provably dead: from another boot, from an
-        // earlier session of this very shell, or whose owner shell no longer
-        // exists. Only what this tool provably created is ever removed: the
-        // exact generated name (prefix and eight lowercase letters, not a
-        // symlink), an owner marker, and nothing in it but regular files
-        // with the names staging uses. Anything else stays, however old
-        // (a user's `$HOME/.shell-projection-serial-notes`, say). The
-        // current directory is never touched.
-        let setup = move |tag: &str| {
-            format!(
-                r#"{stty}b=;read b 2>/dev/null </proc/sys/kernel/random/boot_id
-echo $$ ${{b:--}} >$_spd/o
-for d in {CANDIDATES}; do for f in $d/{STAGING_PREFIX}*; do
-case $f in *-{sid}) continue;; esac
-n=${{f##*/}}; n=${{n#{STAGING_PREFIX}}}
-case $n in ????????) ;; *) continue;; esac
-case $n in *[!abcdefghijklmnopqrstuvwxyz]*) continue;; esac
-[ -d "$f" ] && [ ! -L "$f" ] || continue
-p=; q=; read p q 2>/dev/null <"$f/o"
-case $p in ''|*[!0-9]*) continue;; esac
-k=1
-for e in "$f"/* "$f"/.[!.]* "$f"/..?*; do
-[ -e "$e" ] || [ -L "$e" ] || continue
-[ -f "$e" ] && [ ! -L "$e" ] || k=
-n=${{e##*/}}
-case $n in
-o|y|h|h.n|q|g|t|p) ;;
-g.*) case ${{n#g.}} in ''|*[!0-9]*) k=;; esac;;
-*) case ${{n%%.*}} in ''|*[!0-9]*) k=;; esac
-case ${{n#*.}} in [sioerbtpq]) ;; [si].*) case ${{n#*.?.}} in ''|*[!0-9]*) k=;; esac;; *) k=;; esac;;
-esac
-done
-[ -n "$k" ] || continue
-z=
-if [ "$p" = "$$" ]; then z=1
-elif [ -n "$b" ] && [ -n "$q" ] && [ "$q" != - ] && [ "$q" != "$b" ]; then z=1
-elif [ -d /proc/self ]; then [ -d /proc/$p ] || z=1
-else kill -0 $p 2>/dev/null || z=1
-fi
-[ -n "$z" ] && rm -rf "$f"
-done; done 2>/dev/null
-printf '\036K%s\037' {tag}
-"#
-            )
-        };
-        if let Err(e) = self.guarded_simple(b'K', setup) {
-            if !matches!(e, Fail::Console(_) | Fail::Link(_)) {
-                self.restore();
-            }
-            return Err(e);
-        }
-        self.drain(Duration::from_millis(50))?;
-        // With echo now off, does the shell still answer `PING` (with its
-        // prompt)? If not, requests cannot ping it (see `send`).
-        self.learn_prompt()?;
-        self.drain(Duration::from_millis(50))?;
-        self.seen.clear();
-        Ok(())
+        Ok(dir)
+    }
+
+    /// Saves the tty settings (`stty -g`), verified like any other reply.
+    fn save_tty(&mut self, caps: &Caps) -> Result<String, Fail> {
+        let dig = caps.digest_of("${_spd}/y");
+        self.confirmed(
+            700,
+            |tag| {
+                format!(
+                    r"stty -g >${{_spd:?}}/y 2>/dev/null;{dig}v=;read v<${{_spd}}/y;printf \\036G%s:%s:%s\\037 {tag} $1 $v;",
+                )
+            },
+            |tag, f| {
+                if f.kind != b'G' || f.tag != tag {
+                    return None;
+                }
+                let digest = f.fields.first()?;
+                let value = f.fields[1..].join(":");
+                let ok = !value.is_empty()
+                    && value.len() <= 600
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":=,._-".contains(&b));
+                let verified = match caps.tool {
+                    Some(t) => *digest == t.digest(format!("{value}\n").as_bytes()),
+                    None => digest == "-",
+                };
+                if ok && verified {
+                    Some(Ok(value))
+                } else {
+                    Some(Err(()))
+                }
+            },
+        )
     }
 
     /// Best effort: remove the staging directory and restore tty settings.
@@ -1725,10 +1460,10 @@ printf '\036K%s\037' {tag}
         let Some(ready) = self.ready.as_ref() else {
             return;
         };
-        let stty = match (&ready.stty, ready.has_stty) {
-            (Some(s), _) => format!("stty {s} 2>/dev/null\n"),
-            (None, true) => "stty sane 2>/dev/null\n".to_string(),
-            (None, false) => String::new(),
+        let stty = match &ready.tty {
+            Tty::Saved(s) => format!("stty {s} 2>/dev/null\n"),
+            Tty::Sane => "stty sane 2>/dev/null\n".to_string(),
+            Tty::NoStty => String::new(),
         };
         let inner = move |tag: &str| {
             format!("rm -rf ${{_spd:?}}\n{stty}printf '\\036Z%s\\037' {tag}\nunset _spd\n")
@@ -1745,6 +1480,14 @@ printf '\036K%s\037' {tag}
     /// report if the staging area is the problem.
     fn check_staging(&mut self) -> Result<Option<Fail>, Fail> {
         self.staging_failure(false)
+    }
+
+    /// `check_staging`, with the error to report when the staging area is
+    /// not the problem.
+    fn staging_or(&mut self, otherwise: &str) -> Result<Fail, Fail> {
+        Ok(self
+            .check_staging()?
+            .unwrap_or_else(|| Fail::Soft(otherwise.into())))
     }
 
     /// The command ran, but a copy of its output failed (status `c`,
@@ -1764,8 +1507,7 @@ printf '\036K%s\037' {tag}
         let size = if caps.wc { "n=$(wc -c<$t);" } else { "" };
         let line = |tag: &str| {
             format!(
-                r"t=${{_spd:?}}/t;rm -f $t;r=0;n=-;{{ i=0;while [ $i -lt 64 ];do printf 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef||r=1;i=$((i+1));done;}}>$t 2>/dev/null||r=1;{size}rm -f $t;printf \\036X%s:%s:%s:\\n {tag} $r ${{n:-0}};df -k $_spd 2>/dev/null;printf \\037;{}",
-                "\r"
+                r"t=${{_spd:?}}/t;rm -f $t;r=0;n=-;{{ i=0;while [ $i -lt 64 ];do printf 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef||r=1;i=$((i+1));done;}}>$t 2>/dev/null||r=1;{size}rm -f $t;printf \\036X%s:%s:%s:\\n {tag} $r ${{n:-0}};df -k $_spd 2>/dev/null;printf \\037;",
             )
         };
         // The reply is not checksummed: only two failed probes in a row
@@ -1803,8 +1545,7 @@ printf '\036K%s\037' {tag}
             40,
             |tag| {
                 format!(
-                    r"for f in ${{_spd:?}}/*;do case ${{f##*/}} in h|o|y|q) ;; *) rm -f $f;; esac;done;printf \\036C%s\\037 {tag};{}",
-                    "\r"
+                    r"for f in ${{_spd:?}}/*;do case ${{f##*/}} in h|o|y|q) ;; *) rm -f $f;; esac;done;printf \\036C%s\\037 {tag};",
                 )
             },
             |tag, f| (f.kind == b'C' && f.tag == tag).then_some(Ok(())),
@@ -1839,18 +1580,16 @@ printf '\036K%s\037' {tag}
                 ),
             };
             let header = format!("f=${{_spd:?}}/{name};{writer};{ack}\r");
-            let budget = (FRAME.saturating_sub(header.len() + 4)) * self.up_scale / 8;
+            let budget = FRAME.saturating_sub(header.len() + HEREDOC_END.len()) * self.up_scale / 8;
             let (size, body) = caps.body(rest, budget.max(64));
             let part = &rest[..size];
-            let text = format!("{header}{body}:\r:\r");
-            self.send(&text)?;
+            let text = format!("{header}{body}{HEREDOC_END}");
             let expect = if caps.tool.is_some() {
                 80
             } else {
                 size * 3 + 80
             };
-            let deadline = Instant::now() + self.reply_timeout(text.len(), expect);
-            let result = self.wait_frame(deadline, true, |f| {
+            let result = self.exchange(&text, expect, Duration::ZERO, |f| {
                 if f.kind != b'A' || f.tag != tag {
                     return None;
                 }
@@ -1871,7 +1610,7 @@ printf '\036K%s\037' {tag}
                     Ack::Bad
                 })
             })?;
-            let more = match result {
+            match result {
                 Wait::Got(Ack::Ok) => {
                     self.up_scale = (self.up_scale + 1).min(8);
                     return Ok(size);
@@ -1881,21 +1620,18 @@ printf '\036K%s\037' {tag}
                     if let Some(fail) = self.check_staging()? {
                         return Err(fail);
                     }
-                    tries.damaged()
+                    if !tries.damaged() {
+                        return Err(self.exhausted());
+                    }
                 }
                 Wait::Got(Ack::Bad) | Wait::Broken => {
-                    self.retries += 1;
                     self.up_scale = (self.up_scale / 2).max(1);
-                    tries.damaged()
+                    self.missed(&mut tries, false)?;
                 }
                 Wait::Timeout => {
                     self.up_scale = (self.up_scale / 2).max(1);
-                    self.recover()?;
-                    tries.timeout()
+                    self.missed(&mut tries, true)?;
                 }
-            };
-            if !more {
-                return Err(self.exhausted());
             }
         }
     }
@@ -1912,18 +1648,14 @@ printf '\036K%s\037' {tag}
             }
             let append = caps.append("$x.$i", "$x");
             let whole = caps.tool.map(|t| t.digest(data));
-            let report = match caps.tool {
-                Some(t) => format!(r"set -- $({}<$x);", t.name()),
-                None => "set -- -;".into(),
-            };
+            let report = caps.digest_of("$x");
             // Assembly runs one `cat` per part: allow for it.
             let (written, ok) = self.request_slow(
                 64,
                 Duration::from_millis(10) * parts as u32,
                 |tag| {
                     format!(
-                        r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;{}",
-                        "\r"
+                        r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;",
                     )
                 },
                 |tag, f| {
@@ -1965,10 +1697,7 @@ printf '\036K%s\037' {tag}
         let tag = self.tag();
         let digest_ok = caps.tool.is_some() && caps.dd;
         let line = if caps.dd {
-            let report = match caps.tool {
-                Some(t) => format!("set -- $({}<$x/p);", t.name()),
-                None => "set -- -;".into(),
-            };
+            let report = caps.digest_of("$x/p");
             format!(
                 r"o={offset};n={count};x=${{_spd:?}};rm -f $x/p;dd if=$x/{name} bs={BLOCK} skip=$o count=$n 2>/dev/null >$x/p&&{report}printf \\036D%s:%s:%s: {tag} $o $1;{};printf \\037;{}",
                 caps.enc("$x/p"),
@@ -1994,11 +1723,9 @@ printf '\036K%s\037' {tag}
                 "\r"
             )
         };
-        self.send(&line)?;
         let expect = count * BLOCK * 4 + 100;
-        let deadline = Instant::now() + self.reply_timeout(line.len(), expect);
         let off = offset.to_string();
-        let got = self.wait_frame(deadline, true, |f| {
+        let got = self.exchange(&line, expect, Duration::ZERO, |f| {
             if f.kind != b'D' || f.tag != tag {
                 return None;
             }
@@ -2032,12 +1759,32 @@ printf '\036K%s\037' {tag}
     }
 
     fn block_count(&self) -> usize {
-        let caps = self.caps();
-        if !caps.dd && caps.down == Down::Base64 {
+        if self.caps().whole_files() {
             1 << 18
         } else {
             self.pull_blocks
         }
+    }
+
+    /// Grows the download block count after a good read, shrinks it after a
+    /// bad one.
+    fn adapt_blocks(&mut self, good: bool) {
+        self.pull_blocks = if good {
+            (self.pull_blocks * 2).min(self.max_pull_blocks)
+        } else {
+            (self.pull_blocks / 2).max(1)
+        };
+    }
+
+    /// Counts a block read that brought nothing usable; fails after too
+    /// many in a row.
+    fn fetch_failed(&mut self, failures: &mut usize) -> Result<(), Fail> {
+        self.adapt_blocks(false);
+        *failures += 1;
+        if *failures > TRIES * 2 {
+            return Err(self.exhausted());
+        }
+        Ok(())
     }
 
     /// Reads a staging file of unknown or known length, verified per block
@@ -2071,21 +1818,15 @@ printf '\036K%s\037' {tag}
                     let short = data.len() < count.saturating_mul(BLOCK);
                     out.extend_from_slice(&data);
                     failures = 0;
-                    self.pull_blocks = (self.pull_blocks * 2).min(self.max_pull_blocks);
+                    self.adapt_blocks(true);
                     if out.len() > max {
                         return Err(Fail::Soft(E_OUTPUT.into()));
                     }
-                    if short || (!self.caps().dd && self.caps().down == Down::Base64) {
+                    if short || self.caps().whole_files() {
                         return Ok(out);
                     }
                 }
-                None => {
-                    self.pull_blocks = (self.pull_blocks / 2).max(1);
-                    failures += 1;
-                    if failures > TRIES * 2 {
-                        return Err(self.exhausted());
-                    }
-                }
+                None => self.fetch_failed(&mut failures)?,
             }
         }
     }
@@ -2101,7 +1842,7 @@ printf '\036K%s\037' {tag}
         // Whole-file reads (base64 without dd) see any extra bytes directly;
         // block reads end with a read just past the expected end, which must
         // come back empty (a longer file is not a match).
-        let whole = !self.caps().dd && self.caps().down == Down::Base64;
+        let whole = self.caps().whole_files();
         let blocks = expected.len().div_ceil(BLOCK);
         let eof_probe = !whole && expected.len().is_multiple_of(BLOCK);
         let last = if eof_probe { blocks + 1 } else { blocks.max(1) };
@@ -2120,7 +1861,7 @@ printf '\036K%s\037' {tag}
                     mismatches = 0;
                     failures = 0;
                     wrong = None;
-                    self.pull_blocks = (self.pull_blocks * 2).min(self.max_pull_blocks);
+                    self.adapt_blocks(true);
                     if whole {
                         return Ok(true);
                     }
@@ -2128,7 +1869,7 @@ printf '\036K%s\037' {tag}
                 Some((data, _)) => {
                     mismatches += 1;
                     self.retries += 1;
-                    self.pull_blocks = (self.pull_blocks / 2).max(1);
+                    self.adapt_blocks(false);
                     // Blocks shrink after a mismatch, so compare the overlap.
                     let repeated = wrong
                         .as_ref()
@@ -2138,13 +1879,7 @@ printf '\036K%s\037' {tag}
                     }
                     wrong = Some(data);
                 }
-                None => {
-                    self.pull_blocks = (self.pull_blocks / 2).max(1);
-                    failures += 1;
-                    if failures > TRIES * 2 {
-                        return Err(self.exhausted());
-                    }
-                }
+                None => self.fetch_failed(&mut failures)?,
             }
         }
         Ok(true)
@@ -2166,10 +1901,10 @@ printf '\036K%s\037' {tag}
                 t.digest(text.as_bytes())
             );
             let header = format!("{};{check}\r", caps.writer("${_spd:?}/g"));
-            let budget = FRAME.saturating_sub(header.len() + 4);
+            let budget = FRAME.saturating_sub(header.len() + HEREDOC_END.len());
             let (size, body) = caps.body(text.as_bytes(), budget);
             if size == text.len() {
-                let frame = format!("{header}{body}:\r:\r");
+                let frame = format!("{header}{body}{HEREDOC_END}");
                 self.send(&frame)?;
                 return Ok((tag, frame.len()));
             }
@@ -2199,7 +1934,8 @@ printf '\036K%s\037' {tag}
         for _ in 0..tries {
             let (tag, sent) = self.send_guarded(&inner)?;
             let deadline = Instant::now() + self.reply_timeout(sent, 32);
-            match self.wait(deadline, |f| {
+            // Not `early`: a guarded command is not idempotent.
+            match self.wait_frame(deadline, false, |f| {
                 if f.tag != tag {
                     None
                 } else if f.kind == kind {
@@ -2210,14 +1946,14 @@ printf '\036K%s\037' {tag}
                     None
                 }
             })? {
-                Some(None) => return Ok(()),
-                Some(Some(write_failed)) => {
+                Wait::Got(None) => return Ok(()),
+                Wait::Got(Some(write_failed)) => {
                     self.retries += 1;
                     if write_failed && let Some(fail) = self.check_staging()? {
                         return Err(fail);
                     }
                 }
-                None => self.recover()?,
+                Wait::Timeout | Wait::Broken => self.recover()?,
             }
         }
         Err(self.exhausted())
@@ -2230,9 +1966,16 @@ printf '\036K%s\037' {tag}
         let caps = self.caps();
         self.confirmed(
             140,
-            |tag| format!("{}\r", status_line(&caps, tag, xid)),
+            |tag| status_line(&caps, tag, xid),
             |_, f| parse_status(&sid, &caps, xid, f),
         )
+    }
+
+    /// Types a status query for run `xid` without waiting for the answer.
+    fn send_query(&mut self, caps: &Caps, xid: u64, may_ping: bool) -> Result<(), Fail> {
+        let tag = self.tag();
+        let line = format!("{}\r", status_line(caps, &tag, xid));
+        self.send_as(&line, may_ping)
     }
 
     /// Makes sure a late copy of run `xid` can never start it.
@@ -2270,16 +2013,30 @@ printf '\036K%s\037' {tag}
     /// a resync, ask the target what happened instead of guessing.
     fn settle(&mut self, xid: u64) -> Result<Status, Fail> {
         self.recover()?;
-        match self.query(xid) {
-            Ok(RunState::Done(status)) => Ok(status),
-            Ok(RunState::None) => Err(Fail::Soft(E_NOT_RUN.into())),
-            Ok(RunState::Started) => Err(Fail::Soft(E_NO_STATUS.into())),
-            Ok(RunState::NoSpace) => Err(self
-                .check_staging()?
-                .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into()))),
-            Ok(RunState::CopyFailed) => Err(self.copy_failed()?),
-            Err(Fail::Soft(_)) => Err(Fail::Soft(E_RETRY_UNKNOWN.into())),
-            Err(fail) => Err(fail),
+        let state = self.ask(xid)?;
+        self.outcome(state, E_NO_STATUS)
+    }
+
+    /// `query` once the run request may have reached the target: if that
+    /// runs out of retries, the command's result is unknown.
+    fn ask(&mut self, xid: u64) -> Result<RunState, Fail> {
+        self.query(xid).map_err(|fail| match fail {
+            Fail::Soft(_) => Fail::Soft(E_RETRY_UNKNOWN.into()),
+            other => other,
+        })
+    }
+
+    /// What run state `state` means for the caller: the status of a finished
+    /// run, or the error to report. `started` is the error for a run that
+    /// started but left no status. A run that never started (`None`) is
+    /// reported as not run; callers that may still retry it check first.
+    fn outcome(&mut self, state: RunState, started: &str) -> Result<Status, Fail> {
+        match state {
+            RunState::Done(status) => Ok(status),
+            RunState::Started => Err(Fail::Soft(started.into())),
+            RunState::None => Err(Fail::Soft(E_NOT_RUN.into())),
+            RunState::NoSpace => Err(self.staging_or(E_NOT_RUN)?),
+            RunState::CopyFailed => Err(self.copy_failed()?),
         }
     }
 
@@ -2303,7 +2060,7 @@ printf '\036K%s\037' {tag}
         let mut attempts = 0;
         // Phase 1: stage and run. Until a run frame was sent, every failure
         // means "not run"; afterwards the target is asked (`settle`).
-        let mut status = 'run: loop {
+        let status = 'run: loop {
             if !uploaded {
                 if !embed_script {
                     self.upload(&format!("{xid}.s"), script)?;
@@ -2354,9 +2111,7 @@ printf '\036K%s\037' {tag}
                 }
                 if now >= next_query {
                     if queued < 3 && self.may_query()? {
-                        let q = self.tag();
-                        let line = format!("{}\r", status_line(&caps, &q, xid));
-                        self.send_as(&line, false)?;
+                        self.send_query(&caps, xid, false)?;
                         queued += 1;
                     }
                     next_query = now + backoff;
@@ -2373,66 +2128,59 @@ printf '\036K%s\037' {tag}
                     }
                     continue;
                 };
-                if f.tag == tag && f.kind == b'N' {
-                    self.retries += 1;
-                    if f.fields.first().is_some_and(|w| w == "1")
-                        && let Some(fail) = self.check_staging()?
-                    {
-                        return Err(fail);
+                if f.tag == tag {
+                    match f.kind {
+                        b'N' => {
+                            self.retries += 1;
+                            if f.fields.first().is_some_and(|w| w == "1")
+                                && let Some(fail) = self.check_staging()?
+                            {
+                                return Err(fail);
+                            }
+                            continue 'run;
+                        }
+                        b'E' => {
+                            // Staged files failed verification on the target:
+                            // nothing ran.
+                            self.retries += 1;
+                            uploads_left -= 1;
+                            if uploads_left < 0 {
+                                return Err(self.exhausted());
+                            }
+                            if !(embed_script && (input.is_empty() || embed_input)) {
+                                uploaded = false;
+                            }
+                            continue 'run;
+                        }
+                        // The run id could not be recorded: nothing ran.
+                        b'Z' => return Err(self.staging_or(E_ID_WRITE)?),
+                        b'B' => {
+                            started = true;
+                            next_query = Instant::now() + backoff;
+                            continue;
+                        }
+                        _ => {}
                     }
-                    continue 'run;
-                }
-                if f.tag == tag && f.kind == b'E' {
-                    // Staged files failed verification on the target: nothing ran.
-                    self.retries += 1;
-                    uploads_left -= 1;
-                    if uploads_left < 0 {
-                        return Err(self.exhausted());
-                    }
-                    if !(embed_script && (input.is_empty() || embed_input)) {
-                        uploaded = false;
-                    }
-                    continue 'run;
-                }
-                if f.tag == tag && f.kind == b'Z' {
-                    // The run id could not be recorded: nothing ran.
-                    return Err(self
-                        .check_staging()?
-                        .unwrap_or_else(|| Fail::Soft(E_ID_WRITE.into())));
-                }
-                if f.tag == tag && f.kind == b'B' {
-                    started = true;
-                    next_query = Instant::now() + backoff;
-                    continue;
                 }
                 match parse_status(&self.sid, &caps, xid, &f) {
                     Some(Ok(state)) => {
                         // Without a checksum tool, act only on a status seen twice.
                         if caps.tool.is_none() && seen.as_ref() != Some(&state) {
                             seen = Some(state);
-                            let q = self.tag();
-                            let line = format!("{}\r", status_line(&caps, &q, xid));
-                            self.send(&line)?;
+                            self.send_query(&caps, xid, true)?;
                             continue;
                         }
                         match state {
-                            RunState::Done(status) => break 'run status,
-                            RunState::Started => return Err(Fail::Soft(E_NO_STATUS.into())),
-                            RunState::NoSpace => {
-                                return Err(self
-                                    .check_staging()?
-                                    .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into())));
-                            }
-                            RunState::CopyFailed => return Err(self.copy_failed()?),
-                            RunState::None => {
-                                if started {
-                                    // The run's files vanished: is it still our shell?
-                                    self.recover()?;
-                                    return Err(Fail::Soft(E_RETRY_UNKNOWN.into()));
-                                }
+                            RunState::None if !started => {
                                 self.retries += 1;
                                 continue 'run;
                             }
+                            RunState::None => {
+                                // The run's files vanished: is it still our shell?
+                                self.recover()?;
+                                return Err(Fail::Soft(E_RETRY_UNKNOWN.into()));
+                            }
+                            state => break 'run self.outcome(state, E_NO_STATUS)?,
                         }
                     }
                     Some(Err(())) => {
@@ -2453,26 +2201,27 @@ printf '\036K%s\037' {tag}
                 Err(Fail::Fatal(_)) => return Err(Fail::Fatal(E_UNKNOWN.into())),
                 Err(fail) => return Err(fail),
             }
-            match self.query(xid) {
-                Ok(RunState::Done(status)) => break 'run status,
-                Ok(RunState::Started) => return Err(Fail::Soft(E_TIMEOUT.into())),
-                Ok(RunState::NoSpace) => {
-                    return Err(self
-                        .check_staging()?
-                        .unwrap_or_else(|| Fail::Soft(E_NOT_RUN.into())));
-                }
-                Ok(RunState::CopyFailed) => return Err(self.copy_failed()?),
-                Ok(RunState::None) if attempts < RUN_ATTEMPTS => {
+            match self.ask(xid)? {
+                RunState::None if attempts < RUN_ATTEMPTS => {
                     self.retries += 1;
                     continue 'run;
                 }
-                Ok(RunState::None) => return Err(Fail::Soft(E_NOT_RUN.into())),
-                Err(Fail::Soft(_)) => return Err(Fail::Soft(E_RETRY_UNKNOWN.into())),
-                Err(fail) => return Err(fail),
+                state => break 'run self.outcome(state, E_TIMEOUT)?,
             }
         };
-        // Phase 2: the command ran. Pull stdout and stderr; any soft failure
-        // from here on must say that it ran.
+        self.collect(&caps, xid, status, max_bytes)
+    }
+
+    /// Phase 2 of `exec_staged`: run `xid` finished with `status`. Pulls
+    /// stdout and stderr; any soft failure from here on must say that the
+    /// command ran.
+    fn collect(
+        &mut self,
+        caps: &Caps,
+        xid: u64,
+        mut status: Status,
+        max_bytes: usize,
+    ) -> Result<CommandOutput, Fail> {
         let ran = |fail: Fail| match fail {
             Fail::Soft(m) if m == E_RETRY => Fail::Soft(E_OUTPUT_LOST.into()),
             other => other,
@@ -2560,44 +2309,6 @@ mod tests {
     }
 
     #[test]
-    fn md5_rfc1321_vectors() {
-        for (input, hex) in [
-            ("", "d41d8cd98f00b204e9800998ecf8427e"),
-            ("a", "0cc175b9c0f1b6a831c399e269772661"),
-            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
-            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
-            (
-                "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
-                "57edf4a22be3c955ac49da2e2107b67a",
-            ),
-        ] {
-            assert_eq!(DigestTool::Md5.digest(input.as_bytes()), hex);
-        }
-    }
-
-    /// POSIX cksum against the system's `cksum` (POSIX on macOS and GNU),
-    /// across lengths whose octet count encodes in 0, 1, 2 and 3 bytes.
-    #[test]
-    fn posix_cksum_matches_system_cksum() {
-        // Empty input: CRC of nothing, complemented.
-        assert_eq!(posix_cksum(b""), 4_294_967_295);
-        for len in [1usize, 9, 255, 256, 4096, 70_000] {
-            let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-            let mut child = std::process::Command::new("cksum")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            std::io::Write::write_all(child.stdin.as_mut().unwrap(), &data).unwrap();
-            drop(child.stdin.take());
-            let out = child.wait_with_output().unwrap();
-            let text = String::from_utf8(out.stdout).unwrap();
-            let expected: u32 = text.split_whitespace().next().unwrap().parse().unwrap();
-            assert_eq!(posix_cksum(&data), expected, "length {len}");
-        }
-    }
-
-    #[test]
     fn df_parsing() {
         let mac = "Filesystem   1024-blocks Used Available Capacity iused      ifree %iused  Mounted on\n/dev/disk7s1        3032  140      2892     5%       2 4294967277    0%   /tmp/x\n";
         assert_eq!(df_available(mac), Some(2892));
@@ -2680,16 +2391,5 @@ mod tests {
         assert!(!early_kernel_lines(
             "[ -d $d ]&&[ 1.5 = 2 ]&&[    1.23] [ 12.123456]"
         ));
-    }
-
-    #[test]
-    fn frames_count_damage() {
-        let mut broken = 0;
-        let mut rx = b"noise\x1fmore\x1eSa1:x\x1f".to_vec();
-        assert_eq!(take_frame(&mut rx, &mut broken).unwrap(), b"Sa1:x");
-        assert_eq!(broken, 1);
-        let mut rx = b"\x1eSa1:x\x1eSa2:y\x1f".to_vec();
-        assert_eq!(take_frame(&mut rx, &mut broken).unwrap(), b"Sa2:y");
-        assert_eq!(broken, 2);
     }
 }
