@@ -29,6 +29,9 @@ class FakeElement {
       toggle: (name, force) => { const on = force === undefined ? !self.classes().includes(name) : force; if (on) self.classList.add(name); else self.classList.remove(name); return on; },
     };
   }
+  // A real <textarea> normalizes CR LF and lone CR to LF whenever its value is set.
+  get value() { return this.fieldValue; }
+  set value(text) { this.fieldValue = this.tagName === 'TEXTAREA' ? String(text).replace(/\r\n?/g, '\n') : text; }
   classes() { return this.className.split(/\s+/).filter(Boolean); }
   get textContent() { return this.ownText + this.children.map(child => child.textContent).join(''); }
   set textContent(text) { this.children = []; this.ownText = String(text); }
@@ -524,6 +527,62 @@ const tests = {
       assert.equal(chooser.length, 0, `${label} opened an option dialog while offline`);
       assert.equal(h.picks.length, 0, `${label} opened a picker while offline`);
     }
+  },
+  // A real textarea turns CRLF into LF (the double above does too): a CRLF file must not look
+  // modified when untouched, and saving must not change the endings of the lines the user left alone.
+  async 'a CRLF file is clean when untouched and keeps CRLF when saved'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/crlf.txt', 'a\r\nb\r\n');
+    assert.equal(r.editorText.value, 'a\nb\n');
+    assert.ok(!r.dirty(), 'an untouched CRLF file is dirty');
+    assert.ok(r.save.disabled, 'Save is enabled for an untouched CRLF file');
+    assert.ok(!r.tabs.textContent.includes('•'), 'the tab is marked modified');
+    h.type('a\nB\nc\n');
+    assert.ok(r.dirty() && !r.save.disabled);
+    r.save.click();
+    const write = await h.request('files.write', 'Save');
+    assert.equal(write.input.content, 'a\r\nB\r\nc\r\n', 'Save changed the line endings');
+    write.resolve({ path: '/crlf.txt', content: 'a\r\nB\r\nc\r\n', version: 'v2' });
+    for (let i = 0; i < 20; i++) await tick();
+    assert.ok(!r.dirty(), 'dirty after a save');
+    h.type('x\n'); r.save.click();
+    assert.equal((await h.request('files.write', 'second Save')).input.content, 'x\r\n', 'the style is lost after the first save');
+  },
+  async 'Reload of a CRLF file is clean'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/crlf.txt', 'a\r\nb\r\n');
+    const reloading = r.reloadEditorFile();
+    (await h.request('files.read', 'reload')).resolve({ path: '/crlf.txt', content: 'a\r\nb\r\n', version: 'v1' });
+    await reloading;
+    assert.ok(!r.dirty(), 'dirty after Reload');
+  },
+  // Mixed endings cannot be kept per line through a textarea: the file is saved with LF throughout,
+  // and the user is told when it is read.
+  async 'a file with mixed line endings is clean when untouched, saved with LF, and announced'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/mixed.txt', 'a\r\nb\nc\r\n');
+    assert.ok(!r.dirty(), 'an untouched mixed file is dirty');
+    assert.ok(/LF/.test(r.tools.get('editor').status.textContent) && /CRLF/.test(r.tools.get('editor').status.textContent), 'the user is not told about the mixed endings');
+    h.type('a\nb\nC\n'); r.save.click();
+    assert.equal((await h.request('files.write', 'Save')).input.content, 'a\nb\nC\n');
+  },
+  async 'an LF file is saved unchanged'() {
+    const h = setup(), r = h.runtime;
+    await h.open('/lf.txt', 'a\nb\n');
+    h.type('a\nB\n'); r.save.click();
+    assert.equal((await h.request('files.write', 'Save')).input.content, 'a\nB\n');
+  },
+  // The history/editor comparison drops no final empty line: a trailing-newline difference is a difference.
+  async 'the history line diff shows a missing final newline'() {
+    const h = setup(), diff = h.context.historyLineDiff, labels = ['a', 'b'];
+    assert.notEqual(diff('abc', 'abc\n', labels), '', 'abc and abc+newline reported identical');
+    assert.notEqual(diff('abc\n', 'abc', labels), '');
+    assert.ok(diff('abc', 'abc\n', labels).includes('No newline at end of file') || diff('abc', 'abc\n', labels).includes('檔案結尾沒有換行'));
+    assert.equal(diff('abc\n', 'abc\n', labels), '');
+    assert.equal(diff('abc', 'abc', labels), '');
+    assert.equal(diff('', '', labels), '');
+    assert.notEqual(diff('a\nb', 'a\nb\n\n', labels), '');
+    assert.notEqual(diff('a\n', 'a\n\n', labels), '', 'an added empty line is a difference');
   },
   // Closing the editor window with unsaved text asks first; only an accepted discard resets the text,
   // and a dirty background tab with no current file (the current document was closed) must not throw.

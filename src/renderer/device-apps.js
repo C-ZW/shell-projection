@@ -206,10 +206,10 @@ class DeviceApp {
   buildEditorBase(body) {
     const bar = element('div', undefined, 'app-toolbar');
     this.save = button(t("儲存","Save"), () => this.task('editor', async (rpc, generation) => {
-      if (!this.file) return; const content = this.editorText.value;
-      const saved = await rpc('save', { path: this.file.path, version: this.file.version, content });
+      if (!this.file) return; const was = this.file; // device-files.js: the editor holds LF text; was.eol says how the file is written
+      const saved = editorFile(await rpc('save', { path: was.path, version: was.version, content: editorWire(was, this.editorText.value) }), was.eol);
       if (generation !== this.entry.generation) return;
-      this.file = saved; this.tools.get('editor').status.textContent = t("已寫入並驗證","Saved and verified");
+      this.file = saved; this.tools.get('editor').status.textContent = t("已寫入並驗證","Saved and verified") + (was.eol === 'mixed' ? t("；換行已統一為 LF","; line endings were unified to LF") : '');
     }), 'primary');
     bar.append(this.save, button(t("重新讀取","Reload"), () => this.reloadEditorFile())); // device-files.js
     this.editorPath = element('div', t("從這台裝置的檔案管理器開啟文字檔。","Open a text file from this device’s file manager."), 'editor-head');
