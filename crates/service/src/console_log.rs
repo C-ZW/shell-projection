@@ -247,7 +247,19 @@ impl Writer {
                 let result = clear_files(&self.dir, &id);
                 let _ = done.send(result);
             }
-            Msg::Barrier(done) | Msg::Stop(done) => {
+            Msg::Barrier(done) => {
+                let _ = done.send(());
+            }
+            Msg::Stop(done) => {
+                // Losses with no later chunk to carry their report.
+                let ids: Vec<String> = self
+                    .dropped
+                    .lock()
+                    .map(|dropped| dropped.keys().cloned().collect())
+                    .unwrap_or_default();
+                for id in ids {
+                    self.report_drops(&id);
+                }
                 let _ = done.send(());
             }
         }
@@ -420,30 +432,37 @@ impl ConsoleLog {
     }
     /// At process exit: refuse new chunks (the producers are gone by now: the
     /// sessions are closed), write everything already queued and end the
-    /// writer thread. Gives up after `limit` (a stuck disk must not hold the
-    /// exit); returns whether the writer finished.
-    pub fn shutdown(&self, limit: std::time::Duration) -> bool {
+    /// writer thread. Each phase (enqueueing Stop behind a full queue, then
+    /// waiting for the acknowledgement) gets its own `limit`: a stuck disk must
+    /// not hold the exit, and the error says which phase gave up.
+    pub fn shutdown(&self, limit: std::time::Duration) -> Result<()> {
         self.enabled.store(false, Ordering::Relaxed);
-        let deadline = std::time::Instant::now() + limit;
         let (done, wait) = channel();
         let mut stop = Msg::Stop(done);
+        let deadline = std::time::Instant::now() + limit;
         // `send` would block on a full queue behind a stuck writer: retry
         // until the deadline instead.
         loop {
             match self.tx.try_send(stop) {
                 Ok(()) => break,
-                Err(TrySendError::Disconnected(_)) => return true,
+                Err(TrySendError::Disconnected(_)) => return Ok(()),
                 Err(TrySendError::Full(back)) => {
                     if std::time::Instant::now() >= deadline {
-                        return false;
+                        return Err(
+                            "主控台紀錄佇列已滿，寫入器沒有回應；未寫入的紀錄可能遺失".into()
+                        );
                     }
                     stop = back;
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             }
         }
-        wait.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .is_ok()
+        match wait.recv_timeout(limit) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err("主控台紀錄寫入器未在期限內確認結束；未寫入的紀錄可能遺失".into())
+            }
+        }
     }
     /// Wait until everything queued so far is on disk (tests, tail reads).
     pub fn sync(&self) {
@@ -705,6 +724,42 @@ mod tests {
             read(&dir, &format!("{A}.log")).matches("dropped").count(),
             1
         );
+    }
+
+    #[test]
+    fn stop_writes_outstanding_drop_counts_before_acknowledging() {
+        const A: &str = "profile-aa";
+        let dir = tmp("stop-drops").join("serial-logs");
+        let (log, mut writer, rx) = manual(&dir);
+        log.append(A, "a one\n");
+        writer.handle(rx.try_recv().unwrap());
+        // B takes the only slot, so A's last chunk is lost with no later A
+        // message to report it.
+        log.append("profile-bb", "b one\n");
+        log.append(A, "a lost\n");
+        writer.handle(rx.try_recv().unwrap());
+        let (done, wait) = channel();
+        writer.handle(Msg::Stop(done));
+        wait.try_recv().expect("acknowledged");
+        let a = read(&dir, &format!("{A}.log"));
+        assert!(
+            a.contains("[console log: 1 chunk(s) dropped under load]"),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn shutdown_reports_a_stuck_writer_for_each_phase() {
+        let dir = tmp("stuck").join("serial-logs");
+        // The queue is full and nobody reads it: Stop cannot be enqueued.
+        let (log, _writer, _rx) = manual(&dir);
+        log.append(ID, "fills the queue\n");
+        let err = log.shutdown(Duration::from_millis(50)).unwrap_err();
+        assert!(err.contains("佇列"), "{err}");
+        // Stop is enqueued but never acknowledged.
+        let (log, _writer, _rx) = manual(&dir);
+        let err = log.shutdown(Duration::from_millis(50)).unwrap_err();
+        assert!(err.contains("確認"), "{err}");
     }
 
     #[test]

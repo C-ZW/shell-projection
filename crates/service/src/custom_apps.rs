@@ -112,10 +112,6 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
         "custom-operations" => return Ok(definition(&payload)?.describe_operations()),
         "custom-validate" => return Ok(json!(definition(&payload)?)),
         "custom-save" | "custom-remove" => {
-            let _gate = state
-                .custom_execution
-                .try_write()
-                .map_err(|_| "App 操作執行中，請稍後修改定義")?;
             let store = state.custom_apps.lock().map_err(|_| "App 設定鎖錯誤")?;
             let result = if command == "custom-save" {
                 json!(store.save(
@@ -147,13 +143,10 @@ pub fn dispatch(service: &Service, command: &str, payload: Value) -> Result<Valu
         "custom-read" | "custom-write" | "custom-preview-read" | "custom-preview-write" => {}
         _ => return Err("不支援的自訂 App 操作".into()),
     }
-    // Shared: commands of different apps and devices run side by side (writes
-    // to one device stay serial through `Session::writes`). Only a save or
-    // remove of a definition excludes them.
-    let _gate = state
-        .custom_execution
-        .try_read()
-        .map_err(|_| "App 定義正在修改，請稍後重試")?;
+    // Commands of different apps and devices run side by side (writes to one
+    // device stay serial through `Session::writes`). A command works on the
+    // definition it read above, so a save or remove that lands meanwhile does
+    // not affect it; the next command is refused by the revision check.
     let def = if command.starts_with("custom-preview-") {
         definition(&payload["definition"])?
     } else {
@@ -274,7 +267,7 @@ mod tests {
     const BUSY: &str = "另一個 App 操作執行中，請稍後重試";
 
     #[test]
-    fn a_running_command_does_not_reject_other_commands_but_blocks_saves() {
+    fn commands_and_saves_do_not_reject_each_other() {
         let dir = directory("gate");
         let service = Service::new(
             crate::ServiceConfig {
@@ -291,14 +284,11 @@ mod tests {
             "bindings": {"reader": "profile-other"},
             "operation": "read",
         });
-        // One command is running (holds the gate).
-        let running = service.custom_execution.try_read().unwrap();
         let other = dispatch(&service, "custom-preview-read", preview.clone()).unwrap_err();
         assert_ne!(other, BUSY, "another app must not be rejected as busy");
-        // A save or remove is still refused while a command runs.
+        // Saving is never refused because of a command.
         let save = dispatch(&service, "custom-save", json!({"definition": definition()}));
-        assert_eq!(save.unwrap_err(), "App 操作執行中，請稍後修改定義");
-        drop(running);
+        assert!(save.is_ok(), "{save:?}");
         dispatch(&service, "custom-save", json!({"definition": definition()})).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }

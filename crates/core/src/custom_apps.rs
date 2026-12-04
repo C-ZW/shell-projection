@@ -335,41 +335,85 @@ const SHELLS: [&str; 10] = [
 fn basename(text: &str) -> &str {
     text.rsplit('/').next().unwrap_or("")
 }
-/// A guard for a trusted author, not a sandbox. True when a shell is named by
-/// the program or by any argument (so `busybox sh`, `busybox ash`, `env sh`,
-/// `nice env bash` are all reached) and, after that name, a `-c`-style flag
-/// (`-c`, `-ec`, `-lc`; option words and `--` may sit before it) is followed by
-/// the script (the first word after it that is not an option, `-o NAME`
-/// included) and the script contains a `{{placeholder}}`. Words after the
+/// Index of the command word after a wrapper's own options and operands, or
+/// None when `name` is not a wrapper this guard knows (`env`, `busybox`,
+/// `nice`, `nohup`, `timeout`, `sudo`, `doas`, `setsid`, `exec`, `command`).
+fn wrapped_command(name: &str, words: &[&str], at: usize) -> Option<usize> {
+    // Options that take a separate value, per wrapper.
+    let valued: &[&str] = match name {
+        "env" => &["-u", "-C", "-S"],
+        "nice" => &["-n"],
+        "timeout" => &["-s", "-k"],
+        "sudo" | "doas" => &["-u", "-g", "-C", "-h", "-p", "-U", "-D", "-R"],
+        "busybox" | "nohup" | "setsid" | "exec" | "command" => &[],
+        _ => return None,
+    };
+    let mut i = at + 1;
+    while let Some(word) = words.get(i) {
+        if *word == "--" {
+            i += 1;
+            break;
+        }
+        if name == "busybox" {
+            break;
+        }
+        if valued.contains(word) {
+            i += 2;
+        } else if (word.starts_with('-') && word.len() > 1) || (name == "env" && word.contains('='))
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if name == "timeout" {
+        i += 1; // the duration
+    }
+    (i < words.len()).then_some(i)
+}
+/// A guard for a trusted author, not a sandbox. A shell is recognised only in
+/// command position: the program itself, or the command word after the
+/// wrappers `wrapped_command` knows (`busybox sh`, `env -i A=1 bash`,
+/// `nice -n 5 env sh`). Operands of any other program are data, even when one
+/// is named `sh`. After the shell, a `-c`-style flag (`-c`, `-ec`, `-lc`;
+/// option words and `--` may sit before it) is followed by the script (the
+/// first word after it that is not an option, `-o NAME` included); the guard
+/// is true when that script contains a `{{placeholder}}`. Words after the
 /// script are positional parameters and may use placeholders.
 fn shell_script_embeds_placeholder(program: &str, args: &[String]) -> bool {
     let words: Vec<&str> = std::iter::once(program)
         .chain(args.iter().map(String::as_str))
         .collect();
-    for (at, word) in words.iter().enumerate() {
-        if !SHELLS.contains(&basename(word)) {
-            continue;
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let name = basename(word);
+        if SHELLS.contains(&name) {
+            return script_embeds_placeholder(&words[at + 1..]);
         }
-        let mut rest = words[at + 1..].iter();
-        let mut flagged = false;
-        while let Some(word) = rest.next() {
-            let option = word.starts_with('-') || word.starts_with('+');
-            if !flagged {
-                if word.starts_with('-') && !word.starts_with("--") && word.contains('c') {
-                    flagged = true;
-                } else if !option {
-                    break; // a script file: the later words are its arguments
-                } else if matches!(*word, "-o" | "+o") {
-                    rest.next();
-                }
+        match wrapped_command(name, &words, at) {
+            Some(next) => at = next,
+            None => return false,
+        }
+    }
+    false
+}
+fn script_embeds_placeholder(words: &[&str]) -> bool {
+    let mut rest = words.iter();
+    let mut flagged = false;
+    while let Some(word) = rest.next() {
+        let option = word.starts_with('-') || word.starts_with('+');
+        if !flagged {
+            if word.starts_with('-') && !word.starts_with("--") && word.contains('c') {
+                flagged = true;
+            } else if !option {
+                break; // a script file: the later words are its arguments
             } else if matches!(*word, "-o" | "+o") {
                 rest.next();
-            } else if !option {
-                if word.contains("{{") {
-                    return true;
-                }
-                break;
             }
+        } else if matches!(*word, "-o" | "+o") {
+            rest.next();
+        } else if !option {
+            return word.contains("{{");
         }
     }
     false

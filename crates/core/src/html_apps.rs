@@ -81,7 +81,9 @@ pub const APP_IDENTIFIER: &str = "dev.shell-projection.desktop";
 /// `app_data_dir()` resolves it: `$HOME/Library/Application Support` on macOS;
 /// elsewhere `$XDG_DATA_HOME` when it is an absolute path, else
 /// `$HOME/.local/share`. Empty values count as unset. `None` when no base can
-/// be found.
+/// be found, or when the one that would be used (`HOME`) is not absolute: a
+/// relative base would name a different folder, and lock file, per launch
+/// directory.
 pub fn platform_directory(
     macos: bool,
     xdg_data_home: Option<OsString>,
@@ -96,6 +98,9 @@ pub fn platform_directory(
         return Some(data.join(APP_IDENTIFIER));
     }
     let home = PathBuf::from(home.filter(|v| !v.is_empty())?);
+    if !home.is_absolute() {
+        return None;
+    }
     Some(if macos {
         home.join("Library/Application Support")
             .join(APP_IDENTIFIER)
@@ -111,7 +116,7 @@ pub fn data_directory() -> Result<PathBuf> {
         std::env::var_os("XDG_DATA_HOME"),
         std::env::var_os("HOME"),
     )
-    .ok_or_else(|| "HOME is not set; cannot find the profile folder".into())
+    .ok_or_else(|| "HOME is not set or not an absolute path; cannot find the profile folder".into())
 }
 /// `SHELL_PROJECTION_APP_DIR` (history and HTML-app store), else the data directory.
 pub fn default_directory() -> Result<PathBuf> {
