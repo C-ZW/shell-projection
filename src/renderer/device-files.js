@@ -13,20 +13,11 @@ async function flushDesktopSettings() {
   clearTimeout(desktopPrefs.timer); await desktopPrefs.chain.catch(() => {});
   if (desktopPrefs.ready) await api['preferences-save'](structuredClone(desktopPrefs.value));
 }
-const registerWindow = windows.register.bind(windows);
-windows.register = function(id, ...args) {
-  registerWindow(id, ...args); const w = this.windows.get(id), rect = desktopPrefs.value.windows[id];
-  if (rect) { w.rect = { x:rect.x,y:rect.y,width:rect.width,height:rect.height }; w.maximized = Boolean(rect.maximized); this.applyRect(id); }
-  w.node.addEventListener('pointerup', () => { desktopPrefs.value.windows[id] = { ...w.rect, maximized: w.maximized }; storeDesktopSettings(); });
-};
-const maximizeWindow = windows.maximize.bind(windows);
-windows.maximize = function(id) { maximizeWindow(id); const w = this.windows.get(id); desktopPrefs.value.windows[id] = { ...w.rect, maximized:w.maximized }; storeDesktopSettings(); };
+windows.savedRect=id=>desktopPrefs.value.windows[id];
+windows.onRectChange=(id,w)=>{desktopPrefs.value.windows[id]={...w.rect,maximized:w.maximized};storeDesktopSettings();};
 api['preferences-load']().then(value => {
   desktopPrefs.value = value; desktopPrefs.ready = true;
-  for (const [id,w] of windows.windows) {
-    const rect=value.windows[id]; if (rect) { w.rect={x:rect.x,y:rect.y,width:rect.width,height:rect.height};w.maximized=Boolean(rect.maximized);windows.applyRect(id); }
-    w.node.addEventListener('pointerup',()=>{desktopPrefs.value.windows[id]={...w.rect,maximized:w.maximized};storeDesktopSettings();});
-  }
+  for (const id of windows.windows.keys()) windows.restoreRect(id);
 }).catch(error=>toast(error.message,true));
 function sessionReference(runtime) { return { id:runtime.id,generation:runtime.entry.generation }; }
 function fileNameValid(name) { if (!name || name.includes('/') || name.includes('\0') || ['.','..'].includes(name)) throw new Error(t("名稱不可包含斜線或使用 . / ..","Names cannot contain / or be . or ..")); return name; }

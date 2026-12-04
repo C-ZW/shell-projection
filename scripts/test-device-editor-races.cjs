@@ -74,7 +74,7 @@ function load({ loading = false } = {}) {
   const windowsStub = {
     windows: new Map(),
     register(id, _title, _icon, node) { this.windows.set(id, { node, open: false }); },
-    maximize() {}, applyRect() {}, open(id) { const w = this.windows.get(id); if (w) w.open = true; },
+    restoreRect() {}, open(id) { const w = this.windows.get(id); if (w) w.open = true; },
   };
   // PC-side list reads answer at once; everything else waits for the test to answer it.
   const automatic = { 'history.files': { files: [] }, 'history.versions': { versions: [] }, 'history.snapshots': { snapshots: [] } };

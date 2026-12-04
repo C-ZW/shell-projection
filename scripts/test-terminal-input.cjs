@@ -68,7 +68,7 @@ function harness({ deviceWindows = false } = {}) {
       element(tag, text, className) { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; },
       button(label, action, className) { const node = context.element('button', label, className); node.type = 'button'; node.addEventListener('click', action); return node; },
       names: { files: 'File Manager', editor: 'Text Editor', launcher: 'Run Command', processes: 'Task Manager', terminal: 'Terminal' },
-      windows: { windows: new Map(), register(id, title, _icon, node) { this.windows.set(id, { node, title: { textContent: title }, open: false }); }, open(id) { this.windows.get(id).open = true; }, maximize() {}, applyRect() {} },
+      windows: { windows: new Map(), register(id, title, _icon, node) { this.windows.set(id, { node, title: { textContent: title }, open: false }); }, open(id) { this.windows.get(id).open = true; }, restoreRect() {} },
       toast: message => toasts.push(message), ask: async () => true,
       work: async (_label, action) => { try { return await action(); } catch (error) { toasts.push(error.message); } },
       bytes: value => `${value} B`, date: value => String(value), join: (dir, name) => `${dir === '/' ? '' : dir}/${name}`,
