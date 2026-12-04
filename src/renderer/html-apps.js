@@ -10,7 +10,7 @@ const htmlImport = button(t("匯入 HTML App JSON", "Import HTML App JSON"), asy
     if (file.size > 600 * 1024) throw new Error(t("App 檔案過大", "App file is too large"));
     const input = JSON.parse(await file.text());
     await htmlCatalog('app_validate', input);
-    if (!await ask(t("安裝 HTML App？", "Install HTML App?"), t("開啟後會執行此 App 的 JavaScript，並可操作你綁定的装置。", "Opening this app runs its JavaScript and allows it to operate the devices you bind to it."), {confirm:t("安裝", "Install")})) return;
+    if (!await ask(t("安裝 HTML App？", "Install HTML App?"), t("開啟後會執行此 App 的 JavaScript，並可操作你綁定的裝置。", "Opening this app runs its JavaScript and allows it to operate the devices you bind to it."), {confirm:t("安裝", "Install")})) return;
     await htmlCatalog('app_install', input); await refreshHtmlApps();
   }); picker.click();
 }); $('#custom-import').after(htmlImport);
