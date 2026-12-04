@@ -1,7 +1,8 @@
 //! Verified, staged command protocol over a login shell on a serial console.
 //!
 //! Design summary (see docs/drivers.md for the user-facing description):
-//! - Every line sent to the target is at most ~400 bytes, and everything the
+//! - Every line sent to the target is short (here-document body lines at most
+//!   `LINE` characters, command lines under 500 bytes), and everything the
 //!   host sends before the target answers (one "frame") is at most ~900 bytes,
 //!   below small tty input queues. Lines contain no shell quote characters, so a
 //!   corrupted or dropped byte cannot open a quote that a later line closes.
@@ -45,6 +46,9 @@ const US: u8 = 0x1f;
 const LINE: usize = 300;
 /// Maximum bytes sent before the target answers.
 const FRAME: usize = 900;
+/// Ends a here-document body: the delimiter line, then a spare one in case
+/// line noise hit the first (on its own, `:` is a no-op command).
+const HEREDOC_END: &str = ":\r:\r";
 const MAX_FRAME_IN: usize = 512 * 1024;
 const TRIES: usize = 8;
 /// Download block unit (dd bs). Small, so block counts can adapt finely.
@@ -1877,10 +1881,10 @@ impl Proto {
                 ),
             };
             let header = format!("f=${{_spd:?}}/{name};{writer};{ack}\r");
-            let budget = (FRAME.saturating_sub(header.len() + 4)) * self.up_scale / 8;
+            let budget = FRAME.saturating_sub(header.len() + HEREDOC_END.len()) * self.up_scale / 8;
             let (size, body) = caps.body(rest, budget.max(64));
             let part = &rest[..size];
-            let text = format!("{header}{body}:\r:\r");
+            let text = format!("{header}{body}{HEREDOC_END}");
             let expect = if caps.tool.is_some() {
                 80
             } else {
@@ -2199,10 +2203,10 @@ impl Proto {
                 t.digest(text.as_bytes())
             );
             let header = format!("{};{check}\r", caps.writer("${_spd:?}/g"));
-            let budget = FRAME.saturating_sub(header.len() + 4);
+            let budget = FRAME.saturating_sub(header.len() + HEREDOC_END.len());
             let (size, body) = caps.body(text.as_bytes(), budget);
             if size == text.len() {
-                let frame = format!("{header}{body}:\r:\r");
+                let frame = format!("{header}{body}{HEREDOC_END}");
                 self.send(&frame)?;
                 return Ok((tag, frame.len()));
             }
