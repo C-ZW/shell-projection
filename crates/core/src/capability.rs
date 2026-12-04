@@ -343,6 +343,27 @@ fn depends(
         reason: base.reason.clone(),
     })
 }
+/// What the text save (`ShellTarget::save`) runs on the device regardless of
+/// how permissions are kept: the version read (`files.read`), `cat`, `wc`, `mv`
+/// and `rm` (staging, size check, publish, cleanup), and a stat-based
+/// signature re-test when the device cannot hash content itself. Discovery
+/// must require exactly this, or `files.write` is advertised on a device whose
+/// save then refuses.
+fn save_base(f: &Facts, s: &Strategies) -> Option<()> {
+    save_base_missing(f, s).is_none().then_some(())
+}
+fn save_base_missing(f: &Facts, s: &Strategies) -> Option<String> {
+    if !s["files.read"].supported() {
+        return Some(s["files.read"].reason.clone().unwrap_or_default());
+    }
+    if let Some(message) = missing_tool(f, &["cat", "wc", "mv", "rm"]) {
+        return Some(message);
+    }
+    if !f.has("sha256sum") && !s["files.stat"].supported() {
+        return Some(missing_or("files.stat", s, f, &[]));
+    }
+    None
+}
 fn missing_or(on: &str, s: &Strategies, f: &Facts, tools: &[&str]) -> String {
     missing_tool(f, tools).unwrap_or_else(|| {
         s.get(on)
@@ -546,18 +567,16 @@ pub const RULES: &[Rule] = &[
         key: "files.write",
         candidates: &[
             |f, s| {
-                s["files.read"]
-                    .supported()
-                    .then(|| needs(f, &["cp"], "cp"))
-                    .flatten()
-                    .map(|r| Resolution {
-                        via: "cp -p".into(),
-                        ..r
-                    })
+                save_base(f, s)?;
+                needs(f, &["cp"], "cp").map(|r| Resolution {
+                    via: "cp -p".into(),
+                    ..r
+                })
             },
             |f, s| {
+                save_base(f, s)?;
                 let r = depends("files.chmod", s, f, &[], "chmod")?;
-                s["files.read"].supported().then(|| Resolution {
+                Some(Resolution {
                     strategy: Strategy::ShellFallback,
                     via: format!("chmod (mode only) + {}", s["files.stat"].via),
                     precision: vec!["owner-not-preserved".into(), "times-not-preserved".into()],
@@ -566,7 +585,10 @@ pub const RULES: &[Rule] = &[
                 })
             },
         ],
-        missing: |_, _| "缺少 cp，且無法以 chmod 保留檔案權限".into(),
+        missing: |f, s| {
+            save_base_missing(f, s)
+                .unwrap_or_else(|| "缺少 cp，且無法以 chmod 保留檔案權限".into())
+        },
     },
     Rule {
         key: "files.create",
