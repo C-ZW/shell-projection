@@ -13,6 +13,7 @@ function historyOperationLabel(version) {
     'files.rename': t("改名","Rename"), 'files.install': t("傳輸","Transfer"),
   })[version.operation] || version.operation;
 }
+function historyPhaseLabel(version) { return version.phase === 'before' ? t("變更前","Before") : t("變更後","After"); }
 function historyStateLabel(version) {
   if (version.state === 'absent') return t("檔案不存在","File absent");
   if (version.state === 'skipped') return t("未保存內容","Content not captured");
@@ -218,7 +219,7 @@ DeviceApp.prototype.historyRenderVersions = function() {
   for (const version of ui.versions) {
     const row = button('', () => this.historySelectVersion(version), `history-item${version.id === ui.selected?.id ? ' selected' : ''}`);
     row.dataset.version = version.id;
-    const detail = [historyOperationLabel(version), version.phase === 'before' ? t("變更前","Before") : t("變更後","After"), historyStateLabel(version)].filter(Boolean).join(' · ');
+    const detail = [historyOperationLabel(version), historyPhaseLabel(version), historyStateLabel(version)].filter(Boolean).join(' · ');
     row.append(element('span', historyStamp(version.timestamp)), element('small', detail));
     if (version.outcome === 'pending') row.append(element('small', t("結果未知（寫入中斷）","Result unknown (write interrupted)")));
     if (version.outcome === 'failed') row.append(element('small', t("寫入失敗","Write failed")));
@@ -288,7 +289,7 @@ DeviceApp.prototype.historyRestore = function() {
     const discarded = this.historyEditorDirtyText(path);
     if (discarded !== null && !await ask(t("放棄未儲存的變更？","Discard unsaved changes?"), t("{path} 在編輯器中有尚未儲存的變更，還原後會被取代。","{path} has unsaved changes in the editor. Restoring replaces them.",{path}), { danger: true, confirm: t("放棄變更","Discard Changes") })) return false;
     const effect = version.state === 'absent' ? t("此版本代表檔案不存在；還原會刪除裝置上的這個檔案。","This version means the file did not exist. Restoring deletes it from the device.") : t("裝置上的檔案會換成這個版本的內容。還原本身也會被記錄，可以再還原回來。","The file on the device is replaced with this version. The restore is recorded too and can be undone.");
-    if (!await ask(t("還原此版本？","Restore this version?"), t("{device}\n{path}\n版本：{time} · {operation} · {phase}\n{effect}","{device}\n{path}\nVersion: {time} · {operation} · {phase}\n{effect}",{device:this.entry.profile.label,path,time:historyStamp(version.timestamp),operation:historyOperationLabel(version),phase:version.phase === 'before' ? t("變更前","Before") : t("變更後","After"),effect}), { danger: true, confirm: t("還原","Restore"), scope: t("歷史版本","History") })) return false;
+    if (!await ask(t("還原此版本？","Restore this version?"), t("{device}\n{path}\n版本：{time} · {operation} · {phase}\n{effect}","{device}\n{path}\nVersion: {time} · {operation} · {phase}\n{effect}",{device:this.entry.profile.label,path,time:historyStamp(version.timestamp),operation:historyOperationLabel(version),phase:historyPhaseLabel(version),effect}), { danger: true, confirm: t("還原","Restore"), scope: t("歷史版本","History") })) return false;
     if (this.editorBusy()) return false;
     if (this.historyEditorDirtyText(path) !== discarded) { toast(t("確認期間編輯器內容有變更，未還原。","The editor text changed while you were confirming, so nothing was restored."), true); return false; }
     const input = { version: version.id };
