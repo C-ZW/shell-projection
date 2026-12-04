@@ -533,11 +533,9 @@ async fn request(
     // Test runs log each request's name (never its payload) so a hung call is visible.
     #[cfg(debug_assertions)]
     let (label, started) = {
-        let inner = payload.as_ref().and_then(|p| {
-            p.get("operation")
-                .or_else(|| p.get("command"))
-                .and_then(Value::as_str)
-        });
+        let inner = payload
+            .as_ref()
+            .and_then(|p| p.get("operation").and_then(Value::as_str));
         let label = match inner {
             Some(inner) => format!("{command} {}", inner.chars().take(40).collect::<String>()),
             None => command.clone(),
