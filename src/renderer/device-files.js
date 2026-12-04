@@ -168,6 +168,8 @@ DeviceApp.prototype.fileInfo=function(entry){if(this.offlineRefused())return;ret
   const info=await rpc('stat',entry.path);const mode=await ask(t("檔案資訊與權限","File Information and Permissions"),t("{path}\n類型：{type} · {size}\n修改：{modified}\nUID：{uid} · GID：{gid}{link}\n權限（八進位，例如 644 / 755）：","{path}\nType: {type} · {size}\nModified: {modified}\nUID: {uid} · GID: {gid}{link}\nPermissions (octal, e.g. 644 / 755):",{path:entry.path,type:displayFileType(info.type),size:bytes(info.size),modified:new Date(Number(info.modified)*1000).toLocaleString(uiLocale()),uid:info.uid,gid:info.gid,link:info.link?t('\n連結：{path}','\nLink: {path}',{path:info.link}):''}),{input:info.mode,confirm:t("套用權限","Apply Permissions")});
   if(mode===null||mode===info.mode)return;await rpc('chmod',{path:entry.path,mode,signature:info.signature});toast(t("權限已更新","Permissions updated"));
 });};
+// A path as one single-quoted shell word, for the terminal and launcher input.
+function shellQuote(path){return `'${path.replaceAll("'","'\\''")}'`;}
 // The key of a file association (desktopPrefs.value.associations): the lowercased extension, or '(none)'.
 function associationKey(entry){const name=entry.name||entry.path.split('/').pop();return name.includes('.')?name.split('.').pop().toLowerCase():'(none)';}
 DeviceApp.prototype.openWith=async function(entry){
@@ -221,8 +223,8 @@ DeviceApp.prototype.openEntry=function(entry,override){
   if(choice==='download'){this.selection=new Set([entry.path]);return this.downloadFiles();}
   // Terminal input is keystrokes: a control character in the name (DEL, Ctrl-U, newline, ESC) would edit or run the line.
   if(choice==='terminal'&&/[\u0000-\u001f\u007f-\u009f]/.test(entry.path))return toast(t("檔案路徑含控制字元，無法帶入終端機。","The file path contains control characters, so it cannot be typed into the terminal."),true);
-  if(choice==='terminal'){this.open('terminal');return this.task('terminal',async rpc=>{await rpc('terminal-open');await rpc('terminal-write',`'${entry.path.replaceAll("'","'\\''")}'`);this.term.focus();});}
-  if(choice==='launcher'){this.open('launcher');this.commandCwd.value=parent(entry.path);this.commandInput.value=`'${entry.path.replaceAll("'","'\\''")}'`;return;}
+  if(choice==='terminal'){this.open('terminal');return this.task('terminal',async rpc=>{await rpc('terminal-open');await rpc('terminal-write',shellQuote(entry.path));this.term.focus();});}
+  if(choice==='launcher'){this.open('launcher');this.commandCwd.value=parent(entry.path);this.commandInput.value=shellQuote(entry.path);return;}
   this.open('editor');
   if(this.documents.has(entry.path)){this.switchDocument(entry.path);return Promise.resolve();}
   return this.task('editor',async(rpc,generation)=>{
