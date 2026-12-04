@@ -2854,7 +2854,13 @@ fn snapshot_restore_rechecks_parents_in_the_mutating_command() {
                             && command.contains("mv -f")
                             && command.contains(&q)
                     }
-                    "save copy" => command.contains(&format!("cat {q} > ")),
+                    // The bounded device copy: `head -c`, `dd` or `cat`
+                    // under `ulimit -f` (see `ShellTarget::save`).
+                    "save copy" => {
+                        command.contains(&format!("{q} 2>/dev/null > "))
+                            || command.contains(&format!("dd if={q} "))
+                            || command.contains(&format!("exec cat {q} 2>/dev/null)"))
+                    }
                     "stage" => staging && command.contains("set -C"),
                     "append" => staging && command.contains("cat >> "),
                     "stage mode" => staging && command.contains("chmod 644 "),
