@@ -1,6 +1,6 @@
 'use strict';
 // Reads the operation names from the three places that must agree, straight from their sources:
-//   renderer  src/renderer/bridge.js          deviceOperationNames: short name -> canonical name
+//   renderer  src/renderer/device-apps.js     deviceOperationNames: short name -> canonical name
 //   core      crates/core/src/api.rs          command(): canonical name -> short command
 //   desktop   src-tauri/src/main.rs           dispatch_session(): the short commands it handles
 // A renderer call rpc('save', ...) is sent as operation deviceOperationNames['save'] || 'save'
@@ -14,12 +14,12 @@ const vm = require('node:vm');
 const root = process.env.SP_SOURCE_ROOT || path.join(__dirname, '..'); // the override lets a test run the check on edited copies
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 
-// The map literal evaluated as written in bridge.js (it is a plain object literal on one line).
+// The map literal evaluated as written in device-apps.js (it is a plain object literal on one line).
 function rendererMap() {
-  const match = /const deviceOperationNames = (\{[^;]*\});/.exec(read('src/renderer/bridge.js'));
-  if (!match) throw new Error('src/renderer/bridge.js: `const deviceOperationNames = {...};` not found');
+  const match = /const deviceOperationNames = (\{[^;]*\});/.exec(read('src/renderer/device-apps.js'));
+  if (!match) throw new Error('src/renderer/device-apps.js: `const deviceOperationNames = {...};` not found');
   const map = vm.runInNewContext(`(${match[1]})`, Object.create(null));
-  for (const [name, value] of Object.entries(map)) if (typeof value !== 'string') throw new Error(`bridge.js deviceOperationNames.${name} is not a string`);
+  for (const [name, value] of Object.entries(map)) if (typeof value !== 'string') throw new Error(`device-apps.js deviceOperationNames.${name} is not a string`);
   return Object.assign({}, map);
 }
 

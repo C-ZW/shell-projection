@@ -33,10 +33,10 @@ async function invokeProjection(command, payload) {
   };
   checkAdmission();
   let terminalKey;
-  if (command === 'device-request' && (payload?.operation === 'terminal.write' || payload?.command === 'terminal-write')) {
+  if (command === 'device-request' && payload?.operation === 'terminal.write') {
     // Capture the destination at admission; never retarget queued input after reconnect.
     payload = {...payload, ...(payload.session ? {session:{...payload.session}} : {})};
-    terminalKey = JSON.stringify(['device', payload.session?.id ?? payload.id, payload.session?.generation ?? payload.generation]);
+    terminalKey = JSON.stringify(['device', payload.session?.id, payload.session?.generation]);
   }
   activeRequests++;
   const execute = async () => {
@@ -58,18 +58,16 @@ async function invokeProjection(command, payload) {
     return await pending;
   } finally { activeRequests--; }
 }
-for (const command of ['html-catalog','html-session','html-operations','html-read','html-write']) {
-  projection[command] = async payload => {
+// Each command rejects with an Error carrying a localized message and a code. An unsupported device operation is also
+// announced to the desktop (device-files.js shows it); html-* failures go back to the HTML app that asked, unannounced.
+function exposeCommands(commands, announceUnsupported) {
+  for (const command of commands) projection[command] = async payload => {
     try { return await invokeProjection(command, payload); }
-    catch (error) { throw Object.assign(new Error(localizeError(error.message || String(error), error.code)), {code:error.code || 'OPERATION_FAILED'}); }
+    catch (error) { const failure = new Error(localizeError(typeof error === 'string' ? error : error.message || String(error), error?.code)); failure.code = error?.code || 'OPERATION_FAILED'; if (announceUnsupported && failure.code === 'UNSUPPORTED_OPERATION') window.dispatchEvent(new CustomEvent('projection-unsupported', { detail: failure.message })); throw failure; }
   };
 }
-for (const command of ['language-set', 'external-editor-open', 'external-editor-list', 'external-editor-reopen', 'external-editor-save', 'external-editor-remove', 'device-operations', 'custom-operations', 'preferences-load', 'preferences-save', 'console-log-info', 'console-log-tail', 'console-log-clear', 'console-log-reveal', 'history-read', 'history-write', 'device-job-start', 'device-job-list', 'device-job-cancel', 'device-pick-files', 'device-pick-folder', 'device-list', 'device-connect', 'device-disconnect', 'device-request', 'device-dirty', 'finish-exit', 'custom-state-load', 'custom-state-save', 'custom-state-reset', 'custom-dirty', 'custom-context', 'custom-list', 'custom-save', 'custom-remove', 'custom-validate', 'custom-import', 'custom-export', 'custom-read', 'custom-write', 'custom-preview-read', 'custom-preview-write', 'webapps-list', 'webapps-save', 'webapps-remove', 'webapps-open', 'webapps-close', 'webapps-home', 'profiles', 'serial-ports', 'choose-key']) {
-  projection[command] = async payload => {
-    try { return await invokeProjection(command, payload); }
-    catch (error) { const failure = new Error(localizeError(typeof error === 'string' ? error : error.message || String(error), error?.code)); failure.code = error?.code || 'OPERATION_FAILED'; if (failure.code === 'UNSUPPORTED_OPERATION') window.dispatchEvent(new CustomEvent('projection-unsupported', { detail: failure.message })); throw failure; }
-  };
-}
+exposeCommands(['html-catalog','html-session','html-operations','html-read','html-write'], false);
+exposeCommands(['language-set', 'external-editor-open', 'external-editor-list', 'external-editor-reopen', 'external-editor-save', 'external-editor-remove', 'device-operations', 'custom-operations', 'preferences-load', 'preferences-save', 'console-log-info', 'console-log-tail', 'console-log-clear', 'console-log-reveal', 'history-read', 'history-write', 'device-job-start', 'device-job-list', 'device-job-cancel', 'device-pick-files', 'device-pick-folder', 'device-list', 'device-connect', 'device-disconnect', 'device-request', 'device-dirty', 'finish-exit', 'custom-state-load', 'custom-state-save', 'custom-state-reset', 'custom-dirty', 'custom-context', 'custom-list', 'custom-save', 'custom-remove', 'custom-validate', 'custom-import', 'custom-export', 'custom-read', 'custom-write', 'custom-preview-read', 'custom-preview-write', 'webapps-list', 'webapps-save', 'webapps-remove', 'webapps-open', 'webapps-close', 'webapps-home', 'profiles', 'serial-ports', 'choose-key'], true);
 projection.subscribe = (topic, listener) => {
   if (!['device-job', 'devices-changed', 'device-terminal', 'notice', 'webapps-changed', 'custom-changed', 'flush-settings'].includes(topic)) throw new Error('Invalid event');
   const ready = native.event.listen(topic, event => {
@@ -79,5 +77,3 @@ projection.subscribe = (topic, listener) => {
   return () => ready.then(unlisten => unlisten());
 };
 window.projection = Object.freeze(projection);
-
-const deviceOperationNames = { list:'files.list', read:'files.read', stat:'files.stat', search:'files.search', save:'files.write', create:'files.create', chmod:'files.chmod', mkdir:'files.mkdir', rename:'files.rename', remove:'files.remove', download:'files.download', processes:'processes.list', terminate:'processes.terminate', run:'programs.run', 'terminal-open':'terminal.open', 'terminal-write':'terminal.write', 'terminal-resize':'terminal.resize', 'serial-probe':'serial.probe' };

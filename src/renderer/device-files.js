@@ -13,22 +13,15 @@ async function flushDesktopSettings() {
   clearTimeout(desktopPrefs.timer); await desktopPrefs.chain.catch(() => {});
   if (desktopPrefs.ready) await api['preferences-save'](structuredClone(desktopPrefs.value));
 }
-const registerWindow = windows.register.bind(windows);
-windows.register = function(id, ...args) {
-  registerWindow(id, ...args); const w = this.windows.get(id), rect = desktopPrefs.value.windows[id];
-  if (rect) { w.rect = { x:rect.x,y:rect.y,width:rect.width,height:rect.height }; w.maximized = Boolean(rect.maximized); this.applyRect(id); }
-  w.node.addEventListener('pointerup', () => { desktopPrefs.value.windows[id] = { ...w.rect, maximized: w.maximized }; storeDesktopSettings(); });
-};
-const maximizeWindow = windows.maximize.bind(windows);
-windows.maximize = function(id) { maximizeWindow(id); const w = this.windows.get(id); desktopPrefs.value.windows[id] = { ...w.rect, maximized:w.maximized }; storeDesktopSettings(); };
+windows.savedRect=id=>desktopPrefs.value.windows[id];
+windows.onRectChange=(id,w)=>{desktopPrefs.value.windows[id]={...w.rect,maximized:w.maximized};storeDesktopSettings();};
 api['preferences-load']().then(value => {
   desktopPrefs.value = value; desktopPrefs.ready = true;
-  for (const [id,w] of windows.windows) {
-    const rect=value.windows[id]; if (rect) { w.rect={x:rect.x,y:rect.y,width:rect.width,height:rect.height};w.maximized=Boolean(rect.maximized);windows.applyRect(id); }
-    w.node.addEventListener('pointerup',()=>{desktopPrefs.value.windows[id]={...w.rect,maximized:w.maximized};storeDesktopSettings();});
-  }
+  for (const id of windows.windows.keys()) windows.restoreRect(id);
 }).catch(error=>toast(error.message,true));
 function sessionReference(runtime) { return { id:runtime.id,generation:runtime.entry.generation }; }
+// The PC's own session: the source of an upload, the destination of a download.
+async function localSessionReference() { const local=await api['device-connect']({type:'local'}); return { id:local.profile.id,generation:local.generation }; }
 function fileNameValid(name) { if (!name || name.includes('/') || name.includes('\0') || ['.','..'].includes(name)) throw new Error(t("名稱不可包含斜線或使用 . / ..","Names cannot contain / or be . or ..")); return name; }
 function selectField(options,label) { const input=element('select');input.setAttribute('aria-label',label);for (const [value,text] of options) input.append(new Option(text,value));return input; }
 function jobWindow() {
@@ -125,7 +118,7 @@ DeviceApp.prototype.renderFiles=function(){
     const artwork=element('i');drawFileIcon(artwork,entry);label.append(artwork,element('span',entry.relative||entry.name,'file-label-text'));
     label.ondblclick=()=>this.openEntry(entry);label.onkeydown=event=>{if(event.key==='Enter')this.openEntry(entry);};
     // Preserve native double-click: selection updates classes, not the click target.
-    label.onclick=null; label.addEventListener('mousedown',event=>{if(event.detail>1)event.preventDefault();});
+    label.addEventListener('mousedown',event=>{if(event.detail>1)event.preventDefault();});
     row.append(label);if(entry.size!==undefined)row.append(element('small',bytes(entry.size)));
     this.files.append(row);
   }
@@ -147,8 +140,8 @@ DeviceApp.prototype.transferFiles=async function(source,paths,cut=false,destinat
   const conflict=await chooseFileOption(t("同名項目的處理方式","Handle items with the same name"),[['rename',t("保留兩份（自動改名）","Keep Both (Rename Automatically)")],['skip',t("略過同名項目","Skip Existing Items")],['overwrite',t("覆寫同名一般檔案","Overwrite Existing Regular Files")]], t("目的地：{device} · {path}\n資料夾不會被覆寫；取消或失敗時，已完成的檔案會保留。","Destination: {device} · {path}\nFolders will not be overwritten. Completed files are kept if the job fails or is cancelled.",{device:deviceApps.entries.find(entry=>entry.profile.id===destination.id)?.profile.label||destination.id,path:directory}));if(!conflict)return;
   await startFileJob({kind:'transfer',source,destination,input:{paths,directory,conflict,cut}},job=>{this.loadFiles(this.currentDirectory());if(cut&&job.state==='completed')fileClipboard.value=null;});
 };
-DeviceApp.prototype.uploadFiles=function(){if(this.offlineRefused())return;return work(t("選擇上傳檔案…","Choose files to upload…"),async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const paths=await api['device-pick-files']();if(!paths.length)return;const local=await api['device-connect']({type:'local'});await this.transferFiles({id:local.profile.id,generation:local.generation},paths,false,destination,directory);});};
-DeviceApp.prototype.downloadFiles=function(){if(this.offlineRefused())return;return work(t("下載檔案…","Downloading files…"),async()=>{if(!this.selection.size)return toast(t("先選取檔案或資料夾","Select files or folders first."));const source=sessionReference(this),paths=[...this.selection];const directory=await api['device-pick-folder']();if(!directory)return;const local=await api['device-connect']({type:'local'});await this.transferFiles(source,paths,false,{id:local.profile.id,generation:local.generation},directory);});};
+DeviceApp.prototype.uploadFiles=function(){if(this.offlineRefused())return;return work(t("選擇上傳檔案…","Choose files to upload…"),async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const paths=await api['device-pick-files']();if(!paths.length)return;const local=await localSessionReference();await this.transferFiles(local,paths,false,destination,directory);});};
+DeviceApp.prototype.downloadFiles=function(){if(this.offlineRefused())return;return work(t("下載檔案…","Downloading files…"),async()=>{if(!this.selection.size)return toast(t("先選取檔案或資料夾","Select files or folders first."));const source=sessionReference(this),paths=[...this.selection];const directory=await api['device-pick-folder']();if(!directory)return;const local=await localSessionReference();await this.transferFiles(source,paths,false,local,directory);});};
 DeviceApp.prototype.deleteFiles=function(){if(this.offlineRefused())return;return this.task('files',async rpc=>{const entries=this.listing.entries.filter(entry=>this.selection.has(entry.path));if(!entries.length)return;if(!await ask(t("刪除 {count} 個項目？","Delete {count} items?",{count:entries.length}),t("{device}\n{paths}\n資料夾只刪除空目錄。","{device}\n{paths}\nOnly empty folders can be deleted.",{device:this.entry.profile.label,paths:entries.map(e=>e.path).join('\n')}),{danger:true,confirm:t("刪除","Delete")}))return;let removed=0;try{for(const entry of entries){const info=await rpc('stat',entry.path);await rpc('remove',{path:entry.path,directory:info.type==='directory'});removed++;}}finally{await this.loadFiles(this.currentDirectory());toast(t("已刪除 {count} 個項目","Deleted {count} items",{count:removed}));}});};
 DeviceApp.prototype.renameFile=function(entry){if(this.offlineRefused())return;return this.task('files',async rpc=>{const name=await ask(t("重新命名","Rename"),`${this.entry.profile.label} · ${entry.path}`,{input:entry.name});if(!name||name===entry.name)return;await rpc('rename',{from:entry.path,to:join(parent(entry.path),fileNameValid(name))});await this.loadFiles(this.currentDirectory());});};
 DeviceApp.prototype.searchFiles=function(){return work(t("搜尋目前資料夾…","Searching the current folder…"),async()=>{
@@ -175,15 +168,21 @@ DeviceApp.prototype.fileInfo=function(entry){if(this.offlineRefused())return;ret
   const info=await rpc('stat',entry.path);const mode=await ask(t("檔案資訊與權限","File Information and Permissions"),t("{path}\n類型：{type} · {size}\n修改：{modified}\nUID：{uid} · GID：{gid}{link}\n權限（八進位，例如 644 / 755）：","{path}\nType: {type} · {size}\nModified: {modified}\nUID: {uid} · GID: {gid}{link}\nPermissions (octal, e.g. 644 / 755):",{path:entry.path,type:displayFileType(info.type),size:bytes(info.size),modified:new Date(Number(info.modified)*1000).toLocaleString(uiLocale()),uid:info.uid,gid:info.gid,link:info.link?t('\n連結：{path}','\nLink: {path}',{path:info.link}):''}),{input:info.mode,confirm:t("套用權限","Apply Permissions")});
   if(mode===null||mode===info.mode)return;await rpc('chmod',{path:entry.path,mode,signature:info.signature});toast(t("權限已更新","Permissions updated"));
 });};
+// A path as one single-quoted shell word, for the terminal and launcher input.
+function shellQuote(path){return `'${path.replaceAll("'","'\\''")}'`;}
+// The key of a file association (desktopPrefs.value.associations): the lowercased extension, or '(none)'.
+function associationKey(entry){const name=entry.name||entry.path.split('/').pop();return name.includes('.')?name.split('.').pop().toLowerCase():'(none)';}
 DeviceApp.prototype.openWith=async function(entry){
   if(this.offlineRefused())return;
   const choice=await chooseFileOption(t("開啟方式","Open With"),[['editor',t("內建文字編輯器","Built-in Text Editor")],['external',t("本機預設編輯器（遠端檔案先建立副本）","Default Local Editor (Copy Remote Files First)")],['download',t("下載至 PC","Download to This Computer")],['launcher',t("程式啟動器（先檢查再執行）","Run Command (Review Before Running)")],['terminal',t("終端機（帶入指令，按 Enter 執行）","Terminal (Press Enter to Run)")]],entry.path);if(!choice)return;
-  const ext=entry.name.includes('.')?entry.name.split('.').pop().toLowerCase():'(none)';
+  const ext=associationKey(entry);
   if(await ask(t("設為預設開啟方式？","Use as the default app?"),t("副檔名：{extension}","File extension: {extension}",{extension:ext}),{confirm:t("設為預設","Set as Default")})){desktopPrefs.value.associations[ext]=choice;storeDesktopSettings();}
   return this.openEntry(entry,choice);
 };
 
 // Multiple documents share one editor window, with independent text/history/version.
+// A tab's document: the file as last read or written, the text in the tab, and its undo history.
+function editorDocument(file,value=file.content){return {file,value,history:[value],index:0};}
 DeviceApp.prototype.initEditorDocuments=function(){this.documents=new Map();this.currentDocument=null;this.restoringDocument=false;};
 DeviceApp.prototype.buildEditorTabs=function(body){
   this.tabs=element('div',undefined,'app-toolbar editor-tabs');body.insertBefore(this.tabs,this.editorPath);
@@ -205,7 +204,7 @@ DeviceApp.prototype.recordDocument=function(){
   this.renderTabs();this.updateEditor();
 };
 DeviceApp.prototype.switchDocument=function(path){
-  if(this.pending.has('editor'))return toast(t("正在處理編輯器操作","An editor operation is running."));this.captureDocument();const doc=this.documents.get(path);if(!doc)return;
+  if(this.editorBusy())return;this.captureDocument();const doc=this.documents.get(path);if(!doc)return;
   this.currentDocument=path;this.file=doc.file;this.editorText.value=doc.value;this.editorText.disabled=false;this.renderTabs();this.updateEditor();
 };
 DeviceApp.prototype.renderTabs=function(){if(!this.tabs)return;this.tabs.replaceChildren();for(const [path,doc] of this.documents){const title=`${path.split('/').pop()}${doc.value!==doc.file.content?' •':''}`;const b=button(title,()=>this.switchDocument(path),path===this.currentDocument?'primary':'');b.title=path;this.tabs.append(b);}};
@@ -217,23 +216,23 @@ DeviceApp.prototype.updateEditorDocuments=function(){
   this.save.disabled=!this.online||!this.entry.info?.writable||!this.file||this.file.content===this.editorText.value||this.pending.has('editor');
   this.captureDocument();this.renderTabs();
 };
-DeviceApp.prototype.discardDocuments=function(){if(!this.documents)return;for(const doc of this.documents.values()){doc.value=doc.file.content;doc.history=[doc.value];doc.index=0;}if(this.file)this.editorText.value=this.file.content;};
+DeviceApp.prototype.discardDocuments=function(){if(!this.documents)return;for(const doc of this.documents.values())Object.assign(doc,editorDocument(doc.file));if(this.file)this.editorText.value=this.file.content;};
 DeviceApp.prototype.openEntry=function(entry,override){
   if(entry.type==='directory')return this.loadFiles(entry.path);
-  const ext=(entry.name||entry.path.split('/').pop()).includes('.')?(entry.name||entry.path).split('.').pop().toLowerCase():'(none)';
+  const ext=associationKey(entry);
   const choice=override||desktopPrefs.value.associations[ext]||'editor';
   if(choice==='external')return openExternalEditor(this,entry);
   if(choice==='download'){this.selection=new Set([entry.path]);return this.downloadFiles();}
   // Terminal input is keystrokes: a control character in the name (DEL, Ctrl-U, newline, ESC) would edit or run the line.
   if(choice==='terminal'&&/[\u0000-\u001f\u007f-\u009f]/.test(entry.path))return toast(t("檔案路徑含控制字元，無法帶入終端機。","The file path contains control characters, so it cannot be typed into the terminal."),true);
-  if(choice==='terminal'){this.open('terminal');return this.task('terminal',async rpc=>{await rpc('terminal-open');await rpc('terminal-write',`'${entry.path.replaceAll("'","'\\''")}'`);this.term.focus();});}
-  if(choice==='launcher'){this.open('launcher');this.commandCwd.value=parent(entry.path);this.commandInput.value=`'${entry.path.replaceAll("'","'\\''")}'`;return;}
+  if(choice==='terminal'){this.open('terminal');return this.task('terminal',async rpc=>{await rpc('terminal-open');await rpc('terminal-write',shellQuote(entry.path));this.term.focus();});}
+  if(choice==='launcher'){this.open('launcher');this.commandCwd.value=parent(entry.path);this.commandInput.value=shellQuote(entry.path);return;}
   this.open('editor');
   if(this.documents.has(entry.path)){this.switchDocument(entry.path);return Promise.resolve();}
   return this.task('editor',async(rpc,generation)=>{
     if(entry.type==='unknown'){const info=await rpc('stat',entry.path);if(info.type==='directory'){await this.loadFiles(entry.path);this.open('files');return;}}
     const file=await rpc('read',entry.path);if(generation!==this.entry.generation)return;
-    this.captureDocument();this.documents.set(file.path,{file,value:file.content,history:[file.content],index:0});this.currentDocument=file.path;this.file=file;this.editorText.value=file.content;this.editorText.disabled=false;this.updateEditor();this.tools.get('editor').status.textContent=t("已讀取裝置內容","Device content loaded");
+    this.captureDocument();this.documents.set(file.path,editorDocument(file));this.currentDocument=file.path;this.file=file;this.editorText.value=file.content;this.editorText.disabled=false;this.updateEditor();this.tools.get('editor').status.textContent=t("已讀取裝置內容","Device content loaded");
   });
 };
 DeviceApp.prototype.closeDocument=async function(){
@@ -247,24 +246,26 @@ DeviceApp.prototype.findText=function(query){if(!query||!this.file)return false;
 DeviceApp.prototype.replaceText=function(query,replacement,all){if(!query||!this.file||this.pending.has('editor'))return;if(all){this.editorText.value=this.editorText.value.split(query).join(replacement);}else{if(this.editorText.value.slice(this.editorText.selectionStart,this.editorText.selectionEnd)!==query&&!this.findText(query))return;this.editorText.setRangeText(replacement,this.editorText.selectionStart,this.editorText.selectionEnd,'end');}this.recordDocument();};
 // The same normalization the backend applies to a device path (absolute_path in crates/core/src/target.rs).
 function normalizeDevicePath(value){if(typeof value!=='string'||!value.startsWith('/'))return value;const parts=[];for(const part of value.split('/')){if(part===''||part==='.')continue;if(part==='..')parts.pop();else parts.push(part);}return '/'+parts.join('/');}
+// Save As over a path open in another tab with unsaved changes replaces that draft; ask first.
+function askDiscardOtherTab(path){return ask(t("放棄另一個分頁的未儲存變更？","Discard unsaved changes in the other tab?"),t("{path} 已在另一個分頁開啟，且有尚未儲存的變更；另存後會被取代。","{path} is open in another tab with unsaved changes. Saving over it replaces them.",{path}),{danger:true,confirm:t("放棄變更","Discard Changes")});}
 DeviceApp.prototype.saveAs=function(){if(this.offlineRefused())return;return this.task('editor',async(rpc,generation)=>{
   if(!this.file)return false;const content=this.editorText.value;const typed=await ask(t("另存新檔","Save As"),this.entry.profile.label,{input:this.file.path,confirm:t("儲存","Save")});if(!typed)return false;const path=normalizeDevicePath(typed);
   // The destination may be open in another tab; its unsaved draft and undo history are replaced.
   const draft=path!==this.currentDocument&&this.documents.get(path);
-  if(draft&&draft.value!==draft.file.content&&!await ask(t("放棄另一個分頁的未儲存變更？","Discard unsaved changes in the other tab?"),t("{path} 已在另一個分頁開啟，且有尚未儲存的變更；另存後會被取代。","{path} is open in another tab with unsaved changes. Saving over it replaces them.",{path}),{danger:true,confirm:t("放棄變更","Discard Changes")}))return false;
+  if(draft&&draft.value!==draft.file.content&&!await askDiscardOtherTab(path))return false;
   let result;const existing=await rpc('stat',path);
   if(existing.exists){if(!await ask(t("覆寫既有檔案？","Overwrite the existing file?"),path,{danger:true,confirm:t("覆寫","Overwrite")}))return false;const original=await rpc('read',path);result=await rpc('save',{path,version:original.version,content});}
   else result=await rpc('create',{path,content});
   if(generation!==this.entry.generation)return;
   // The backend may resolve the path differently than foreseen here; never replace another tab's draft unasked.
   const other=result.path!==path&&result.path!==this.currentDocument&&this.documents.get(result.path);
-  if(other&&other.value!==other.file.content&&!await ask(t("放棄另一個分頁的未儲存變更？","Discard unsaved changes in the other tab?"),t("{path} 已在另一個分頁開啟，且有尚未儲存的變更；另存後會被取代。","{path} is open in another tab with unsaved changes. Saving over it replaces them.",{path:result.path}),{danger:true,confirm:t("放棄變更","Discard Changes")})){this.tools.get('editor').status.textContent=t("已另存至 {path}；另一個分頁的未儲存變更已保留","Saved to {path}; the other tab's unsaved changes were kept",{path:result.path});return;}
-  if(generation!==this.entry.generation)return;this.captureDocument();this.documents.set(result.path,{file:result,value:content,history:[content],index:0});this.currentDocument=result.path;this.file=result;this.editorText.value=content;this.updateEditor();this.tools.get('editor').status.textContent=t("已另存新檔","Saved as a new file");
+  if(other&&other.value!==other.file.content&&!await askDiscardOtherTab(result.path)){this.tools.get('editor').status.textContent=t("已另存至 {path}；另一個分頁的未儲存變更已保留","Saved to {path}; the other tab's unsaved changes were kept",{path:result.path});return;}
+  if(generation!==this.entry.generation)return;this.captureDocument();this.documents.set(result.path,editorDocument(result,content));this.currentDocument=result.path;this.file=result;this.editorText.value=content;this.updateEditor();this.tools.get('editor').status.textContent=t("已另存新檔","Saved as a new file");
 });};
 // Refresh really rereads the current file instead of selecting its existing tab.
 DeviceApp.prototype.reloadEditorFile=function(){return this.offlineRefused()||this.task('editor',async(rpc,generation)=>{
   if(!this.file)return false;const path=this.file.path;if(this.file.content!==this.editorText.value&&!await ask(t("放棄目前檔案的變更？","Discard changes to the current file?"),path,{danger:true,confirm:t("重新讀取","Reload")}))return false;
-  const file=await rpc('read',path);if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,{file,value:file.content,history:[file.content],index:0});this.updateEditor();this.tools.get('editor').status.textContent=t("已重新讀取裝置內容","Device content reloaded");
+  const file=await rpc('read',path);if(generation!==this.entry.generation)return;this.file=file;this.editorText.value=file.content;this.documents.set(path,editorDocument(file));this.updateEditor();this.tools.get('editor').status.textContent=t("已重新讀取裝置內容","Device content reloaded");
 });};
 
 DeviceApp.prototype.updateSelection=function(){for(const row of this.files.children){const selected=this.selection.has(row.dataset.path);row.classList.toggle('selected',selected);row.setAttribute('aria-selected',String(selected));}this.selectionCount.textContent=t("{count} 已選取","{count} selected",{count:this.selection.size});};
@@ -278,4 +279,4 @@ DeviceApp.prototype.buildFilesContextMenu=function(){
     action(t("貼上","Paste"),()=>this.pasteFiles());action(t("新增檔案…","New File…"),()=>this.newItem(false));action(t("新增資料夾…","New Folder…"),()=>this.newItem(true));showMenu(menu,event.clientX,event.clientY);
   };
 };
-DeviceApp.prototype.uploadFolder=function(){if(this.offlineRefused())return;return work(t("選擇上傳資料夾…","Choose a folder to upload…"),async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const folder=await api['device-pick-folder']();if(!folder)return;const local=await api['device-connect']({type:'local'});await this.transferFiles({id:local.profile.id,generation:local.generation},[folder],false,destination,directory);});};
+DeviceApp.prototype.uploadFolder=function(){if(this.offlineRefused())return;return work(t("選擇上傳資料夾…","Choose a folder to upload…"),async()=>{const destination=sessionReference(this),directory=this.currentDirectory();const folder=await api['device-pick-folder']();if(!folder)return;const local=await localSessionReference();await this.transferFiles(local,[folder],false,destination,directory);});};

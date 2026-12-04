@@ -34,7 +34,7 @@
     // ---- 1. open a serial profile; the terminal shows the console ----
     step(1, 'open a serial profile to the console port');
     const local = await api['device-connect']({ type: 'local' });
-    const config = JSON.parse((await api['device-request']({ id: local.profile.id, generation: local.generation, command: 'read', payload: `${window.__smokeRoot}/serial-desktop.json` })).content);
+    const config = JSON.parse((await api['device-request']({ apiVersion: 1, session: { id: local.profile.id, generation: local.generation }, operation: 'files.read', input: `${window.__smokeRoot}/serial-desktop.json` })).content);
     openConnect();
     const form = document.querySelector('#connect-form');
     check(document.querySelector('#connection-dialog').open, 'Connection dialog did not open');

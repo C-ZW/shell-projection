@@ -1,6 +1,8 @@
 'use strict';
 // Device windows retain their own profile and generation; focus never routes IPC.
 const deviceApps = { entries: [], runtimes: new Map(), selected: null, revision: 0, dirtyWrites: new Set() };
+// A device's tool windows: the system menu opens them for the selected device, and each Device Menu lists the others.
+const deviceTools = ['files', 'editor', 'launcher', 'processes', 'terminal'];
 // DeviceApp is completed by device-files.js and device-history.js. Until every renderer script has run
 // (DOMContentLoaded follows the last parser-blocking script), the device list is not loaded, so no
 // shortcut exists and no device runtime can be created from a half-defined DeviceApp.
@@ -68,13 +70,15 @@ function openDevice(entry) {
   return runtime;
 }
 function deviceTool(view) {
-  if (!['files', 'editor', 'launcher', 'processes', 'terminal'].includes(view)) return false;
+  if (!deviceTools.includes(view)) return false;
   const runtime = deviceApps.runtimes.get(deviceApps.selected);
   if (!runtime) {
     showView('settings'); toast(t("先開啟要操作的裝置","Open the device you want to use first.")); return true;
   }
   runtime.open(view); return true;
 }
+// DeviceApp.rpc short name -> core operation name (scripts/check-operation-names.cjs compares it with the Rust sources).
+const deviceOperationNames = { list:'files.list', read:'files.read', stat:'files.stat', save:'files.write', create:'files.create', chmod:'files.chmod', mkdir:'files.mkdir', rename:'files.rename', remove:'files.remove', processes:'processes.list', terminate:'processes.terminate', run:'programs.run', 'terminal-open':'terminal.open', 'terminal-write':'terminal.write', 'terminal-resize':'terminal.resize', 'serial-probe':'serial.probe' };
 class DeviceApp {
   constructor(entry) {
     this.entry = entry; this.id = entry.profile.id; this.editorId = `device-${this.id}-editor`;
@@ -100,18 +104,32 @@ class DeviceApp {
   }
   async task(tool, action) {
     if (this.pending.has(tool)) return;
-    this.pending.add(tool); const generation = this.entry.generation;
-    const editor = tool === 'editor' ? this.editorText : null;
-    const wasReadOnly = editor?.readOnly;
-    if (editor) editor.readOnly = true;
-    const status = this.tools.get(tool)?.status;
-    const previousStatus = status?.textContent, runningStatus = t("執行中…","Running…");
-    if (status) status.textContent = runningStatus;
-    try {
-      const result = await action((command, payload) => this.rpc(command, payload, generation), generation);
-      if (result === false && status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
-    } catch (error) { if (status) status.textContent = error.message; toast(`${this.entry.profile.label}: ${error.message}`, true); }
-    finally { if (editor) editor.readOnly = wasReadOnly; this.pending.delete(tool); this.updateEditor(); }
+    const generation = this.entry.generation;
+    const run = async () => {
+      const status = this.tools.get(tool)?.status;
+      const previousStatus = status?.textContent, runningStatus = t("執行中…","Running…");
+      if (status) status.textContent = runningStatus;
+      try {
+        const result = await action((command, payload) => this.rpc(command, payload, generation), generation);
+        if (result === false && status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
+      } catch (error) { this.fail(tool, error); }
+    };
+    if (tool === 'editor') return this.lockEditor(run);
+    this.pending.add(tool);
+    try { await run(); } finally { this.pending.delete(tool); this.updateEditor(); }
+  }
+  setStatus(tool, text) { const status = this.tools.get(tool)?.status; if (status) status.textContent = text; }
+  // A failed operation: the tool's status line keeps the message and the shared error display shows it.
+  fail(tool, error) { this.setStatus(tool, error.message); toast(`${this.entry.profile.label}: ${error.message}`, true); }
+  // Refuses, with a notice, while the editor lock is held.
+  editorBusy() { if (!this.pending.has('editor')) return false; toast(t("正在處理編輯器操作","An editor operation is running.")); return true; }
+  // The editor lock: while action runs no other editor task starts and the text cannot be typed into.
+  // Editor tasks hold it, and so do history and snapshot restores (device-history.js) while they reread files.
+  async lockEditor(action) {
+    const editor = this.editorText, wasReadOnly = editor?.readOnly;
+    this.pending.add('editor'); if (editor) editor.readOnly = true;
+    try { return await action(); }
+    finally { if (editor) editor.readOnly = wasReadOnly; this.pending.delete('editor'); this.updateEditor(); }
   }
   create(view) {
     const id = `device-${this.id}-${view}`, title = `${deviceLocation(this.entry.profile).kind} · ${this.entry.profile.label} — ${names[view]}`;
@@ -125,7 +143,7 @@ class DeviceApp {
     identity.append(element('strong', location.address), element('small', location.local ? t("此視窗中的檔案與命令都在這台 Mac","Files and commands in this window belong to this Mac") : t("此視窗中的檔案與命令都在此裝置","Files and commands in this window belong to this device")));
     const connection = element('span', deviceConnectionLabel(this.entry), 'device-connection');
     toolbar.append(badge, identity, connection, button(t("裝置選單 ▾","Device Menu ▾"), event => deviceMenu(event, [
-      ...['files', 'editor', 'launcher', 'processes', 'terminal'].filter(tool => tool !== view).map(tool => [names[tool], () => this.open(tool)]),
+      ...deviceTools.filter(tool => tool !== view).map(tool => [names[tool], () => this.open(tool)]),
       ...(this.entry.profile.type === 'serial' && this.online ? [[t("回到主控台","Back to Console"), () => this.backToConsole()]] : []),
       [names.snapshots, () => this.open('snapshots')], [t("連線…","Connect…"), () => openConnect(this.entry.profile)], [t("中斷連線","Disconnect"), () => this.disconnect()]
     ])));
@@ -133,6 +151,7 @@ class DeviceApp {
     body.append(toolbar); node.append(body); $('#window-layer').append(node); windows.register(id, title, view === 'files' ? 'folder' : view, node);
     const result = { id, node, body, status, connection }; this.tools.set(view, result);
     const dockWindow = windows.windows.get(id);
+    dockWindow.device = this.id; // focusing the window selects this device (onFocus in app.js)
     const toolLabel = {files:t("檔案","File"),editor:t("編輯器","Editor"),launcher:t("執行命令","Run Command"),processes:t("程序","Processes"),terminal:t("終端機","Terminal")}[view] || names[view];
     dockWindow.dockLabel = `${this.entry.profile.label} · ${toolLabel}`;
     dockWindow.dockTitle = `${this.entry.profile.label} · ${names[view]} · ${location.address}`;
@@ -140,12 +159,10 @@ class DeviceApp {
       if (this.pending.has(view)) { toast(t("操作執行中，請稍候","An operation is running. Please wait.")); return false; }
       if (view === 'editor' && this.dirty()) {
         if (!await ask(t("關閉 {device} 的編輯器？","Close the editor for {device}?",{device:this.entry.profile.label}), t("未儲存的內容將被放棄，裝置連線保持。","Unsaved edits will be discarded. The device will stay connected."), { danger: true, confirm: t("放棄變更","Discard Changes") })) return false;
-        this.discardDocuments?.(); this.editorText.value = this.file.content; this.updateEditor(); await trackDeviceDirty(this.editorId, false);
+        this.discardDocuments(); this.editorText.value = this.file.content; this.updateEditor(); await trackDeviceDirty(this.editorId, false);
       }
       return true;
     };
-    node.addEventListener('pointerdown', () => deviceApps.selected = this.id);
-    node.addEventListener('focusin', () => deviceApps.selected = this.id);
     if (view === 'files') this.buildFiles(body);
     if (view === 'editor') this.buildEditor(body);
     if (view === 'launcher') this.buildLauncher(body);
@@ -156,7 +173,6 @@ class DeviceApp {
     body.append(status); return result;
   }
   open(view) {
-    deviceApps.selected = this.id;
     const tool = this.tools.get(view) || this.create(view); windows.open(tool.id);
     if (view === 'files' && !this.listing && this.online) this.loadFiles(this.entry.info.home);
     if (view === 'terminal') requestAnimationFrame(() => this.fit?.fit());

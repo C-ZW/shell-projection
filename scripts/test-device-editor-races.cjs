@@ -74,7 +74,7 @@ function load({ loading = false } = {}) {
   const windowsStub = {
     windows: new Map(),
     register(id, _title, _icon, node) { this.windows.set(id, { node, open: false }); },
-    maximize() {}, applyRect() {}, open(id) { const w = this.windows.get(id); if (w) w.open = true; },
+    restoreRect() {}, open(id) { const w = this.windows.get(id); if (w) w.open = true; },
   };
   // PC-side list reads answer at once; everything else waits for the test to answer it.
   const automatic = { 'history.files': { files: [] }, 'history.versions': { versions: [] }, 'history.snapshots': { snapshots: [] } };
@@ -104,7 +104,7 @@ function load({ loading = false } = {}) {
     Option: class extends FakeElement { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
     Event: class { constructor(type) { this.type = type; } },
     names: { files: 'Files', editor: 'Editor', launcher: 'Run', processes: 'Processes', terminal: 'Terminal' },
-    windows: windowsStub, deviceOperationNames: rendererMap(),
+    windows: windowsStub,
     bytes: value => `${value} B`, date: value => String(value), join: (dir, name) => `${dir === '/' ? '' : dir}/${name}`,
     parent: value => value.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/', drawIcon() {}, drawFileIcon() {},
     displayFileType: type => type, closeMenus() {}, showMenu() {}, openConnect() {}, desktopAction() {}, showView() {},
@@ -185,9 +185,9 @@ const tests = {
     assert.deepEqual(labels(r.fileActions).slice(-2), ['搜尋與篩選', '歷史版本']);
     assert.equal(typeof r.files.oncontextmenu, 'function');
   },
-  // The aliases in bridge.js reach the backend as canonical names; a lost alias would send "save".
+  // The aliases in device-apps.js reach the backend as canonical names; a lost alias would send "save".
   // (check-operation-names.cjs compares the same map with the Rust sources.)
-  async 'device requests carry the canonical operation names from bridge.js'() {
+  async 'device requests carry the canonical operation names from device-apps.js'() {
     const h = setup(), r = h.runtime, map = rendererMap();
     await h.open('/a.txt', 'one\n');
     h.type('two\n');

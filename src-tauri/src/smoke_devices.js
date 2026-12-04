@@ -6,7 +6,7 @@
     check(document.querySelector('.dock').hidden&&!document.querySelector('#window-dock button'),'Dock starts empty before device tools open');
     // The local driver reads test configuration only; it is not a remote GUI dependency.
     const local = await api['device-connect']({ type: 'local' });
-    const configs = JSON.parse((await api['device-request']({ id: local.profile.id, generation: local.generation, command: 'read', payload: `${window.__smokeRoot}/devices.json` })).content);
+    const configs = JSON.parse((await api['device-request']({ apiVersion: 1, session: { id: local.profile.id, generation: local.generation }, operation: 'files.read', input: `${window.__smokeRoot}/devices.json` })).content);
     const a = await api['device-connect'](configs[0]), b = await api['device-connect'](configs[1]);
     check(a.profile.id !== b.profile.id, 'distinct device identities');
     const described=await api['device-operations']({session:{id:a.profile.id,generation:a.generation},includeUnsupported:true});
@@ -14,7 +14,7 @@
     check(described.operations.some(op=>op.descriptor.operation==='files.chunk'&&!op.capability.supported),'desktop transfer adapter boundary');
     const appDescription=await api['custom-operations'](structuredClone(customTemplates.blank));
     check(appDescription.operations[0].descriptor.source==='read'&&appDescription.operations[0].targetAlias==='device','desktop custom App descriptor');
-    const rpc = (entry, command, payload) => api['device-request']({ id: entry.profile.id, generation: entry.generation, command, payload });
+    const rpc = (entry, command, payload) => api['device-request']({ apiVersion: 1, session: { id: entry.profile.id, generation: entry.generation }, operation: deviceOperationNames[command] || command, input: payload ?? null });
     const path = '/home/fixture/Desktop/device.txt';
     check((await rpc(a, 'read', path)).content === 'A original\n', 'A content');
     check((await rpc(b, 'read', path)).content === 'B original\n', 'B content');

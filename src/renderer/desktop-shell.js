@@ -81,8 +81,10 @@ class DesktopWindowManager {
       const text = document.createElement('span'); text.textContent = label; title.append(icon, text);
       header.append(controls, title); node.prepend(header);
       const initial = { x: 135 + index * 30, y: 48 + index * 24, width: id === 'settings' ? 600 : 920, height: id === 'settings' ? 565 : 580 };
-      this.windows.set(id, { node, label, title: text, icon: iconType, open: false, minimized: false, maximized: false, rect: initial });
-      this.applyRect(id);
+      const w = { node, label, title: text, icon: iconType, open: false, minimized: false, maximized: false, rect: initial };
+      this.windows.set(id, w);
+      this.applyRect(id); this.restoreRect(id);
+      node.addEventListener('pointerup', () => this.onRectChange?.(id, w));
       node.addEventListener('pointerdown', () => this.focus(id));
       node.addEventListener('focusin', () => this.focus(id, false));
       header.addEventListener('pointerdown', event => { if (!event.target.closest('button')) this.drag(event, id); });
@@ -122,7 +124,13 @@ class DesktopWindowManager {
     finally { w.closing = false; }
   }
   minimize(id) { const w = this.windows.get(id); w.minimized = true; w.node.hidden = true; this.nextFocus(id); this.syncDock(); }
-  maximize(id) { const w = this.windows.get(id); w.maximized = !w.maximized; this.applyRect(id); this.focus(id); }
+  maximize(id) { const w = this.windows.get(id); w.maximized = !w.maximized; this.applyRect(id); this.focus(id); this.onRectChange?.(id, w); }
+  // Saved geometry: device-files.js sets savedRect(id) and onRectChange(id, w) (desktopPrefs.value.windows)
+  // and calls restoreRect for every window once the preferences have loaded.
+  restoreRect(id) {
+    const w = this.windows.get(id), rect = this.savedRect?.(id); if (!rect) return;
+    w.rect = { x: rect.x, y: rect.y, width: rect.width, height: rect.height }; w.maximized = Boolean(rect.maximized); this.applyRect(id);
+  }
   nextFocus(except) {
     const next = [...this.windows.entries()].filter(([id, w]) => id !== except && w.open && !w.minimized).sort((a, b) => Number(b[1].node.style.zIndex) - Number(a[1].node.style.zIndex))[0];
     if (next) this.focus(next[0]); else { this.active = null; for (const w of this.windows.values()) w.node.classList.remove('focused'); this.onFocus('desktop'); }
