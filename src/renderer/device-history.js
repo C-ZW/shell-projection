@@ -286,10 +286,8 @@ DeviceApp.prototype.historyRestore = function() {
     const input = { version: version.id };
     // A diff against the device taken in this window guards against a concurrent change.
     if (ui.lastDiff?.version === version.id && ui.lastDiff.sha !== undefined) input.expected = { [path]: ui.lastDiff.sha };
-    const editor = this.editorText, wasReadOnly = editor?.readOnly;
-    this.pending.add('editor'); if (editor) editor.readOnly = true;
     let outcome, modeError = '', reloadError = null, warning = '';
-    try {
+    await this.lockEditor(async () => {
       const result = await historyBusy(ui.progress, () => this.hist('write', 'history.restore', input, generation));
       const entry = result.results[0];
       if (entry.outcome === 'failed') throw Object.assign(new Error(localizeError(entry.error?.message || t("還原失敗","Restore failed"), entry.error?.code)), { code: entry.error?.code });
@@ -298,7 +296,7 @@ DeviceApp.prototype.historyRestore = function() {
       // Reread while the editor is still locked, so nothing typed meanwhile is replaced.
       // A failed reread (for example a binary file) does not undo the restore on the device.
       if (generation === this.entry.generation) await this.historyReloadDocument(path, outcome === 'partial' ? 'restored' : outcome, generation).catch(error => { reloadError = error; });
-    } finally { this.pending.delete('editor'); if (editor) editor.readOnly = wasReadOnly; this.updateEditor(); }
+    });
     if (reloadError) this.historyStatus('editor', t("裝置上的檔案已還原，但無法重新讀取到編輯器：{error}","The file was restored on the device but could not be reloaded into the editor: {error}",{error:reloadError.message}));
     this.historyStatus('history', ({ restored: t("已還原","Restored"), deleted: t("已刪除裝置上的檔案","Deleted the file on the device"), unchanged: t("內容已相同，未變更","Already identical; nothing changed"), partial: t("內容已還原，但權限未還原：{error}","Content restored, but permissions were not restored: {error}",{error:modeError}) })[outcome] || outcome);
     const warned = warning ? t("歷史記錄警告：{warning}","History warning: {warning}",{warning}) : '';
@@ -503,10 +501,8 @@ DeviceApp.prototype.snapshotRestore = function() {
     if (this.pending.has('editor')) { toast(t("正在處理編輯器操作","An editor operation is running.")); return false; }
     if (this.editorDirtyUnder(paths)) { toast(dirty, true); return false; }
     // Open files are reloaded afterwards; the editor stays locked until then.
-    const editor = this.editorText, wasReadOnly = editor?.readOnly;
-    this.pending.add('editor'); if (editor) editor.readOnly = true;
     let result, failed = 0, warned = 0;
-    try {
+    const locked = await this.lockEditor(async () => {
       // Each path is only written if it still matches what the comparison showed.
       // Added files are deleted only against the hash the comparison showed (the core refuses otherwise).
       const expected = {};
@@ -523,7 +519,8 @@ DeviceApp.prototype.snapshotRestore = function() {
       }
       // A path whose restore failed keeps its tab as it is.
       for (const path of paths) if (this.documents?.has(path)) { const outcome = result.results.find(entry => entry.path === path)?.outcome; if (!outcome || outcome === 'failed') continue; await this.historyReloadDocument(path, outcome === 'partial' ? 'restored' : outcome, generation).catch(() => {}); }
-    } finally { this.pending.delete('editor'); if (editor) editor.readOnly = wasReadOnly; this.updateEditor(); }
+    });
+    if (locked === false) return false;
     const message = t("還原完成：{ok} 成功，{failed} 失敗","Restore finished: {ok} succeeded, {failed} failed",{ok:result.results.length - failed,failed});
     const shown = warned ? `${message} · ${t("{count} 個項目有歷史記錄警告，詳見還原結果","{count} with history warnings; see the restore results",{count:warned})}` : message;
     this.historyStatus('snapshots', shown); toast(shown, failed > 0 || warned > 0);

@@ -104,18 +104,27 @@ class DeviceApp {
   }
   async task(tool, action) {
     if (this.pending.has(tool)) return;
-    this.pending.add(tool); const generation = this.entry.generation;
-    const editor = tool === 'editor' ? this.editorText : null;
-    const wasReadOnly = editor?.readOnly;
-    if (editor) editor.readOnly = true;
-    const status = this.tools.get(tool)?.status;
-    const previousStatus = status?.textContent, runningStatus = t("執行中…","Running…");
-    if (status) status.textContent = runningStatus;
-    try {
-      const result = await action((command, payload) => this.rpc(command, payload, generation), generation);
-      if (result === false && status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
-    } catch (error) { if (status) status.textContent = error.message; toast(`${this.entry.profile.label}: ${error.message}`, true); }
-    finally { if (editor) editor.readOnly = wasReadOnly; this.pending.delete(tool); this.updateEditor(); }
+    const generation = this.entry.generation;
+    const run = async () => {
+      const status = this.tools.get(tool)?.status;
+      const previousStatus = status?.textContent, runningStatus = t("執行中…","Running…");
+      if (status) status.textContent = runningStatus;
+      try {
+        const result = await action((command, payload) => this.rpc(command, payload, generation), generation);
+        if (result === false && status?.textContent === runningStatus && generation === this.entry.generation) status.textContent = previousStatus;
+      } catch (error) { if (status) status.textContent = error.message; toast(`${this.entry.profile.label}: ${error.message}`, true); }
+    };
+    if (tool === 'editor') return this.lockEditor(run);
+    this.pending.add(tool);
+    try { await run(); } finally { this.pending.delete(tool); this.updateEditor(); }
+  }
+  // The editor lock: while action runs no other editor task starts and the text cannot be typed into.
+  // Editor tasks hold it, and so do history and snapshot restores (device-history.js) while they reread files.
+  async lockEditor(action) {
+    const editor = this.editorText, wasReadOnly = editor?.readOnly;
+    this.pending.add('editor'); if (editor) editor.readOnly = true;
+    try { return await action(); }
+    finally { if (editor) editor.readOnly = wasReadOnly; this.pending.delete('editor'); this.updateEditor(); }
   }
   create(view) {
     const id = `device-${this.id}-${view}`, title = `${deviceLocation(this.entry.profile).kind} · ${this.entry.profile.label} — ${names[view]}`;
