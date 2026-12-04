@@ -129,6 +129,8 @@ struct Faults {
     drop_s: AtomicU32,
     /// Drop the next guarded frame written by the host (the run request).
     drop_guarded: AtomicBool,
+    /// Drop the next join of a staged upload written by the host.
+    drop_join: AtomicBool,
     /// Damage the next N target frames of this kind (inserts ESC after the
     /// kind byte, so the frame no longer parses).
     mangle_kind: AtomicU8,
@@ -651,9 +653,10 @@ struct TestLink {
     last: Instant,
     pending_rs: bool,
     dropping: bool,
-    // A write of the guarded line is being discarded (the transport writes
-    // a line in several pieces).
-    dropping_tx: bool,
+    // A write of the guarded line or of a join is being discarded until a
+    // piece that ends with this (the transport writes a line in several
+    // pieces).
+    dropping_tx: Option<&'static [u8]>,
     // The line written so far (since the last CR, before injected faults).
     // The transport writes a line in pieces of varying size; the hooks
     // below look at the whole line, not at one piece.
@@ -1204,15 +1207,23 @@ impl SerialLink for TestLink {
             && GUARDED.starts_with(&line[..line.len().min(GUARDED.len())])
             && f.drop_guarded.swap(false, Ordering::SeqCst)
         {
-            self.dropping_tx = true;
+            // The guarded frame ends with ":\r:\r"; drop it whole.
+            self.dropping_tx = Some(b":\r:\r");
+        }
+        // The join of a staged upload is the only line that starts like
+        // this (the first piece holds it whole); it ends with its one CR.
+        const JOIN: &[u8] = b"x=${_spd:?}/";
+        if start == 0 && line.starts_with(JOIN) && f.drop_join.swap(false, Ordering::SeqCst) {
+            self.dropping_tx = Some(b"\r");
         }
         self.learn_session_id();
         if let Some(end) = self.line.iter().rposition(|b| *b == b'\r') {
             self.line.drain(..=end);
         }
-        if self.dropping_tx {
-            // The guarded frame ends with ":\r:\r"; drop it whole.
-            self.dropping_tx = !data.ends_with(b":\r:\r");
+        if let Some(end) = self.dropping_tx {
+            if data.ends_with(end) {
+                self.dropping_tx = None;
+            }
             self.tx_pinged = false;
             return Ok(());
         }
@@ -1435,8 +1446,9 @@ fn open_pty() -> (OwnedFd, OwnedFd) {
     }
 }
 
-/// Starts an interactive `/bin/sh` with `slave` as its controlling tty.
-fn spawn_on(slave: &OwnedFd, dir: &Path, tmpdir: &Path, profile: Profile) -> Child {
+/// Starts an interactive `/bin/sh` with `slave` as its controlling tty and
+/// `path` (see `path_for`) as its PATH.
+fn spawn_on(slave: &OwnedFd, dir: &Path, tmpdir: &Path, path: &str) -> Child {
     // The session leader is a tiny "init" that respawns the login shell,
     // printing a banner first if one was left in `$HOME/.next-banner`. Only
     // the inner shell is ever killed: on macOS the death of the session
@@ -1451,7 +1463,7 @@ fn spawn_on(slave: &OwnedFd, dir: &Path, tmpdir: &Path, profile: Profile) -> Chi
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave.try_clone().unwrap()))
         .env_clear()
-        .env("PATH", path_for(dir, profile))
+        .env("PATH", path)
         .env("HOME", dir)
         .env("TMPDIR", tmpdir)
         .env("PS1", "test$ ")
@@ -1494,7 +1506,7 @@ fn test_link(master: OwnedFd, faults: Arc<Faults>, rawlog: Arc<Mutex<RawLog>>) -
         last: Instant::now(),
         pending_rs: false,
         dropping: false,
-        dropping_tx: false,
+        dropping_tx: None,
         line: Vec::new(),
         mangle: 0,
         rx_frames: 0,
@@ -1546,6 +1558,9 @@ struct Opts {
     /// TMPDIR (staging candidate) other than `dir`.
     tmpdir: Option<PathBuf>,
     takeover: bool,
+    /// A target slow to join a staged upload (slow flash, say): appending
+    /// each staged piece takes this long more (see `slow_join_path`).
+    slow_join: Option<Duration>,
 }
 impl Default for Opts {
     fn default() -> Self {
@@ -1557,8 +1572,29 @@ impl Default for Opts {
             dir: None,
             tmpdir: None,
             takeover: true,
+            slow_join: None,
         }
     }
+}
+
+/// `path` with a directory in front whose `cat` sleeps `delay` before
+/// copying a staged upload piece (`<run>.s.<n>`, `<run>.i.<n>`, `g.<n>`),
+/// which only the transport's join of an upload reads, and is the real
+/// `cat` otherwise. Time on the target, not load on the machine.
+fn slow_join_path(dir: &Path, path: &str, delay: Duration) -> String {
+    let bin = dir.join(".slow-join");
+    fs::create_dir_all(&bin).unwrap();
+    let cat = bin.join("cat");
+    fs::write(
+        &cat,
+        format!(
+            "#!/bin/sh\ncase $1 in */[0-9]*.[si].[0-9]*|*/g.[0-9]*) /bin/sleep {:.3};; esac\nexec /bin/cat \"$@\"\n",
+            delay.as_secs_f64()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cat, fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{path}", bin.display())
 }
 
 fn build(opts: Opts) -> Rig {
@@ -1576,8 +1612,12 @@ fn build(opts: Opts) -> Rig {
     };
     let tmpdir = opts.tmpdir.unwrap_or_else(|| dir.clone());
     let profile = opts.profile;
+    let mut path = path_for(&dir, profile);
+    if let Some(delay) = opts.slow_join {
+        path = slow_join_path(&dir, &path, delay);
+    }
     let (master, slave) = open_pty();
-    let child = spawn_on(&slave, &dir, &tmpdir, profile);
+    let child = spawn_on(&slave, &dir, &tmpdir, &path);
     faults.baud.store(opts.baud, Ordering::SeqCst);
     let config = SerialConfig {
         baud: if opts.baud == 0 { 115200 } else { opts.baud },
@@ -2785,6 +2825,88 @@ fn serial_full_staging_area_is_reported_and_keeps_the_session() {
     let target = r.dir.join("big2.bin");
     write_binary(&r.driver, target.to_str().unwrap(), &data).unwrap();
     assert_eq!(fs::read(&target).unwrap(), data);
+}
+
+/// A target that joins the pieces of a staged upload slowly (slow flash; a
+/// slow CI disk image once) is busy, not silent: the join must not be taken
+/// for a lost reply. Here each piece takes 60 ms more to append, so joining
+/// the 30 to 40 pieces of this write takes over 2 s, well past the latency
+/// plus any fixed allowance per piece; a retry would take as long again
+/// (the join starts over), so it could never succeed.
+#[test]
+fn serial_slow_join_of_an_upload_is_awaited_full_toolset() {
+    slow_join(Profile::Full, 16 * 1024);
+}
+#[test]
+fn serial_slow_join_of_an_upload_is_awaited_bare_toolset() {
+    slow_join(Profile::Bare, 8 * 1024);
+}
+fn slow_join(profile: Profile, size: usize) {
+    let r = build(Opts {
+        profile,
+        latency: Duration::from_millis(700),
+        slow_join: Some(Duration::from_millis(60)),
+        ..Opts::default()
+    });
+    let data = random_bytes(&r.faults, size);
+    let target = r.dir.join("slow.bin");
+    let probes = r.faults.probes.load(Ordering::SeqCst);
+    let started = Instant::now();
+    write_binary(&r.driver, target.to_str().unwrap(), &data).unwrap();
+    eprintln!("{profile:?}: write took {:?}", started.elapsed());
+    assert_eq!(fs::read(&target).unwrap(), data, "{profile:?}");
+    // No resync (Ctrl-U, Ctrl-C, probe) at all: nothing was taken for lost.
+    assert_eq!(
+        r.faults.probes.load(Ordering::SeqCst),
+        probes,
+        "{profile:?}: a slow join was taken for a lost reply"
+    );
+}
+
+/// Waiting for a slow join must not hide a join request that was lost: it
+/// prints no progress, so it times out after the latency like any other
+/// request, and the join sent again (it starts over) succeeds.
+#[test]
+fn serial_lost_join_of_a_slow_upload_is_sent_again() {
+    let r = build(Opts {
+        latency: Duration::from_millis(700),
+        slow_join: Some(Duration::from_millis(60)),
+        ..Opts::default()
+    });
+    let data = random_bytes(&r.faults, 16 * 1024);
+    let target = r.dir.join("slow.bin");
+    let path = target.to_str().unwrap();
+    r.driver
+        .write
+        .invoke(W::Create, json!({"path":path,"content":""}))
+        .unwrap();
+    let probes = r.faults.probes.load(Ordering::SeqCst);
+    r.faults.drop_join.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    r.driver
+        .write
+        .invoke(
+            W::Append,
+            json!({"path":path,"offset":0,"data":STANDARD.encode(&data)}),
+        )
+        .unwrap();
+    eprintln!("append took {:?}", started.elapsed());
+    assert!(
+        !r.faults.drop_join.load(Ordering::SeqCst),
+        "no join was sent"
+    );
+    assert!(
+        r.faults.probes.load(Ordering::SeqCst) > probes,
+        "the lost join was never noticed"
+    );
+    assert_eq!(fs::read(&target).unwrap(), data);
+    // Uploading the pieces, one timeout at the latency, a resync and a
+    // slow join of about 2.5 s: well under this.
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// Without a checksum tool, staged files are verified by reading them back.
