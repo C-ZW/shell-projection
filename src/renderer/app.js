@@ -2,7 +2,7 @@
 const api = window.projection;
 const $ = selector => document.querySelector(selector);
 const state = { busy: 0 };
-const names = { desktop: t("桌面","Desktop"), files: t("檔案管理器","File Manager"), editor: t("文字編輯器","Text Editor"), launcher: t("執行命令","Run Command"), processes: t("工作管理員","Task Manager"), terminal: t("終端機","Terminal"), settings: t("系統設定","Settings"), webapps: t("網頁應用","Web Apps"), customapps: t("自訂 App","Custom Apps"), appbuilder: t("App 編輯器","App Builder") };
+const names = { desktop: t("桌面","Desktop"), files: t("檔案管理器","File Manager"), editor: t("文字編輯器","Text Editor"), launcher: t("執行命令","Run Command"), processes: t("工作管理員","Task Manager"), terminal: t("終端機","Terminal") };
 let toastTimer, actionResolve;
 function toast(message, error = false) { clearTimeout(toastTimer); $('#toast').textContent = message; $('#toast').className = error ? 'error' : ''; $('#toast').hidden = false; toastTimer = setTimeout(() => $('#toast').hidden = true, error ? 12000 : 5000); }
 async function work(label, fn) { state.busy++; $('#activity').textContent = label; try { return await fn(); } catch (error) { toast(error.message, true); } finally { state.busy--; $('#activity').textContent = state.busy ? t("操作處理中…","Working…") : t("準備就緒","Ready"); } }
@@ -32,7 +32,6 @@ const windows = new DesktopWindowManager({
 function showView(view) {
   closeMenus();
   if (deviceTool(view)) return;
-  if (view === 'desktop') { windows.showDesktop(); return; }
   windows.open(view);
 }
 document.querySelectorAll('[data-view]').forEach(el => el.addEventListener('click', () => showView(el.dataset.view)));
