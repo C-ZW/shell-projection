@@ -4,15 +4,15 @@
 //! identifier in `src-tauri/tauri.conf.json`, which is
 //! `$HOME/Library/Application Support/<identifier>` on macOS and
 //! `$XDG_DATA_HOME/<identifier>` (default `$HOME/.local/share/<identifier>`)
-//! elsewhere; `crates/core` (`html_apps::default_directory`) resolves the same
-//! default. In debug builds `SHELL_PROJECTION_SMOKE=<root>` makes it
+//! elsewhere. It is `crates/core`'s `html_apps::data_directory`, the one
+//! resolution the MCP server uses too. In debug builds `SHELL_PROJECTION_SMOKE=<root>` makes it
 //! `<root>/profile`, as on the desktop. `SHELL_PROJECTION_APP_DIR` is passed to
 //! the service unchanged (history and HTML-app store), as the desktop does.
 use std::{ffi::OsString, path::PathBuf};
 
 pub const DEFAULT_PORT: u16 = 47321;
 /// `identifier` in `src-tauri/tauri.conf.json`.
-pub const APP_IDENTIFIER: &str = "dev.shell-projection.desktop";
+pub const APP_IDENTIFIER: &str = shell_projection_core::html_apps::APP_IDENTIFIER;
 
 pub const USAGE: &str = "\
 Usage: shell-projection-web [--port PORT] [--url-file PATH]
@@ -80,24 +80,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
     Ok(Command::Run(options))
 }
 
-fn non_empty(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
 /// The desktop's application data directory (see the module docs).
 pub fn desktop_data_dir() -> Result<PathBuf, String> {
-    #[cfg(not(target_os = "macos"))]
-    if let Some(data) = non_empty("XDG_DATA_HOME").filter(|path| path.is_absolute()) {
-        return Ok(data.join(APP_IDENTIFIER));
-    }
-    let home = non_empty("HOME").ok_or("HOME is not set; cannot find the profile folder")?;
-    #[cfg(target_os = "macos")]
-    let data = home.join("Library/Application Support");
-    #[cfg(not(target_os = "macos"))]
-    let data = home.join(".local/share");
-    Ok(data.join(APP_IDENTIFIER))
+    shell_projection_core::html_apps::data_directory()
 }
 
 /// Where the service keeps its state.
@@ -178,17 +163,15 @@ mod tests {
     }
 
     #[test]
-    fn the_data_directory_is_the_one_core_and_the_desktop_use() {
-        // core's default answers the override first, and (outside macOS) does
-        // not read XDG_DATA_HOME: compare only where both apply.
-        if std::env::var_os("SHELL_PROJECTION_APP_DIR").is_some()
-            || (cfg!(not(target_os = "macos")) && std::env::var_os("XDG_DATA_HOME").is_some())
-        {
-            return;
+    fn the_data_directory_is_the_one_core_resolves_for_every_front_end() {
+        // Both name the desktop's folder; only SHELL_PROJECTION_APP_DIR differs.
+        let directory = desktop_data_dir().unwrap();
+        assert!(directory.ends_with(APP_IDENTIFIER), "{directory:?}");
+        if std::env::var_os("SHELL_PROJECTION_APP_DIR").is_none() {
+            assert_eq!(
+                directory,
+                shell_projection_core::html_apps::default_directory().unwrap()
+            );
         }
-        assert_eq!(
-            desktop_data_dir().unwrap(),
-            shell_projection_core::html_apps::default_directory().unwrap()
-        );
     }
 }

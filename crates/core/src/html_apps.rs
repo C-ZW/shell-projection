@@ -2,7 +2,7 @@
 use crate::{Result, store::profile_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io::Write, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, fs, io::Write, path::PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,16 +74,51 @@ pub fn profile(input: &Value) -> Result<Value> {
     });
     Ok(result)
 }
-pub fn default_directory() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("SHELL_PROJECTION_APP_DIR") {
-        return Ok(PathBuf::from(path));
+/// `identifier` in `src-tauri/tauri.conf.json`: the folder the desktop app,
+/// the web server and the MCP server share.
+pub const APP_IDENTIFIER: &str = "dev.shell-projection.desktop";
+/// The application data directory for `APP_IDENTIFIER`, as Tauri's
+/// `app_data_dir()` resolves it: `$HOME/Library/Application Support` on macOS;
+/// elsewhere `$XDG_DATA_HOME` when it is an absolute path, else
+/// `$HOME/.local/share`. Empty values count as unset. `None` when no base can
+/// be found.
+pub fn platform_directory(
+    macos: bool,
+    xdg_data_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    if !macos
+        && let Some(data) = xdg_data_home
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    {
+        return Some(data.join(APP_IDENTIFIER));
     }
-    let home =
-        std::env::var_os("HOME").ok_or("Set SHELL_PROJECTION_APP_DIR for the HTML App catalog")?;
-    #[cfg(target_os = "macos")]
-    return Ok(PathBuf::from(home).join("Library/Application Support/dev.shell-projection.desktop"));
-    #[cfg(not(target_os = "macos"))]
-    Ok(PathBuf::from(home).join(".local/share/dev.shell-projection.desktop"))
+    let home = PathBuf::from(home.filter(|v| !v.is_empty())?);
+    Some(if macos {
+        home.join("Library/Application Support")
+            .join(APP_IDENTIFIER)
+    } else {
+        home.join(".local/share").join(APP_IDENTIFIER)
+    })
+}
+/// The data directory of this platform (no `SHELL_PROJECTION_APP_DIR`). The
+/// desktop app, the web server and the MCP server all use it.
+pub fn data_directory() -> Result<PathBuf> {
+    platform_directory(
+        cfg!(target_os = "macos"),
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .ok_or_else(|| "HOME is not set; cannot find the profile folder".into())
+}
+/// `SHELL_PROJECTION_APP_DIR` (history and HTML-app store), else the data directory.
+pub fn default_directory() -> Result<PathBuf> {
+    match std::env::var_os("SHELL_PROJECTION_APP_DIR") {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => data_directory(),
+    }
 }
 pub struct Store(pub PathBuf);
 impl Store {

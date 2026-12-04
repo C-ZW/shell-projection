@@ -13,6 +13,14 @@
 //! - Events go to the controller only. Past the watermark, `device-terminal`
 //!   frames are dropped (never other frames) and one `[output dropped]` marker
 //!   per affected terminal is queued once the queue has drained.
+//! - A `device-job` update replaces the queued update of the same job (each
+//!   carries the whole status), so a long transfer queues one frame per job.
+//! - Everything else queues without loss, up to the queue cap. A socket whose
+//!   queue would pass the cap (a tab that stopped reading) is ended at once,
+//!   without a close frame: the queue is dropped, the lease frees, open
+//!   prompts are answered false and requests in flight were answered into the
+//!   void, which the page reports as an unknown result. The page then
+//!   reconnects and re-reads devices and jobs, as after any lost connection.
 //! - A prompt belongs to the socket it was sent on: only that socket's reply
 //!   counts, and it is answered with false when that socket closes, when it
 //!   times out (then `prompt-cancel` is sent) or at shutdown.
@@ -52,9 +60,15 @@ pub(crate) enum Next {
     Wait,
 }
 
+/// One queued frame; `job` is set on a `device-job` update.
+struct Item {
+    frame: Vec<u8>,
+    job: Option<u64>,
+}
+
 #[derive(Default)]
 struct Queue {
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<Item>,
     /// Bytes queued and not yet written to the socket.
     bytes: usize,
     /// A close frame to send after everything queued before it.
@@ -74,27 +88,59 @@ struct Queue {
 pub struct Outbox {
     queue: Mutex<Queue>,
     notify: Notify,
+    /// Wakes a writer blocked on a stalled socket when the queue is ended.
+    stop_notify: Notify,
     watermark: usize,
+    cap: usize,
 }
 impl Outbox {
-    pub(crate) fn new(watermark: usize) -> Self {
+    pub(crate) fn new(watermark: usize, cap: usize) -> Self {
         Self {
             queue: Mutex::new(Queue::default()),
             notify: Notify::new(),
+            stop_notify: Notify::new(),
             watermark,
+            cap,
         }
     }
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Queue a frame that is never dropped. False once the socket is closing.
+    /// Queue a frame that is never dropped. False once the socket is closing
+    /// (or ended because this frame would pass the queue cap).
     pub(crate) fn push(&self, frame: Vec<u8>) -> bool {
+        self.enqueue(frame, None)
+    }
+    /// Queue a `device-job` update, replacing the queued one of the same job.
+    fn push_job(&self, job: u64, frame: Vec<u8>) -> bool {
+        self.enqueue(frame, Some(job))
+    }
+    fn enqueue(&self, frame: Vec<u8>, job: Option<u64>) -> bool {
         let mut queue = self.lock();
         if queue.closed {
             return false;
         }
+        if let Some(job) = job
+            && let Some(at) = queue.frames.iter().rposition(|item| item.job == Some(job))
+            && let Some(old) = queue.frames.remove(at)
+        {
+            queue.bytes = queue.bytes.saturating_sub(old.frame.len());
+        }
+        // A frame is always accepted by an empty queue, whatever its size.
+        if queue.bytes > 0 && queue.bytes + frame.len() > self.cap {
+            queue.frames.clear();
+            queue.dropped.clear();
+            queue.bytes = 0;
+            queue.close = None;
+            queue.closed = true;
+            queue.stopped = true;
+            drop(queue);
+            self.notify.notify_one();
+            self.stop_notify.notify_one();
+            return false;
+        }
         queue.bytes += frame.len();
-        queue.frames.push_back(frame);
+        queue.frames.push_back(Item { frame, job });
         drop(queue);
         self.notify.notify_one();
         true
@@ -117,7 +163,7 @@ impl Outbox {
             return;
         }
         queue.bytes += frame.len();
-        queue.frames.push_back(frame);
+        queue.frames.push_back(Item { frame, job: None });
         drop(queue);
         self.notify.notify_one();
     }
@@ -139,6 +185,7 @@ impl Outbox {
         queue.stopped = true;
         drop(queue);
         self.notify.notify_one();
+        self.stop_notify.notify_one();
     }
     pub(crate) fn next(&self) -> Next {
         let mut queue = self.lock();
@@ -146,7 +193,7 @@ impl Outbox {
             return Next::Stop;
         }
         if !queue.frames.is_empty() {
-            return Next::Frames(queue.frames.drain(..).collect());
+            return Next::Frames(queue.frames.drain(..).map(|item| item.frame).collect());
         }
         if queue.bytes == 0 && !queue.dropped.is_empty() {
             queue.dropping = false;
@@ -178,6 +225,16 @@ impl Outbox {
     pub(crate) async fn changed(&self) {
         self.notify.notified().await;
     }
+    /// Resolves once the queue was ended at once (`stop`, or the cap).
+    pub(crate) async fn stopped(&self) {
+        loop {
+            let wake = self.stop_notify.notified();
+            if self.lock().stopped {
+                return;
+            }
+            wake.await;
+        }
+    }
 }
 
 pub struct Conn {
@@ -206,15 +263,17 @@ pub struct Page {
     gone: Notify,
     prompt_timeout: Duration,
     watermark: usize,
+    cap: usize,
 }
 
 impl Page {
-    pub(crate) fn new(prompt_timeout: Duration, watermark: usize) -> Self {
+    pub(crate) fn new(prompt_timeout: Duration, watermark: usize, cap: usize) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
             gone: Notify::new(),
             prompt_timeout,
             watermark,
+            cap,
         }
     }
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -232,7 +291,7 @@ impl Page {
         inner.next_conn += 1;
         let conn = Arc::new(Conn {
             id: inner.next_conn,
-            outbox: Arc::new(Outbox::new(self.watermark)),
+            outbox: Arc::new(Outbox::new(self.watermark, self.cap)),
         });
         inner.conns.insert(conn.id, (conn.clone(), false));
         Some(conn)
@@ -350,6 +409,14 @@ impl Page {
                 );
                 outbox.push_terminal(&id, generation, frame);
             }
+            Event::Job(status) => {
+                let job = status["id"].as_u64();
+                let frame = event_frame("device-job", status);
+                match job {
+                    Some(job) => outbox.push_job(job, frame),
+                    None => outbox.push(frame),
+                };
+            }
             other => {
                 let topic = other.topic();
                 outbox.push(event_frame(topic, other.into_payload()));
@@ -437,7 +504,7 @@ mod tests {
 
     #[test]
     fn terminal_output_past_the_watermark_becomes_one_marker_per_terminal() {
-        let outbox = Outbox::new(100);
+        let outbox = Outbox::new(100, 1 << 30);
         let big = |data: &str| {
             event_frame(
                 "device-terminal",
@@ -466,8 +533,49 @@ mod tests {
     }
 
     #[test]
+    fn a_job_update_replaces_the_one_it_supersedes() {
+        let page = Arc::new(Page::new(Duration::from_secs(5), 1 << 20, 1 << 30));
+        let conn = page.open().unwrap();
+        assert!(page.claim(conn.id));
+        let host = WebHost(page.clone());
+        // Every update carries the whole status, completed paths included.
+        let job = |id: u64, revision: u64, state: &str| {
+            json!({"id":id,"state":state,"revision":revision,
+                "completedPaths":(0..50).map(|i| format!("/long/path/{i}")).collect::<Vec<_>>()})
+        };
+        for revision in 1..=500 {
+            assert!(host.emit(Event::Job(job(1, revision, "running"))));
+            if revision % 100 == 0 {
+                assert!(host.emit(Event::Job(job(2, revision, "running"))));
+            }
+        }
+        assert!(host.emit(Event::Notice("between".into())));
+        assert!(host.emit(Event::Job(job(1, 501, "completed"))));
+        let frames: Vec<_> = drain(&conn.outbox).iter().map(|f| text(f)).collect();
+        let of = |id: u64| -> Vec<&Value> {
+            frames
+                .iter()
+                .filter(|f| f["topic"] == "device-job" && f["payload"]["id"] == id)
+                .collect()
+        };
+        // One frame per job: the newest. The final state is never the one lost.
+        assert_eq!(of(1).len(), 1, "{} frames", frames.len());
+        assert_eq!(of(1)[0]["payload"]["revision"], 501);
+        assert_eq!(of(1)[0]["payload"]["state"], "completed");
+        assert_eq!(of(2).len(), 1);
+        assert_eq!(of(2)[0]["payload"]["revision"], 500);
+        // Other events stay, in order.
+        let topics: Vec<_> = frames
+            .iter()
+            .map(|f| f["topic"].as_str().unwrap())
+            .collect();
+        assert_eq!(topics, ["device-job", "notice", "device-job"]);
+        assert_eq!(frames[1]["payload"], "between");
+    }
+
+    #[test]
     fn close_comes_after_queued_frames_and_nothing_follows_it() {
-        let outbox = Outbox::new(1 << 20);
+        let outbox = Outbox::new(1 << 20, 1 << 30);
         outbox.push(b"one".to_vec());
         outbox.close(b"close".to_vec());
         assert!(!outbox.push(b"late".to_vec()));

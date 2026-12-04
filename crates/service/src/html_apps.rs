@@ -37,10 +37,19 @@ pub fn document(service: &Service, path: &str, token: &str) -> Result<String> {
 pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result<Value> {
     let state = service;
     if command == "html-catalog" {
-        return state.html_apps.dispatch(
-            payload["operation"].as_str().unwrap_or(""),
-            payload["input"].clone(),
-        );
+        let operation = payload["operation"].as_str().unwrap_or("");
+        let mut input = payload["input"].clone();
+        // The page installs an App only by importing a file, and a file must
+        // not choose which machines the App may operate: it installs unbound,
+        // and the user binds devices afterwards (`app_update`). An agent's
+        // `app_install` through MCP is the user's own request and keeps its
+        // bindings.
+        if operation == "app_install"
+            && let Some(input) = input.as_object_mut()
+        {
+            input.remove("bindings");
+        }
+        return state.html_apps.dispatch(operation, input);
     }
     let entry = state.html_apps.get(
         payload["id"].as_str().unwrap_or(""),

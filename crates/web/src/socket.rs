@@ -68,16 +68,23 @@ async fn write_loop<W: AsyncWrite>(write: W, outbox: Arc<Outbox>) {
     loop {
         match outbox.next() {
             Next::Frames(frames) => {
-                for frame in frames {
-                    if write.write_all(&frame).await.is_err() {
+                // A peer that stopped reading blocks the writes: stay ready to
+                // be ended (peer gone, queue cap) while one is in flight.
+                let sent = async {
+                    for frame in frames {
+                        write.write_all(&frame).await.map_err(drop)?;
+                        outbox.written(frame.len());
+                    }
+                    write.flush().await.map_err(drop)
+                };
+                match select2(sent, outbox.stopped()).await {
+                    Either::Left(Ok(())) => {}
+                    Either::Left(Err(())) => {
                         outbox.stop();
                         return;
                     }
-                    outbox.written(frame.len());
-                }
-                if write.flush().await.is_err() {
-                    outbox.stop();
-                    return;
+                    // Ended at once: drop the socket with the write unfinished.
+                    Either::Right(()) => return,
                 }
             }
             Next::Close(frame) => {

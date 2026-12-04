@@ -19,25 +19,41 @@ pub fn describe(current: &Session) -> Result<Value> {
         json!({"profile":current.profile,"info":info,"generation":current.generation,"capabilities":current.driver.capabilities(&info),"state":if !current.driver.transport.connected() {"disconnected"} else if info.is_null() || current.serial_console() {"serial-login"} else {"connected"}}),
     )
 }
-pub fn disconnect(service: &Service, id: &str) -> Result<()> {
-    let state = service;
-    let previous = state.sessions.lock().map_err(|_| "連線鎖錯誤")?.remove(id);
-    if let Some(current) = previous {
+/// Close the session `id` only if it is still the connected session of
+/// `generation`: check and removal are one step under the registry lock, so a
+/// disconnect that straddles a reconnect cannot close the replacement.
+pub fn disconnect_generation(service: &Service, id: &str, generation: Option<u64>) -> Result<()> {
+    let removed = {
+        let mut sessions = service.sessions.lock().map_err(|_| "連線鎖錯誤")?;
+        match sessions.get(id) {
+            Some(s) if !s.driver.transport.connected() => {
+                return Err("STALE_SESSION: 裝置未連線".into());
+            }
+            Some(s) if generation != Some(s.generation) => {
+                return Err("STALE_SESSION: 裝置連線已變更，請重新操作".into());
+            }
+            Some(_) => sessions.remove(id),
+            None => return Err("STALE_SESSION: 裝置未連線".into()),
+        }
+    };
+    if let Some(current) = removed {
         current.driver.disconnect();
     }
-    state.emit(Event::DevicesChanged);
+    service.emit(Event::DevicesChanged);
     Ok(())
 }
+/// Close every session (the front end is closing; nothing registers a new one).
 pub fn disconnect_all(service: &Service) -> Result<()> {
-    let ids: Vec<_> = service
+    let removed: Vec<_> = service
         .sessions
         .lock()
         .map_err(|_| "連線鎖錯誤")?
-        .keys()
-        .cloned()
+        .drain()
+        .map(|(_, current)| current)
         .collect();
-    for id in ids {
-        disconnect(service, &id)?;
+    for current in removed {
+        current.driver.disconnect();
+        service.emit(Event::DevicesChanged);
     }
     Ok(())
 }
@@ -132,13 +148,13 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
         }
         "device-disconnect" | "device-request" => {
             let id = input_text(&payload, "id", 80)?;
+            if command == "device-disconnect" {
+                disconnect_generation(service, id, payload["generation"].as_u64())?;
+                return Ok(Value::Null);
+            }
             let current = session(service, id)?;
             if payload["generation"].as_u64() != Some(current.generation) {
                 return Err("STALE_SESSION: 裝置連線已變更，請重新操作".into());
-            }
-            if command == "device-disconnect" {
-                disconnect(service, id)?;
-                return Ok(Value::Null);
             }
             let operation = input_text(&payload, "command", 32)?;
             let result =

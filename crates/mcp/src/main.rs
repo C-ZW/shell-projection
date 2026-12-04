@@ -20,6 +20,9 @@ struct Session {
     generation: u64,
     info: Value,
     fingerprint: Option<String>,
+    /// Serial sessions: whether the shell taken over at connect is still the one
+    /// in use (false once the transport fell back to its console).
+    gui_active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 #[derive(Default)]
 struct Server {
@@ -264,14 +267,21 @@ impl Server {
                     // A serial session falls back to console mode when the
                     // device reboots or its shell is logged out: connecting
                     // again takes the (auto-)logged-in console over anew.
-                    // A no-op while GUI mode is still active.
+                    // A no-op while GUI mode is still active. A replacement
+                    // shell is a new login, so it gets a fresh generation and
+                    // references from the previous login stop working.
                     if args["type"] == "serial" {
+                        let held = s.gui_active.as_ref().is_some_and(|active| active());
                         s.driver.transport.gui_mode(true)?;
                         s.info = s
                             .driver
                             .read
                             .invoke(ReadOperation::Info, Value::Null)?
                             .json()?;
+                        if !held {
+                            self.generation += 1;
+                            s.generation = self.generation;
+                        }
                     }
                     if s.fingerprint != fingerprint {
                         return Err("INVALID_REQUEST: SSH host fingerprint does not match the connected session".into());
@@ -285,6 +295,7 @@ impl Server {
                     return Err("LIMIT_EXCEEDED: At most 16 sessions".into());
                 }
                 let text = |key: &str| args[key].as_str().unwrap_or("").to_owned();
+                let mut gui_active: Option<Arc<dyn Fn() -> bool + Send + Sync>> = None;
                 let driver = match args["type"].as_str() {
                     Some("local") => Driver::macos()?,
                     Some("ssh") => {
@@ -307,15 +318,16 @@ impl Server {
                             "ssh",
                         )?
                     }
-                    Some("serial") => Driver::new(
-                        Arc::new(SerialTransport::connect(
+                    Some("serial") => {
+                        let transport = Arc::new(SerialTransport::connect(
                             &text("path"),
                             baud_rate,
                             silent_events(),
-                        )?),
-                        Platform::Linux,
-                        "serial",
-                    )?,
+                        )?);
+                        let observed = transport.clone();
+                        gui_active = Some(Arc::new(move || observed.gui_active()));
+                        Driver::new(transport, Platform::Linux, "serial")?
+                    }
                     _ => return Err("INVALID_REQUEST: Unknown connection type".into()),
                 };
                 // Serial requires an already authenticated shell; MCP does not expose interactive PTY.
@@ -347,6 +359,7 @@ impl Server {
                         generation: self.generation,
                         info,
                         fingerprint,
+                        gui_active,
                     },
                 );
                 Ok(result)
@@ -635,5 +648,47 @@ mod tests {
             .call("session_disconnect", json!({"session":second["session"]}))
             .unwrap();
         assert!(server.sessions.is_empty());
+    }
+
+    /// A serial console that fell back (reboot, logout) and is taken over again
+    /// is a new login: references from the previous one must stop working.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn retaking_a_serial_console_after_a_logout_issues_a_fresh_generation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let args = json!({"type":"serial","path":"/dev/test-console","baudRate":115200});
+        let id = profile_id(&args).unwrap();
+        let gui = Arc::new(AtomicBool::new(true));
+        let mut server = Server {
+            generation: 1,
+            ..Server::default()
+        };
+        server.sessions.insert(
+            id.clone(),
+            Session {
+                driver: Driver::macos().unwrap(),
+                generation: 1,
+                info: json!({}),
+                fingerprint: None,
+                gui_active: Some({
+                    let gui = gui.clone();
+                    Arc::new(move || gui.load(Ordering::SeqCst))
+                }),
+            },
+        );
+        let reference = |generation: u64| -> SessionRef {
+            serde_json::from_value(json!({"id":id,"generation":generation})).unwrap()
+        };
+        // GUI mode still holds the shell: connecting again changes nothing.
+        let same = server.call("session_connect", args.clone()).unwrap();
+        assert_eq!(same["session"]["generation"], 1);
+        assert!(server.current(&reference(1)).is_ok());
+        // The shell logged out; the console is taken over again.
+        gui.store(false, Ordering::SeqCst);
+        let fresh = server.call("session_connect", args).unwrap();
+        let generation = fresh["session"]["generation"].as_u64().unwrap();
+        assert_ne!(generation, 1, "the new login kept the old generation");
+        assert!(server.current(&reference(1)).is_err());
+        assert!(server.current(&reference(generation)).is_ok());
     }
 }

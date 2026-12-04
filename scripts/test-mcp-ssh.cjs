@@ -1,6 +1,7 @@
 // A real stdio MCP client + disposable OpenSSH target. No local driver or GUI.
 const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const readline = require('node:readline');
@@ -10,8 +11,10 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
 (async () => {
   const name = `projection-mcp-ssh-${process.pid}`;
   const sockets = new Set(), pending = new Map(), tests = [];
-  let created = false, proxy, child, lines, sequence = 0, failure;
+  let created = false, proxy, child, lines, sequence = 0, failure, appDir;
   try {
+    // The MCP process writes device history and the HTML App catalog under its app directory: keep that out of the real one.
+    appDir = await fs.mkdtemp(path.join(os.tmpdir(), 'projection-mcp-ssh-'));
     if (!process.env.PROJECTION_MCP_BINARY) execFileSync('cargo', ['build', '--locked', '-p', 'shell-projection-mcp'], { stdio: 'inherit' });
     execFileSync('docker', ['build', '-t', 'shell-projection-ssh-test:local', 'tests/ssh'], { stdio: 'inherit' });
     docker('run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::22', 'shell-projection-ssh-test:local', 'sh', '-c', 'ssh-keygen -A && exec /usr/sbin/sshd -D -e -h /etc/ssh/ssh_host_ed25519_key'); created = true;
@@ -31,7 +34,7 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
       client.pipe(upstream).pipe(client); client.on('close', () => upstream.destroy()); upstream.on('close', () => client.destroy());
     });
     await new Promise((resolve, reject) => { proxy.once('error', reject); proxy.listen(0, '127.0.0.1', resolve); });
-    child = spawn(path.resolve(process.env.PROJECTION_MCP_BINARY || 'target/debug/shell-projection-mcp'), [], { stdio: ['pipe', 'pipe', 'inherit'] });
+    child = spawn(path.resolve(process.env.PROJECTION_MCP_BINARY || 'target/debug/shell-projection-mcp'), [], { env: { ...process.env, SHELL_PROJECTION_APP_DIR: path.join(appDir, 'apps') }, stdio: ['pipe', 'pipe', 'inherit'] });
     const failPending = error => { for (const request of pending.values()) { clearTimeout(request.timer); request.reject(error); } pending.clear(); };
     child.on('error', failPending); child.on('exit', code => failPending(new Error(`MCP exited: ${code}`)));
     child.stdin.on('error', failPending);
@@ -109,6 +112,7 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
     for (const socket of sockets) socket.destroy();
     if (proxy) await new Promise(resolve => proxy.close(resolve));
     if (created) docker('rm', '-f', name);
+    if (appDir) await fs.rm(appDir, { recursive: true, force: true });
     await fs.mkdir('artifacts', { recursive: true });
     await fs.writeFile('artifacts/mcp-ssh-smoke.json', JSON.stringify({ ok: !failure, tests, ...(failure ? { error: failure.message } : {}) }, null, 2) + '\n');
   }

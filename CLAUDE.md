@@ -47,7 +47,7 @@ CI (`.github/workflows/ci.yml`) runs `npm run check`, `npm test`, `npm run test:
 - A serial command runs at most once (run id recorded and read back before it starts); its output is never returned truncated.
 - Nothing is typed into a serial console while the device is booting, and the port is held exclusively.
 - The web server listens on `127.0.0.1` only and accepts only `Host: 127.0.0.1:PORT` (never `localhost` or another name), sets no cookie and no CORS header, prints the token once and never logs it or any request payload. A prompt belongs to the socket it was sent on; only the controlling tab may send requests.
-- Only one front end uses a data directory at a time (`front-end.lock`).
+- Only one front end uses a data directory at a time: the desktop app and the web server take `front-end.lock` there. The MCP server does not take it; it shares only the history and the HTML-app catalog (which have their own cross-process locks) and resolves the same data directory (`core::html_apps::data_directory`), so a change to how it is resolved is made there, once.
 - The renderer never replaces unsaved editor text without asking, and a re-read lands only in the tab of its own path.
 
 ## Working here
