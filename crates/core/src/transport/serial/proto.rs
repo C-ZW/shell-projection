@@ -1259,9 +1259,25 @@ impl Proto {
             prev: None,
         });
         if has("stty") {
-            let saved = self.save_tty(&caps)?;
-            if let Some(r) = self.ready.as_mut() {
-                r.tty = Tty::Saved(saved);
+            // `ready` is set already because the request needs its caps.
+            match self.save_tty(&caps) {
+                Ok(saved) => {
+                    if let Some(r) = self.ready.as_mut() {
+                        r.tty = Tty::Saved(saved);
+                    }
+                }
+                Err(e) => {
+                    // Not ready: the next takeover must run the setup. The
+                    // tty is untouched so far; only the staging goes.
+                    if let Some(r) = self.ready.as_mut() {
+                        r.tty = Tty::NoStty;
+                    }
+                    if !matches!(e, Fail::Console(_) | Fail::Link(_)) {
+                        self.restore();
+                    }
+                    self.ready = None;
+                    return Err(e);
+                }
             }
         }
         let (stty, sid) = (has("stty"), self.sid.clone());

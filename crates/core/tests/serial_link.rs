@@ -1821,6 +1821,61 @@ fn serial_takeover_waits_while_the_device_is_booting() {
     assert_eq!(out.stdout, b"up\n");
 }
 
+/// A takeover that fails while saving the tty settings (every `stty -g`
+/// reply damaged) leaves no half-ready session behind: the next takeover
+/// runs the whole setup (owner marker with boot id, stale staging cleanup).
+#[test]
+fn serial_failed_tty_save_leaves_the_next_takeover_complete_full_toolset() {
+    failed_tty_save(Profile::Full);
+}
+#[test]
+fn serial_failed_tty_save_leaves_the_next_takeover_complete_bare_toolset() {
+    failed_tty_save(Profile::Bare);
+}
+fn failed_tty_save(profile: Profile) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+    let gone_pid = gone.id();
+    gone.wait().unwrap();
+    let stale = dir.join(".shell-projection-serial-goneaaaa");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("1.o"), "x").unwrap();
+    fs::write(stale.join("o"), format!("{gone_pid} -\n")).unwrap();
+    let r = build(Opts {
+        profile,
+        dir: Some(dir.clone()),
+        takeover: false,
+        latency: Duration::from_millis(700),
+        ..Opts::default()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    r.faults.mangle_kind.store(b'G', Ordering::SeqCst);
+    r.faults.mangle_count.store(1000, Ordering::SeqCst);
+    let error = r.transport.gui_mode(true).unwrap_err();
+    assert_eq!(error, E_RETRY, "{profile:?}");
+    assert!(
+        r.transport.connected() && !r.transport.gui_active(),
+        "{profile:?}"
+    );
+    r.faults.mangle_count.store(0, Ordering::SeqCst);
+    r.transport.gui_mode(true).unwrap();
+    assert!(
+        !stale.exists(),
+        "{profile:?}: stale staging was not cleaned up"
+    );
+    let own: Vec<String> = staging_dirs(&dir);
+    assert_eq!(own.len(), 1, "{profile:?}: {own:?}");
+    let marker = fs::read_to_string(dir.join(&own[0]).join("o")).unwrap();
+    assert_eq!(
+        marker.split_whitespace().count(),
+        2,
+        "{profile:?}: owner marker without boot id: {marker:?}"
+    );
+    let out = r.transport.exec("echo up", ExecOptions::default()).unwrap();
+    assert_eq!(out.stdout, b"up\n", "{profile:?}");
+}
+
 #[test]
 fn serial_replaced_shell_returns_to_console() {
     let mut r = build(Opts {
