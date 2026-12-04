@@ -6,6 +6,16 @@ const path = require('node:path');
 const { printSmokeProgress, keepSmokeProgress, sampleHungApp } = require('./smoke-progress.cjs');
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// WebKit moves the page of a hidden or fully covered window into a background-priority process
+// (backgroundThrottling "disabled" does not prevent it). On a busy machine that process gets almost
+// no CPU: steps slow down, heartbeat ticks thin out, and the run stalls until it times out.
+function explainHiddenWindow(root) {
+  let log;
+  try { log = require('node:fs').readFileSync(path.join(root, 'progress.log'), 'utf8'); } catch { return; }
+  if ([...log.matchAll(/visibility: (visible|hidden)/g)].at(-1)?.[1] !== 'hidden') return;
+  console.error('--- The app window was hidden or covered when the run ended (locked screen, another Space, a covering window).');
+  console.error('--- Its page then runs at background priority; with sparse ticks and slow steps above, CPU starvation is the likely cause, not the step itself.');
+}
 (async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'projection-devices-'));
   const containers = [];
@@ -55,6 +65,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     execFileSync(process.execPath, ['scripts/test-mcp.cjs'], { stdio: 'inherit', env: { ...process.env, PROJECTION_MCP_FIXTURE: JSON.stringify(profiles) } });
   } catch (error) {
     printSmokeProgress(root);
+    explainHiddenWindow(root);
     throw error;
   } finally {
     keepSmokeProgress(root);
