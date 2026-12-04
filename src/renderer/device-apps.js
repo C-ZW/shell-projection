@@ -1,6 +1,8 @@
 'use strict';
 // Device windows retain their own profile and generation; focus never routes IPC.
 const deviceApps = { entries: [], runtimes: new Map(), selected: null, revision: 0, dirtyWrites: new Set() };
+// A device's tool windows: the system menu opens them for the selected device, and each Device Menu lists the others.
+const deviceTools = ['files', 'editor', 'launcher', 'processes', 'terminal'];
 // DeviceApp is completed by device-files.js and device-history.js. Until every renderer script has run
 // (DOMContentLoaded follows the last parser-blocking script), the device list is not loaded, so no
 // shortcut exists and no device runtime can be created from a half-defined DeviceApp.
@@ -68,7 +70,7 @@ function openDevice(entry) {
   return runtime;
 }
 function deviceTool(view) {
-  if (!['files', 'editor', 'launcher', 'processes', 'terminal'].includes(view)) return false;
+  if (!deviceTools.includes(view)) return false;
   const runtime = deviceApps.runtimes.get(deviceApps.selected);
   if (!runtime) {
     showView('settings'); toast(t("先開啟要操作的裝置","Open the device you want to use first.")); return true;
@@ -127,7 +129,7 @@ class DeviceApp {
     identity.append(element('strong', location.address), element('small', location.local ? t("此視窗中的檔案與命令都在這台 Mac","Files and commands in this window belong to this Mac") : t("此視窗中的檔案與命令都在此裝置","Files and commands in this window belong to this device")));
     const connection = element('span', deviceConnectionLabel(this.entry), 'device-connection');
     toolbar.append(badge, identity, connection, button(t("裝置選單 ▾","Device Menu ▾"), event => deviceMenu(event, [
-      ...['files', 'editor', 'launcher', 'processes', 'terminal'].filter(tool => tool !== view).map(tool => [names[tool], () => this.open(tool)]),
+      ...deviceTools.filter(tool => tool !== view).map(tool => [names[tool], () => this.open(tool)]),
       ...(this.entry.profile.type === 'serial' && this.online ? [[t("回到主控台","Back to Console"), () => this.backToConsole()]] : []),
       [names.snapshots, () => this.open('snapshots')], [t("連線…","Connect…"), () => openConnect(this.entry.profile)], [t("中斷連線","Disconnect"), () => this.disconnect()]
     ])));
