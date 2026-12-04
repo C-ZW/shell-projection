@@ -38,6 +38,10 @@ pub struct Limits {
     pub flush_timeout: Duration,
     /// Queued bytes per socket past which terminal output is dropped.
     pub terminal_watermark: usize,
+    /// Queued bytes per socket past which the socket is closed (the page then
+    /// reconnects and re-reads the state). Terminal output never reaches it:
+    /// it is dropped at the watermark first.
+    pub queue_cap: usize,
     /// How long a closing socket waits for the other side.
     pub close_grace: Duration,
     /// Request headers must arrive within this.
@@ -51,6 +55,7 @@ impl Default for Limits {
             prompt_timeout: Duration::from_secs(5 * 60),
             flush_timeout: Duration::from_secs(2),
             terminal_watermark: 4 * 1024 * 1024,
+            queue_cap: 64 * 1024 * 1024,
             close_grace: Duration::from_secs(1),
             header_timeout: Duration::from_secs(5),
         }
@@ -221,7 +226,11 @@ impl Server {
         let port = listener.local_addr().map_err(StartError::Bind)?.port();
         let token = Token::generate().map_err(StartError::Random)?;
         let limits = config.limits;
-        let page = Arc::new(Page::new(limits.prompt_timeout, limits.terminal_watermark));
+        let page = Arc::new(Page::new(
+            limits.prompt_timeout,
+            limits.terminal_watermark,
+            limits.queue_cap,
+        ));
         let service = Service::new(
             ServiceConfig {
                 data_dir: config.data_dir,

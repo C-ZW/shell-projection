@@ -1020,6 +1020,66 @@ fn terminal_output_past_the_watermark_is_dropped_with_one_marker() {
     assert_eq!(ws.recv()["payload"]["data"], "after");
 }
 
+#[test]
+fn a_stalled_controller_is_closed_at_the_queue_cap_and_the_page_can_come_back() {
+    let server = TestServer::with(
+        "queue-cap",
+        Limits {
+            queue_cap: 1024 * 1024,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(Limits::default().queue_cap, 64 * 1024 * 1024);
+    let host = server.handle.host();
+    let mut ws = server.controller();
+    // A question is open on the socket when it stalls.
+    let (answered, answer) = std::sync::mpsc::channel();
+    let asking = server.handle.host();
+    std::thread::spawn(move || {
+        let _ = answered.send(asking.confirm(Prompt {
+            title: "t".into(),
+            message: "m".into(),
+            accept: "y".into(),
+            cancel: "n".into(),
+        }));
+    });
+    assert_eq!(ws.recv()["type"], "prompt");
+    // The tab stops reading while events keep coming (64 MiB: far more than
+    // the socket buffers and the cap hold).
+    let chunk = "x".repeat(64 * 1024);
+    for _ in 0..1024 {
+        if !host.emit(Event::Notice(chunk.clone())) {
+            break;
+        }
+    }
+    // The server gave up on the socket: no controller is left, the question
+    // was answered "no", and the client's connection ends.
+    wait_until("the stalled controller to be dropped", || {
+        !host.emit(Event::Notice("probe".into()))
+    });
+    assert_eq!(
+        answer.recv_timeout(Duration::from_secs(10)),
+        Ok(false),
+        "the open question stays unanswered"
+    );
+    // What was already in flight arrives, cut off where the server gave up;
+    // then the connection ends (EOF or reset), without waiting for the peer.
+    let mut sink = [0u8; 64 * 1024];
+    loop {
+        match ws.stream.read(&mut sink) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("the client's connection did not end: {e}"),
+        }
+    }
+    // The page reconnects, takes the lease again and is served.
+    let mut again = server.controller();
+    assert_eq!(again.ok(1, "profiles", Value::Null), json!([]));
+    assert!(host.emit(Event::Notice("fresh".into())));
+    assert_eq!(again.recv()["payload"], "fresh");
+}
+
 // -------------------------------------------------------------- commands
 
 #[test]
