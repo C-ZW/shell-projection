@@ -312,15 +312,45 @@ const PING: &[u8] = b"\r";
 const MUTE: Duration = Duration::from_secs(10);
 /// Printed (ACK) by a request for each step of work whose number grows with
 /// its input: the join of an upload prints one per piece appended. How long
-/// such work takes depends on the target (slow flash, a slow disk) and has
-/// no fixed bound, so the host waits for the reply as long as these keep
-/// coming: after each, for the latency plus as long as the request has run
-/// so far (what is left after the last step, the checksum of the joined
-/// file, reads what the steps wrote). A lost request prints none and times
-/// out after the latency like any other. The host never types this byte (no
-/// echo holds it), the shell prints it for nothing else, and no single bit
-/// flip turns it into a frame marker.
+/// such work takes depends on the target (slow flash, a slow disk), so the
+/// host paces its wait by these, as file transfer protocols over serial
+/// lines time each packet rather than the whole transfer: it credits at most
+/// one per step the request has (the host knows how many), and each credited
+/// one gives the next step the request's own reply time from its arrival.
+/// The last step gives, from its arrival, that time plus as long as the
+/// request has run so far (what is left after the last step, the checksum
+/// of the joined file, reads what the steps wrote). Bytes beyond the steps
+/// (a loop damaged so that it never ends, line noise) extend nothing, so
+/// the wait is bounded. A lost request prints none and times out after the
+/// latency like any other. The host never types this byte (no echo holds
+/// it), the shell prints it for nothing else, and no single bit flip turns
+/// it into a frame marker.
 const PROGRESS: u8 = 0x06;
+
+/// How a request that prints `PROGRESS` is waited for (see `PROGRESS`).
+struct Paced {
+    /// When the request was typed.
+    sent: Instant,
+    /// The time its reply needs, given to each step from its `PROGRESS`.
+    step: Duration,
+    /// How many steps it has: no more `PROGRESS` than this is credited.
+    steps: u64,
+    /// `PROGRESS` bytes seen before the request was typed.
+    base: u64,
+}
+
+impl Paced {
+    /// The deadline once the `credited`th `PROGRESS` arrived at `at`: the
+    /// next step's allowance, or after the last step that allowance plus
+    /// as long as the request has run.
+    fn step_deadline(&self, at: Instant, credited: u64) -> Instant {
+        if credited >= self.steps {
+            at + self.step + at.saturating_duration_since(self.sent)
+        } else {
+            at + self.step
+        }
+    }
+}
 
 struct Ready {
     caps: Caps,
@@ -741,8 +771,9 @@ pub(super) struct Proto {
     trace: bool,
     /// When the target last sent a byte.
     last_rx: Option<Instant>,
-    /// When the target last sent `PROGRESS`.
+    /// When the target last sent `PROGRESS`, and how many it has sent.
     progress: Option<Instant>,
+    progress_count: u64,
     /// What the session shell answers to `PING`, learned at takeover.
     prompt: Prompt,
     /// When the target was found not taking input (see `not_reading`).
@@ -821,6 +852,7 @@ impl Proto {
             trace: std::env::var_os("SHELL_PROJECTION_SERIAL_TRACE").is_some(),
             last_rx: None,
             progress: None,
+            progress_count: 0,
             prompt: Prompt::Unknown,
             mute: None,
         }
@@ -888,8 +920,10 @@ impl Proto {
         if !bytes.is_empty() {
             self.heard();
         }
-        if bytes.contains(&PROGRESS) {
+        let progress = bytes.iter().filter(|b| **b == PROGRESS).count() as u64;
+        if progress > 0 {
             self.progress = self.last_rx;
+            self.progress_count += progress;
         }
         self.rx.extend_from_slice(bytes);
         self.remember(bytes);
@@ -1203,17 +1237,18 @@ impl Proto {
     /// `early`, a damaged frame arriving meanwhile ends the wait at once: the
     /// reply was most likely hit by line noise, and waiting out the timeout
     /// would only delay the retry. Only idempotent requests use `early`.
-    /// With `paced` (the time the request was sent and the time its reply
-    /// needs after its last step), the request prints `PROGRESS` for each
-    /// step, and each one moves the deadline (see `PROGRESS`).
+    /// With `paced`, the request prints `PROGRESS` for each of its steps,
+    /// and each one up to the number of steps moves the deadline (see
+    /// `PROGRESS`).
     fn wait_frame<R>(
         &mut self,
         mut deadline: Instant,
         early: bool,
-        paced: Option<(Instant, Duration)>,
+        paced: Option<Paced>,
         mut accept: impl FnMut(&Frame) -> Option<R>,
     ) -> Result<Wait<R>, Fail> {
         let start = self.broken;
+        let mut credited = 0;
         loop {
             let step = deadline.min(Instant::now() + Duration::from_millis(100));
             match self.next_raw(step)? {
@@ -1226,10 +1261,14 @@ impl Proto {
                     None => self.broken += 1,
                 },
                 None => {
-                    if let Some((sent, after)) = paced
-                        && let Some(at) = self.progress.filter(|at| *at >= sent)
-                    {
-                        deadline = deadline.max(at + after + (at - sent));
+                    if let Some(p) = &paced {
+                        let seen = (self.progress_count - p.base).min(p.steps);
+                        if seen > credited
+                            && let Some(at) = self.progress
+                        {
+                            credited = seen;
+                            deadline = deadline.max(p.step_deadline(at, seen));
+                        }
                     }
                     if Instant::now() >= deadline {
                         return Ok(Wait::Timeout);
@@ -1244,19 +1283,27 @@ impl Proto {
 
     /// Sends the idempotent request `text` and waits (`early`, see
     /// `wait_frame`) for the reply `accept` takes, allowing for `expect`
-    /// reply bytes. A `paced` request prints `PROGRESS` for each step of
-    /// its work.
+    /// reply bytes. A request with `steps` prints `PROGRESS` for each of
+    /// that many steps of its work.
     fn exchange<R>(
         &mut self,
         text: &str,
         expect: usize,
-        paced: bool,
+        steps: Option<usize>,
         accept: impl FnMut(&Frame) -> Option<R>,
     ) -> Result<Wait<R>, Fail> {
+        // Counted from before the request is typed: nothing it prints can
+        // come earlier.
+        let base = self.progress_count;
         self.send(text)?;
         let sent = Instant::now();
         let deadline = sent + self.reply_timeout(text.len(), expect);
-        let paced = paced.then(|| (sent, self.reply_timeout(0, expect)));
+        let paced = steps.map(|steps| Paced {
+            sent,
+            step: self.reply_timeout(0, expect),
+            steps: steps as u64,
+            base,
+        });
         self.wait_frame(deadline, true, paced, accept)
     }
 
@@ -1432,15 +1479,15 @@ impl Proto {
         line: impl FnMut(&str) -> String,
         accept: impl FnMut(&str, &Frame) -> Option<Result<R, ()>>,
     ) -> Result<R, Fail> {
-        self.request_paced(expect, false, line, accept)
+        self.request_paced(expect, None, line, accept)
     }
 
-    /// `request`; a `paced` command prints `PROGRESS` for each step of its
-    /// work (see `exchange`).
+    /// `request`; a command with `steps` prints `PROGRESS` for each of them
+    /// (see `exchange`).
     fn request_paced<R>(
         &mut self,
         expect: usize,
-        paced: bool,
+        steps: Option<usize>,
         mut line: impl FnMut(&str) -> String,
         mut accept: impl FnMut(&str, &Frame) -> Option<Result<R, ()>>,
     ) -> Result<R, Fail> {
@@ -1448,7 +1495,7 @@ impl Proto {
         loop {
             let tag = self.tag();
             let text = format!("{}\r", line(&tag));
-            match self.exchange(&text, expect, paced, |f| accept(&tag, f))? {
+            match self.exchange(&text, expect, steps, |f| accept(&tag, f))? {
                 Wait::Got(Ok(result)) => return Ok(result),
                 Wait::Got(Err(())) | Wait::Broken => self.missed(&mut budget, false)?,
                 Wait::Timeout => self.missed(&mut budget, true)?,
@@ -1894,7 +1941,7 @@ impl Proto {
             } else {
                 size * 3 + 80
             };
-            let result = self.exchange(&text, expect, false, |f| {
+            let result = self.exchange(&text, expect, None, |f| {
                 if f.kind != b'A' || f.tag != tag {
                     return None;
                 }
@@ -1956,10 +2003,12 @@ impl Proto {
             let report = caps.digest_of("$x");
             // The join appends every part and reports each (`PROGRESS`): its
             // time grows with the parts and with the target's storage, and
-            // a retry starts it over, so no fixed allowance would do.
+            // a retry starts it over, so no fixed allowance would do. No
+            // more than `parts` reports extend the wait (a damaged loop
+            // may never end).
             let (written, ok) = self.request_paced(
                 64,
-                true,
+                Some(parts),
                 |tag| {
                     format!(
                         r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};printf \\{PROGRESS:03o};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;",
@@ -2035,7 +2084,7 @@ impl Proto {
         };
         let expect = count * BLOCK * 4 + 100;
         let off = offset.to_string();
-        let got = self.exchange(&line, expect, false, |f| {
+        let got = self.exchange(&line, expect, None, |f| {
             if f.kind != b'D' || f.tag != tag {
                 return None;
             }
