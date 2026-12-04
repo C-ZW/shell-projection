@@ -99,11 +99,7 @@ impl ShellTarget {
         host: bool,
     ) -> Result<Value> {
         let p = quote(path);
-        let ls = if facts.ls_inode == Some(true) {
-            "ls -lnid"
-        } else {
-            "ls -lnd"
-        };
+        let ls = facts.ls_command();
         // GNU/BusyBox `date -r` follows symlinks, so links keep an unknown mtime.
         let mtime = if facts.date_r {
             format!(
@@ -159,7 +155,7 @@ impl ShellTarget {
             return Err(bad());
         }
         let line = String::from_utf8_lossy(line);
-        let ls = parse_ls(&line, facts.ls_inode == Some(true)).ok_or_else(bad)?;
+        let ls = parse_ls(&line, facts.ls_with_inode()).ok_or_else(bad)?;
         let mtime = std::str::from_utf8(mtime)
             .ok()
             .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()));

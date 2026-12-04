@@ -1,6 +1,7 @@
 //! Bounded POSIX file primitives shared by the local, SSH and serial drivers.
 use crate::{
     Result,
+    capability::{STAT_BSD, STAT_GNU},
     operations::{ReadOperation, ReadTarget},
     target::{ShellTarget, absolute_path, quote, string_input},
     transport::ExecOptions,
@@ -35,9 +36,8 @@ pub(crate) fn fail_unless(test: &str, message: &str) -> String {
 /// `stat` format behind a native signature.
 fn native_format(method: &str) -> Option<&'static str> {
     match method {
-        // `%Mp` adds the setuid/setgid/sticky digit that `%Lp` leaves out.
-        "stat-bsd" => Some("stat -f '%z %m %c %i %Mp%Lp %u %g|%.9Fm|%.9Fc'"),
-        "stat-gnu" => Some("stat -c '%s %Y %Z %i %a %u %g|%y|%z'"),
+        "stat-bsd" => Some(STAT_BSD),
+        "stat-gnu" => Some(STAT_GNU),
         _ => None,
     }
 }
@@ -219,14 +219,17 @@ impl ShellTarget {
             };
             let mode = u32::from_str_radix(mode, 8).map_err(|_| changed())?;
             let facts = self.facts()?;
-            let (ls, mut columns) = if facts.ls_inode == Some(true) {
-                ("ls -lnid", vec![inode])
+            let mut columns = if facts.ls_with_inode() {
+                vec![inode]
             } else {
-                ("ls -lnd", vec![])
+                vec![]
             };
             columns.push("");
             columns.extend([links, uid, gid, size]);
-            test += &format!(" && l=$(LC_ALL=C command {ls} {p}) && set -f && set -- $l");
+            test += &format!(
+                " && l=$(LC_ALL=C command {} {p}) && set -f && set -- $l",
+                facts.ls_command()
+            );
             for (index, value) in columns.iter().enumerate() {
                 let n = index + 1;
                 if value.is_empty() {
