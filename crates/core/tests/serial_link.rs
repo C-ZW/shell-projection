@@ -40,8 +40,10 @@ const PING: &[u8] = b"\r";
 /// permitted` when a child it starts exits before the shell has set the
 /// child's process group. Whether it does depends on scheduling, and the
 /// message lands wherever the shell's output is, a frame included, which
-/// damages that frame.
+/// damages that frame (see `TestLink::setpgid`).
 const SETPGID: &[u8] = b"child setpgid (";
+/// The whole start of that message.
+const SETPGID_LINE: &[u8] = b"sh: child setpgid (";
 /// An injected noise line (a kernel message and a terminal query).
 const NOISE: &[u8] = b"\r\n[  42.123456] usb 1-1: noise line between frames\r\n\x1b[6n";
 
@@ -105,7 +107,7 @@ struct FaultTrace {
     /// Every injected fault: stream, position, kind.
     faults: Vec<(Stream, u64, u64, Kind)>,
     /// Kind and tag of every frame the target sent (the transport's random
-    /// session id replaced by `*`).
+    /// session id masked, see `mask_header_id`).
     headers: Vec<Vec<u8>>,
     /// Frames started and lines completed at the first event whose effect on
     /// the transport depends on timing (see `Faults::leak`).
@@ -312,7 +314,8 @@ impl Faults {
     ///   damaged frame and may retry at once. Recorded conservatively: a
     ///   marker made inside a frame counts too;
     /// - the test shell's own `child setpgid (...): Operation not permitted`
-    ///   (see `SETPGID`).
+    ///   where it can change what the transport does (see
+    ///   `TestLink::setpgid`).
     fn leak(&self, frames: u64, lines: u64) {
         self.trace
             .lock()
@@ -533,6 +536,104 @@ fn id_bytes(buf: &[u8], id: &[u8; 8]) -> (Vec<bool>, usize) {
     (mask, end)
 }
 
+/// A frame header (kind and tag) with the transport's session id `id`
+/// masked: each of its letters becomes `*`. The tag is what the host sent,
+/// and a host fault may have damaged the id in it on the way (see
+/// `Faults::pinned`): one letter dropped, or one letter with bit 5 flipped
+/// (the only corruption the rig applies to an id letter towards the
+/// target). Such an id is masked too, with what the fault left: seven `*`
+/// for a dropped letter, `+` at the position of a flipped one. Both runs of
+/// a seed then show the same header when they had the same fault at the
+/// same position, whatever the random letters were, and anything else
+/// about the header still shows.
+fn mask_header_id(h: &[u8], id: &[u8; 8]) -> Vec<u8> {
+    let (mask, end) = id_bytes(h, id);
+    if end > 0 {
+        return h
+            .iter()
+            .zip(mask)
+            .map(|(b, m)| if m { b'*' } else { *b })
+            .collect();
+    }
+    let splice = |at: usize, len: usize, with: Vec<u8>| {
+        let mut out = h[..at].to_vec();
+        out.extend(with);
+        out.extend_from_slice(&h[at + len..]);
+        out
+    };
+    // One letter flipped by bit 5.
+    for at in 0..h.len().saturating_sub(7) {
+        let w = &h[at..at + 8];
+        let differ: Vec<usize> = (0..8).filter(|&j| w[j] != id[j]).collect();
+        if let [j] = differ[..]
+            && w[j] == id[j] ^ 0x20
+        {
+            let mut with = vec![b'*'; 8];
+            with[j] = b'+';
+            return splice(at, 8, with);
+        }
+    }
+    // One letter dropped.
+    for at in 0..h.len().saturating_sub(6) {
+        let w = &h[at..at + 7];
+        if (0..8).any(|k| w[..k] == id[..k] && w[k..] == id[k + 1..]) {
+            return splice(at, 7, vec![b'*'; 7]);
+        }
+    }
+    h.to_vec()
+}
+
+#[test]
+fn rig_masks_the_session_id_in_headers() {
+    let id = b"fwaefcdz";
+    let mask = |h: &[u8]| String::from_utf8(mask_header_id(h, id)).unwrap();
+    assert_eq!(mask(b"Dfwaefcdz253"), "D********253");
+    // A letter dropped on the way to the target, wherever it was.
+    assert_eq!(mask(b"Dfaefcdz253"), "D*******253");
+    assert_eq!(mask(b"Dwaefcdz253"), "D*******253");
+    assert_eq!(mask(b"Dfwaefcd253"), "D*******253");
+    // A letter with bit 5 flipped.
+    assert_eq!(mask(b"DfwaEfcdz253"), "D***+****253");
+    // Anything else is left as it is: another id, a letter replaced by
+    // something other than its bit-5 twin, two letters damaged.
+    assert_eq!(mask(b"Duwtwxvcq253"), "Duwtwxvcq253");
+    assert_eq!(mask(b"Dfwaexcdz253"), "Dfwaexcdz253");
+    assert_eq!(mask(b"DfaEfcdz253"), "DfaEfcdz253");
+    assert_eq!(mask(b"Dfwaef253"), "Dfwaef253");
+    // The rest of the header still counts.
+    assert_eq!(mask(b"Sfwaefcdz253"), "S********253");
+    assert_eq!(mask(b"Dfaefcdz254"), "D*******254");
+}
+
+#[test]
+fn rig_setpgid_message_leaks_only_where_it_can_matter() {
+    let leaks = |pinged: bool, bytes: &[u8]| -> bool {
+        let f = Faults::with_seed(1, true);
+        let (master, _slave) = open_pty();
+        let mut link = test_link(master, f.clone(), Arc::new(Mutex::new(RawLog::new())));
+        link.tx_pinged = pinged;
+        link.rx_filter(bytes);
+        f.trace.lock().unwrap().leak.is_some()
+    };
+    let msg: &[u8] = b"sh: child setpgid (5 to 5): Operation not permitted\r\n";
+    // Between frames after a typed line: output the transport ignores.
+    assert!(!leaks(
+        false,
+        &[b"\x1eKabc1\x1fsh-3.2$ ", msg, b"\x1eDabc2:x\x1f"].concat()
+    ));
+    // While the answer to a ping is awaited.
+    assert!(leaks(true, &[b"\x1eKabc1\x1fsh-3.2$ ", msg].concat()));
+    // Inside a frame.
+    assert!(leaks(false, &[b"\x1eDabc2:", msg, b"\x1f"].concat()));
+    // A frame starting before its line ends.
+    assert!(leaks(
+        false,
+        &[&msg[..30], b"\x1eDabc2:x\x1f", &msg[30..]].concat()
+    ));
+    // Its `sh: ` inside the frame before it.
+    assert!(leaks(false, &[b"\x1eDabc2:sh: \x1f", &msg[4..]].concat()));
+}
+
 /// Length of the longest proper prefix of `id` that `buf` ends with, after
 /// `after`.
 fn id_prefix_at_end(buf: &[u8], id: &[u8; 8], after: usize) -> usize {
@@ -571,6 +672,14 @@ struct TestLink {
     /// `Faults::pinned`).
     rx_recent: u128,
     rx_id_left: u8,
+    /// The last target bytes since a line end or frame marker (at most
+    /// 32), and whether a setpgid message is under way between frames (see
+    /// `setpgid`).
+    rx_segment: Vec<u8>,
+    setpgid_open: bool,
+    /// Whether the host's last write was a ping: the transport is waiting
+    /// for its answer.
+    tx_pinged: bool,
     /// Kind byte of the current frame, and the digits after a field
     /// separator in an `A` or `F` frame, held until the next byte shows
     /// whether they are its checksum (see `Stream`).
@@ -737,24 +846,49 @@ impl TestLink {
         }
         Some(v)
     }
+    /// The test shell's own setpgid message (see `SETPGID`), called for
+    /// every target byte after `rx_recent` took it: a leak (see
+    /// `Faults::leak`) when it can change what the transport does, that is
+    /// when any of it lands in a frame (`in_frame` when it is recognised, the
+    /// `sh: ` before it not in the same stretch of output, or a frame marker
+    /// before its line ends) or while the transport waits for the answer to
+    /// a ping (the answer from which it learns the prompt at takeover
+    /// included). Wholly between frames otherwise, it is output the
+    /// transport ignores, like the shell's echo and prompts.
+    fn setpgid(&mut self, byte: u8) {
+        let f = self.faults.clone();
+        if matches!(byte, RS | US | b'\n') {
+            if self.setpgid_open && byte != b'\n' {
+                f.leak(self.rx_frames, self.tx_lines);
+            }
+            self.setpgid_open = false;
+            self.rx_segment.clear();
+            return;
+        }
+        if self.rx_segment.len() == 32 {
+            self.rx_segment.remove(0);
+        }
+        self.rx_segment.push(byte);
+        if recent_ends_with(self.rx_recent, SETPGID) {
+            if self.in_frame || self.tx_pinged || !self.rx_segment.ends_with(SETPGID_LINE) {
+                f.leak(self.rx_frames, self.tx_lines);
+            } else {
+                self.setpgid_open = true;
+            }
+        }
+    }
     /// Records the header (kind and tag) of the frame being read, with the
-    /// transport's random session id replaced by `*`.
+    /// transport's random session id masked (see `mask_header_id`).
     fn end_header(&mut self) {
         let Some(mut h) = self.header.take() else {
             return;
         };
         if let Some(id) = self.sid.id {
-            let (mask, _) = id_bytes(&h, &id);
-            for (b, in_id) in h.iter_mut().zip(mask) {
-                if in_id {
-                    *b = b'*';
-                }
-            }
+            h = mask_header_id(&h, &id);
         }
         self.faults.trace.lock().unwrap().headers.push(h);
     }
     fn rx_filter(&mut self, data: &[u8]) {
-        let f = self.faults.clone();
         for &byte in data {
             // The position, from the target's bytes before any fault.
             if byte == RS {
@@ -782,9 +916,7 @@ impl TestLink {
             if recent_ends_with(self.rx_recent, b"-serial-") {
                 self.rx_id_left = 8;
             }
-            if recent_ends_with(self.rx_recent, SETPGID) {
-                f.leak(self.rx_frames, self.tx_lines);
-            }
+            self.setpgid(byte);
             if let Some(h) = self.header.as_mut() {
                 if byte == b':' || byte == US || at.2 >= 24 {
                     self.end_header();
@@ -1081,9 +1213,15 @@ impl SerialLink for TestLink {
         if self.dropping_tx {
             // The guarded frame ends with ":\r:\r"; drop it whole.
             self.dropping_tx = !data.ends_with(b":\r:\r");
+            self.tx_pinged = false;
             return Ok(());
         }
-        let out = if start == 0 && data == PING && self.sid.hold.is_empty() {
+        self.tx_pinged = start == 0 && data == PING && self.sid.hold.is_empty();
+        if self.tx_pinged && self.setpgid_open {
+            // The rest of the message may land in the answer (see `setpgid`).
+            f.leak(self.rx_frames, self.tx_lines);
+        }
+        let out = if self.tx_pinged {
             // A ping (see `Stream::Ping`).
             let at = (Stream::Ping, self.pings, 0);
             self.pings += 1;
@@ -1365,6 +1503,9 @@ fn test_link(master: OwnedFd, faults: Arc<Faults>, rawlog: Arc<Mutex<RawLog>>) -
         header: None,
         rx_recent: 0,
         rx_id_left: 0,
+        rx_segment: Vec::new(),
+        setpgid_open: false,
+        tx_pinged: false,
         rx_kind: 0,
         rx_digits: Vec::new(),
         rx_digits_since: None,
@@ -2033,7 +2174,10 @@ fn faults_case(profile: Profile, rounds: std::ops::Range<usize>) {
 /// same frames and lines, and the target sends the same frames (kind and
 /// tag), up to the first fault whose effect depends on timing
 /// (`Faults::leak`). Noise, the only fault during takeover, never leaks, so
-/// at least the takeover is always compared. The rest of the timing
+/// at least the takeover is always compared, unless the test shell's own
+/// setpgid message hits one of its frames or ping answers (see
+/// `TestLink::setpgid`); the test then fails, as nothing showed that the
+/// takeover replays. The rest of the timing
 /// dependence (see docs/testing.md) is not recorded and is kept out of this
 /// run instead: a fixed seed whose run was checked to replay in full, and a
 /// 4 s latency (the fault tests use 1.5 s) so that a slow reply on a busy
