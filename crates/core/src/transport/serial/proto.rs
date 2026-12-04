@@ -1460,7 +1460,8 @@ impl Proto {
         }
     }
 
-    /// Simple request/response with retries. `accept` returns Some(Ok) on
+    /// Simple request/response with retries. `line` builds the command line
+    /// for a tag (sent with a `\r` appended); `accept` returns Some(Ok) on
     /// success, Some(Err) for a negative/garbled answer (retry at once).
     /// Requests must be idempotent: a damaged reply is retried at once.
     fn request<R>(
@@ -1483,7 +1484,7 @@ impl Proto {
         let mut budget = Budget::default();
         loop {
             let tag = self.tag();
-            let text = line(&tag);
+            let text = format!("{}\r", line(&tag));
             match self.exchange(&text, expect, extra, |f| accept(&tag, f))? {
                 Wait::Got(Ok(result)) => return Ok(result),
                 Wait::Got(Err(())) | Wait::Broken => self.missed(&mut budget, false)?,
@@ -1587,9 +1588,8 @@ impl Proto {
                 200,
                 |tag| {
                     format!(
-                        r"hash -r 2>/dev/null;printf \\036T%s: {tag};for t in {};do command -v $t>/dev/null 2>&1&&printf %s, $t;done;printf \\037;{}",
+                        r"hash -r 2>/dev/null;printf \\036T%s: {tag};for t in {};do command -v $t>/dev/null 2>&1&&printf %s, $t;done;printf \\037;",
                         GENERAL.join(" "),
-                        "\r"
                     )
                 },
                 |tag, f| {
@@ -1620,8 +1620,7 @@ impl Proto {
                 300,
                 |tag| {
                     format!(
-                        r#"printf \\036U%s: {tag};case $(printf A|base64 2>/dev/null)$(printf QUJD|base64 -d 2>/dev/null) in QQ==ABC) printf base64,;;esac;case $(printf A|od -An -v -tx1 2>/dev/null) in *41*) printf od,;;esac;case $(printf A|hexdump -v -e 1/1\ \"%02x\" 2>/dev/null) in 41) printf hexdump,;;esac;case $(printf ABC|head -c 2 2>/dev/null) in AB) printf head,;;esac;for t in cksum sha256sum md5sum;do set -- $(printf A|$t 2>/dev/null);printf %s=%s, $t $1;done;printf \\037;{}"#,
-                        "\r"
+                        r#"printf \\036U%s: {tag};case $(printf A|base64 2>/dev/null)$(printf QUJD|base64 -d 2>/dev/null) in QQ==ABC) printf base64,;;esac;case $(printf A|od -An -v -tx1 2>/dev/null) in *41*) printf od,;;esac;case $(printf A|hexdump -v -e 1/1\ \"%02x\" 2>/dev/null) in 41) printf hexdump,;;esac;case $(printf ABC|head -c 2 2>/dev/null) in AB) printf head,;;esac;for t in cksum sha256sum md5sum;do set -- $(printf A|$t 2>/dev/null);printf %s=%s, $t $1;done;printf \\037;"#,
                     )
                 },
                 |tag, f| {
@@ -1669,8 +1668,7 @@ impl Proto {
                 120,
                 |tag| {
                     format!(
-                        r"w=;for d in {CANDIDATES};do if [ -d $d ]&&[ -w $d ]&&{{ [ -d $d/{STAGING_PREFIX}{sid} ]||(umask 077;mkdir $d/{STAGING_PREFIX}{sid}&&echo $$ >$d/{STAGING_PREFIX}{sid}/o) 2>/dev/null;}};then w=$d;break;fi;done;printf \\036W%s:%s\\037 {tag} $w;{}",
-                        "\r"
+                        r"w=;for d in {CANDIDATES};do if [ -d $d ]&&[ -w $d ]&&{{ [ -d $d/{STAGING_PREFIX}{sid} ]||(umask 077;mkdir $d/{STAGING_PREFIX}{sid}&&echo $$ >$d/{STAGING_PREFIX}{sid}/o) 2>/dev/null;}};then w=$d;break;fi;done;printf \\036W%s:%s\\037 {tag} $w;",
                     )
                 },
                 |tag, f| {
@@ -1702,8 +1700,7 @@ impl Proto {
             dir.len() + 40,
             |tag| {
                 format!(
-                    r"_spd={dir};[ -d $_spd ]&&[ -w $_spd ]&&printf \\036V%s:%s\\037 {tag} $_spd;{}",
-                    "\r"
+                    r"_spd={dir};[ -d $_spd ]&&[ -w $_spd ]&&printf \\036V%s:%s\\037 {tag} $_spd;",
                 )
             },
             |tag, f| {
@@ -1726,8 +1723,7 @@ impl Proto {
             700,
             |tag| {
                 format!(
-                    r"stty -g >${{_spd:?}}/y 2>/dev/null;{dig}v=;read v<${{_spd}}/y;printf \\036G%s:%s:%s\\037 {tag} $1 $v;{}",
-                    "\r"
+                    r"stty -g >${{_spd:?}}/y 2>/dev/null;{dig}v=;read v<${{_spd}}/y;printf \\036G%s:%s:%s\\037 {tag} $1 $v;",
                 )
             },
             |tag, f| {
@@ -1806,8 +1802,7 @@ impl Proto {
         let size = if caps.wc { "n=$(wc -c<$t);" } else { "" };
         let line = |tag: &str| {
             format!(
-                r"t=${{_spd:?}}/t;rm -f $t;r=0;n=-;{{ i=0;while [ $i -lt 64 ];do printf 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef||r=1;i=$((i+1));done;}}>$t 2>/dev/null||r=1;{size}rm -f $t;printf \\036X%s:%s:%s:\\n {tag} $r ${{n:-0}};df -k $_spd 2>/dev/null;printf \\037;{}",
-                "\r"
+                r"t=${{_spd:?}}/t;rm -f $t;r=0;n=-;{{ i=0;while [ $i -lt 64 ];do printf 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef||r=1;i=$((i+1));done;}}>$t 2>/dev/null||r=1;{size}rm -f $t;printf \\036X%s:%s:%s:\\n {tag} $r ${{n:-0}};df -k $_spd 2>/dev/null;printf \\037;",
             )
         };
         // The reply is not checksummed: only two failed probes in a row
@@ -1845,8 +1840,7 @@ impl Proto {
             40,
             |tag| {
                 format!(
-                    r"for f in ${{_spd:?}}/*;do case ${{f##*/}} in h|o|y|q) ;; *) rm -f $f;; esac;done;printf \\036C%s\\037 {tag};{}",
-                    "\r"
+                    r"for f in ${{_spd:?}}/*;do case ${{f##*/}} in h|o|y|q) ;; *) rm -f $f;; esac;done;printf \\036C%s\\037 {tag};",
                 )
             },
             |tag, f| (f.kind == b'C' && f.tag == tag).then_some(Ok(())),
@@ -1956,8 +1950,7 @@ impl Proto {
                 Duration::from_millis(10) * parts as u32,
                 |tag| {
                     format!(
-                        r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;{}",
-                        "\r"
+                        r"x=${{_spd:?}}/{name};w=0;: >$x||w=1;i=0;while [ $i -lt {parts} ];do {append}||{{ w=1;break;}};i=$((i+1));done;{report}printf \\036F%s:%s:%s\\037 {tag} $w $1;",
                     )
                 },
                 |tag, f| {
@@ -2268,7 +2261,7 @@ impl Proto {
         let caps = self.caps();
         self.confirmed(
             140,
-            |tag| format!("{}\r", status_line(&caps, tag, xid)),
+            |tag| status_line(&caps, tag, xid),
             |_, f| parse_status(&sid, &caps, xid, f),
         )
     }
