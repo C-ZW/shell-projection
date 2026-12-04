@@ -11,3 +11,13 @@ Include the affected version or commit, host and target environment, reproductio
 ## Trust model
 
 The application runs commands with the connected account's permissions. Connect only to devices you are authorized to manage, verify SSH fingerprints, and review custom or HTML app commands before use. Capability declarations are not an operating-system sandbox for shell commands. See the [README](README.md) and [HTML app documentation](docs/html-apps.md) for boundaries and known limitations.
+
+## Web front end
+
+`shell-projection-web` serves the UI to a browser on the same PC. It listens on `127.0.0.1` only, accepts only the Host `127.0.0.1:PORT` (and, for the WebSocket, the matching Origin), sets no cookies, and protects the WebSocket with a random access token that is printed once in an address (`#token=...`) and moves from the URL fragment into the tab's `sessionStorage`. The full model, with the Content-Security-Policy, is in [web front end](docs/web.md#security-model). In short:
+
+- **The token is equivalent to a shell** on this PC and on every device the profiles can reach. Anyone who holds it and can reach the port controls Shell Projection. It passes through the address bar once.
+- Installed HTML apps and custom apps are trusted, executable content with the authority of the bound sessions.
+- Not covered: malware or other processes running as the same user, browser extensions, network exposure (there is no TLS; remote access is unsupported), and multiple users.
+
+Report a bypass of the Host, Origin or token checks, or a way to make the server accept a non-loopback request, as a vulnerability.

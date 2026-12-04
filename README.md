@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Some embedded Linux devices cannot do certain things themselves. Shell Projection lets a PC do them instead: a file manager, a text editor, search, PC-side file history and snapshots with diff and restore, and a serial console log. It reaches the device over SSH, a local shell, or a bare serial console, through a desktop app and an MCP server.
+Some embedded Linux devices cannot do certain things themselves. Shell Projection lets a PC do them instead: a file manager, a text editor, search, PC-side file history and snapshots with diff and restore, and a serial console log. It reaches the device over SSH, a local shell, or a bare serial console, through a desktop app, a local web server for an ordinary browser, and an MCP server.
 
 Nothing is installed on the device. When the device lacks a tool such as `stat`, `base64`, `find`, `grep` or a checksum tool, the PC substitutes for it; see [Target support](#target-support).
 
@@ -15,7 +15,8 @@ This is a personal side project. It is built with Rust and Tauri. It is develope
 - The serial protocol also has a pseudo-terminal test suite against a local shell, with injected corruption, drops and noise (`crates/core/tests/serial_link.rs`, macOS only).
 - SSH is tested against a disposable Alpine/OpenSSH Docker container, in CI.
 - The desktop UI is tested by scripted smoke runs of the native app on macOS.
-- Windows and Linux desktop builds are not built or tested. The MCP server and core build and run their tests on Linux in CI.
+- The web front end is tested by the same scenarios in headless Google Chrome on macOS (`npm run test:web`, in CI on macOS), plus Rust protocol tests and a transport test on a stub DOM. Safari, Firefox, headed browsers and any non-macOS desktop are untested; there is no remote access. See [web front end](docs/web.md).
+- Windows and Linux desktop builds are not built or tested. The MCP server, the core, and the service and web server crates build and run their tests on Linux in CI.
 - Other boards, BusyBox builds and distributions are untested.
 
 Details and commands: [testing](docs/testing.md).
@@ -29,6 +30,7 @@ Details and commands: [testing](docs/testing.md).
 - **File history and snapshots:** the PC records the previous and new content of files changed through the desktop or MCP (up to 1 MiB per file), keeps explicit snapshots of directory trees, and offers diffs and undoable restores. See [file history](docs/history.md).
 - **Serial console log:** console output of serial sessions is saved on the PC (5 MiB, one rotated file, mode 0600). It is captured only while the session is in console mode, not while Serial GUI mode is active. See [console log](docs/console-log.md).
 - **Devices:** saved local, SSH and serial devices appear on the desktop. Several sessions can be open at once; each tool window is bound to one device. SSH supports password, private-key and agent authentication, and requires a verified host fingerprint.
+- **Web front end:** the same UI in a browser tab on the same PC, from a loopback-only server protected by an access token; one controlling tab, an in-page PC path chooser instead of native dialogs. Read the [security model](docs/web.md#security-model) first. Run it from source with `npm run web`. See [web front end](docs/web.md).
 - **MCP server:** a standalone local stdio server with the same operations for one agent client. See [MCP](docs/mcp.md).
 - **Apps:** web apps in a native WebView window, declarative custom apps ([custom apps](docs/custom-apps.md)), and HTML apps written by an agent through MCP ([HTML apps](docs/html-apps.md)).
 - **Languages:** English and Traditional Chinese for built-in controls. See [interface languages](docs/localization.md).
@@ -81,6 +83,8 @@ npm run package -- -- --locked
 
 The bundle is written to `target/release/bundle/macos/Shell Projection.app`. `npm run package:release` produces separate desktop and MCP archives, a manifest and SHA-256 checksums under `dist/releases/`. The GitHub Release workflow runs CI first and creates a draft release for a matching version tag.
 
+To use a browser tab instead of the desktop window, run `npm run web` and open the address it prints. That address carries an access token equivalent to a shell on your PC; read the [security model](docs/web.md#security-model) first. The desktop app and the web server cannot use the same profile at the same time.
+
 Docker is needed only for the Docker integration tests. QEMU and python3 are needed only for the serial scorecard. Ordinary use needs no `.env`, database or API key.
 
 ### First connection
@@ -120,6 +124,7 @@ The table describes implemented paths, not certification for any device. Availab
 - **Serial line noise.** Noise that a tty reads as Ctrl-C, or Ctrl-D and Ctrl-Z when `stty` is missing (as on stock OpenWrt), can interrupt a command or log the shell out. This is detected afterwards, not prevented.
 - **Serial port sharing.** The port is opened exclusively (lock file plus `flock`). A second Shell Projection process, such as the MCP server while the desktop holds the port, is refused. Programs that do not use `flock`, such as `screen`, are not blocked.
 - **Serial output.** stdout and stderr of a command are returned separately; their relative order is not kept.
+- **Web front end.** Loopback only; the printed address carries a token that is equivalent to a shell on this PC and on the connected devices. No TLS, no multi-user support, no remote access. One controlling tab. Terminal output is dropped (with a marker) when the browser cannot keep up, and a browser that discards a background tab loses its unsaved text. Validated only in headless Chrome on macOS. It and the desktop app cannot use one profile at the same time. See [web front end](docs/web.md#limits-and-known-limitations).
 - **Removal** does not use a trash folder; only empty directories can be removed.
 - **Packaging.** macOS Apple Silicon only. Packages are not Developer ID signed or notarized and there are no automatic updates.
 - **Languages.** Core error and capability messages are Traditional Chinese. The desktop maps common ones to English; MCP clients get the original text. See [API](docs/api.md#language-of-messages).
@@ -133,12 +138,16 @@ Run from the repository root after `npm ci`.
 | `npm start` | Start the Tauri development application |
 | `npm run check` | JavaScript syntax, Rust formatting, strict Clippy |
 | `npm test` | Frontend build, frontend regressions, Rust workspace tests (includes the serial pseudo-terminal tests on macOS) |
+| `npm run web` | Build the UI and run the loopback web server; open the address it prints ([web front end](docs/web.md)) |
 | `npm run test:ui` | Native Tauri/WebView integration tests on macOS |
 | `npm run test:terminal` | Terminal input ordering and session isolation |
 | `npm run test:i18n` | Translation coverage and language-switch guards |
 | `npm run test:i18n:ui` | Language switching in the native macOS app |
 | `npm run test:ssh` | Rust SSH transport and Linux driver against Docker OpenSSH |
 | `npm run test:devices` | Multiple device windows in the native app against two Docker SSH targets |
+| `npm run test:web` | The UI scenarios against the web server in headless Chrome on macOS (system Chrome, or `SP_CHROME`) |
+| `npm run test:web:i18n` | Language switching through the web server in headless Chrome (local only) |
+| `npm run test:web:devices` | Multiple device windows through the web server against two Docker SSH targets (local only) |
 | `npm run test:mcp` | stdio MCP protocol and device API on macOS |
 | `npm run test:mcp:ssh` | GUI-free MCP task and reconnect against Docker SSH |
 | `npm run test:serial-qemu` | Serial scorecard against OpenWrt in QEMU (local only; needs `qemu-system-aarch64` and python3) |
@@ -149,12 +158,12 @@ Run from the repository root after `npm ci`.
 | `npm run package` | Build the release application bundle |
 | `npm run package:release` | Build separate macOS arm64 archives and checksums |
 
-[CI](.github/workflows/ci.yml) runs on GitHub-hosted runners with no secrets. The macOS job runs `check`, `npm test`, `test:ui` and `test:mcp`. The Linux job runs the core and MCP tests, `test:ssh` and `test:mcp:ssh`. `test:devices`, `test:i18n:ui`, `test:serial-qemu`, `test:serial-desktop` and the agent runs are not in CI. Both QEMU runners skip with success when QEMU is missing unless `SP_REQUIRE_QEMU=1`. See [CI and releases](docs/releasing.md) and [testing](docs/testing.md).
+[CI](.github/workflows/ci.yml) runs on GitHub-hosted runners with no secrets. The macOS job runs `check`, `npm test`, `test:ui`, `test:web` and `test:mcp`. The Linux job lints, tests and builds the core, MCP, service and web crates, and runs `test:ssh` and `test:mcp:ssh`. `test:devices`, `test:i18n:ui`, `test:web:devices`, `test:web:i18n`, `test:serial-qemu`, `test:serial-desktop` and the agent runs are not in CI. Both QEMU runners skip with success when QEMU is missing unless `SP_REQUIRE_QEMU=1`. See [CI and releases](docs/releasing.md) and [testing](docs/testing.md).
 
 ## Architecture
 
 ```text
-Desktop UI (Tauri IPC) or MCP server
+Desktop UI (Tauri IPC), browser UI (WebSocket) or MCP server
   ├─ ReadSource  ── implementation.read[operation]  ── target
   └─ WriteSource ── implementation.write[operation] ── target
                                                         │
@@ -170,16 +179,17 @@ Desktop UI (Tauri IPC) or MCP server
 | Target | Translate operations into shell commands | [`target.rs`](crates/core/src/target.rs) |
 | Transport | Run commands; return bytes, stderr and exit status | [`transport/`](crates/core/src/transport): `local.rs`, `ssh.rs`, `serial/` |
 
-The core crate does not depend on Tauri or the desktop UI. See the [driver reference](docs/drivers.md) and [architecture notes](docs/architecture.md), both in Traditional Chinese, and the English [API](docs/api.md) and [operation interface](docs/operation-interface.md).
+The core crate does not depend on Tauri or any UI. The desktop and the web server share one front-end-neutral backend, `crates/service`; the renderer reaches either through a transport seam in `bridge.js` ([architecture notes](docs/architecture.md)). See the [driver reference](docs/drivers.md) and [architecture notes](docs/architecture.md), both in Traditional Chinese, and the English [API](docs/api.md) and [operation interface](docs/operation-interface.md).
 
 ## Repository layout
 
 ```text
 crates/core/           Rust API, sources, targets, transports, transfers, history, stores
 crates/mcp/            Standalone stdio MCP server
-crates/service/        Desktop backend shared by front ends: device sessions, jobs, history, stores
+crates/service/        Backend shared by the desktop and web front ends: device sessions, jobs, history, stores, front-end lock
+crates/web/            Loopback web server (`shell-projection-web`): HTTP, WebSocket, access token
 src-tauri/             Native application, IPC, dialogs, menus, windows
-src/renderer/          Desktop UI
+src/renderer/          UI shared by both front ends (transport-web.js is web only)
 scripts/               Frontend build, test runners, demo scripts
 tests/ssh/             Docker OpenSSH fixture
 examples/custom-apps/  Importable custom-app definitions
@@ -192,6 +202,7 @@ docs/                  Reference documents
 | --- | --- | --- |
 | [Install and upgrade](docs/install.md) | English | Packages, MCP setup, fingerprints |
 | [Desktop guide](docs/desktop.md) | English | Windows, files, transfers, web apps, settings files |
+| [Web front end](docs/web.md) | English | Browser access: start-up, security model, differences from the desktop |
 | [MCP](docs/mcp.md) | English | Tools and examples |
 | [API](docs/api.md) | English | Device API v1 |
 | [Operation interface](docs/operation-interface.md) | English | Descriptors and discovery |
@@ -204,7 +215,7 @@ docs/                  Reference documents
 
 ## Contributing
 
-See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md). Use [GitHub Issues](https://github.com/C-ZW/shell-projection/issues) for bugs. Include host OS, connection type, target OS and shell, steps, and expected versus actual behavior, and remove credentials and private data from logs.
+See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md) (the web server's security model is in [web front end](docs/web.md#security-model)). Use [GitHub Issues](https://github.com/C-ZW/shell-projection/issues) for bugs. Include host OS, connection type, target OS and shell, steps, and expected versus actual behavior, and remove credentials and private data from logs.
 
 ## License
 

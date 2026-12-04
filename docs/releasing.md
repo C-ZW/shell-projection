@@ -6,8 +6,8 @@
 
 | Job | Runner | Checks |
 | --- | --- | --- |
-| macOS desktop and MCP | `macos-15` (arm64) | Version consistency, JS syntax, rustfmt, strict workspace Clippy, Rust tests, native WebView UI/restart tests, standalone MCP protocol/local operations |
-| Linux headless core and SSH | `ubuntu-24.04` | CLI-only core/MCP lint, tests and release build; Docker OpenSSH/BusyBox driver tests; a GUI-free MCP client task, file transfer, forced socket loss, direct reconnect, and stale-session rejection |
+| macOS desktop and MCP | `macos-15` (arm64) | Version consistency, JS syntax, rustfmt, strict workspace Clippy, Rust tests, native WebView UI/restart tests, the same UI scenarios through the web server in headless Chrome (`npm run test:web`, using the Chrome installed on the runner), standalone MCP protocol/local operations |
+| Linux headless core and SSH | `ubuntu-24.04` | CLI-only core, MCP, service and web crates: lint, tests (the web crate with the built UI embedded) and the MCP release build; Docker OpenSSH/BusyBox driver tests; a GUI-free MCP client task, file transfer, forced socket loss, direct reconnect, and stale-session rejection |
 
 The Linux job installs CLI build dependencies only; it does not build Tauri or need a display server. Docker fixtures are created in that job, publish random loopback ports, mount no host directories, use disposable test-only credentials, and are removed afterward. macOS does not need Docker or a connection to the Linux job. The existing multi-device desktop/Docker suite remains available as `npm run test:devices` on a Mac with Docker, but is not a dependency of hosted CI.
 
