@@ -89,6 +89,8 @@ class DeviceApp {
   get online() { return this.entry.state === 'connected'; }
   update(entry) {
     const changed = entry.generation !== this.entry.generation || entry.state !== this.entry.state;
+    // Like cached file rows, process rows of an earlier login must not become actionable on a new one.
+    if (entry.generation !== this.entry.generation) this.processList?.replaceChildren();
     this.entry = entry;
     if (entry.generation > this.newestGeneration) this.newestGeneration = entry.generation;
     for (const tool of this.tools.values()) if (tool.connection) tool.connection.textContent = deviceConnectionLabel(entry);
@@ -283,14 +285,15 @@ class DeviceApp {
     body.append(form, output);
   }
   buildProcesses(body) {
-    const list = element('div', '', 'file-list device-files');
+    const list = element('div', '', 'file-list device-files'); this.processList = list;
     const refresh = () => this.task('processes', async (rpc, generation) => {
       const result = await rpc('processes'); if (generation !== this.entry.generation) return;
       list.replaceChildren();
       for (const process of result.rows) {
         const row = element('div', undefined, 'device-file-row'); row.append(element('span', `${process.pid} · ${process.name}`, 'device-file-name'), element('small', `${process.state} · ${bytes(process.residentBytes ?? process.virtualBytes ?? 0)} ${process.residentBytes !== undefined ? 'RSS' : 'VM'}`));
-        row.append(button(t("終止","Terminate"), () => this.task('processes', async action => {
+        row.append(button(t("終止","Terminate"), () => generation !== this.entry.generation ? undefined : this.task('processes', async action => {
           if (!await ask(t("終止程序？","Terminate this process?"), `${this.entry.profile.label} · PID ${process.pid} · ${process.name}`, { danger: true, confirm: 'SIGTERM' })) return;
+          if (generation !== this.entry.generation) return;
           await action('terminate', { pid: process.pid, startTime: process.startTime }); row.remove();
         }))); list.append(row);
       }

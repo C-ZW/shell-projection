@@ -614,6 +614,20 @@ const tests = {
     r.files.onkeydown({ key: 'a', metaKey: true, target: { matches: () => false }, preventDefault() {}, stopPropagation() {} });
     assert.deepEqual([...r.selection].sort(), ['/d/alpha', '/d/alpine'], 'Cmd+A also replaces');
   },
+  async 'process rows of an earlier login are not kept or actionable after a new login'() {
+    const h = setup(), r = h.runtime;
+    r.create('processes');
+    const first = await h.request('processes.list');
+    first.resolve({ rows: [{ pid: 7, name: 'sshd', state: 'S', startTime: 5, residentBytes: 1 }], fetchedAt: 1 }); await tick(); await tick();
+    const rows = () => r.tools.get('processes').node.descendants().filter(node => node.className.includes('device-file-row'));
+    assert.equal(rows().length, 1);
+    const terminate = rows()[0].descendants().find(node => node.tagName === 'BUTTON');
+    r.update({ ...h.entry, state: 'disconnected', generation: undefined });
+    r.update({ ...h.entry, generation: 2 });
+    assert.equal(rows().length, 0, 'the previous login process rows are gone');
+    terminate.click(); await tick(); await tick();
+    assert.equal(h.asks.length, 0, 'an old row cannot ask to terminate on the new login');
+  },
   async 'a transfer completion leaves navigation and search in control of the file listing'() {
     const h = setup(), r = h.runtime, completions = [];
     r.create('files'); r.sortFiles.value = 'name';
