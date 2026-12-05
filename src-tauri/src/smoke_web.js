@@ -108,8 +108,14 @@
       await wait(() => !chooser() && document.querySelector('#connect-form').elements.keyPath.value, 'key chooser closes and fills the key path');
       const keyPath = document.querySelector('#connect-form').elements.keyPath.value;
       check(keyPath.startsWith('/') && keyPath.endsWith('/pc/upload/first.txt') && connection.open, `chosen key path fills the form: ${keyPath}`);
+      // Chrome fires a dialog's close event with the next rendered frame (before the animation callbacks), not as a task:
+      // on a slow runner or a hidden page it can arrive after the dialog was opened again, and would then look like a
+      // close during the attempt below. Wait for it here, so that what is recorded below is the attempt's own.
+      let closeDelivered = false;
+      connection.addEventListener('close', () => { closeDelivered = true; }, { once: true });
       document.querySelector('#close-connect').click();
       check(!connection.open, 'connection dialog closes');
+      await wait(() => closeDelivered, 'the close event of the closed connection dialog is delivered');
       passed('PC path chooser over the connection dialog');
 
       // While a connection attempt is in progress its dialog refuses Escape: closed, the attempt would go on with its
@@ -124,6 +130,12 @@
       const form = document.querySelector('#connect-form');
       document.querySelector('#connect-button').click();
       check(connection.open, 'connection dialog open for the silent port');
+      // From here to the end of the attempt the dialog must neither close nor fire close; every event is kept with its
+      // time, whether the browser made it, and the open state, so that a failure explains itself.
+      const connectStart = performance.now();
+      const connectEvents = [];
+      const recordEvent = event => connectEvents.push(`${event.type}@${Math.round(performance.now() - connectStart)}ms trusted=${event.isTrusted} cancelable=${event.cancelable} open=${connection.open} activation=${navigator.userActivation.isActive}`);
+      connection.addEventListener('cancel', recordEvent); connection.addEventListener('close', recordEvent);
       form.querySelector('[name="type"][value="ssh"]').click();
       form.elements.host.value = '127.0.0.1'; form.elements.port.value = silentPort; form.elements.username.value = 'smoke';
       form.elements.auth.value = 'agent'; form.elements.auth.dispatchEvent(new Event('change', { bubbles: true }));
@@ -136,19 +148,16 @@
       await wait(() => trustedClicks === 1 && form.dataset.connecting === 'true', 'a real click on Connect starts the attempt');
       // Chrome closes the dialog, if at all, while handling the key press; it must not close even for a moment.
       let connectEscapes = 0;
-      const connectEvents = [];
       const countEscape = event => { if (event.key === 'Escape' && event.isTrusted) connectEscapes++; };
-      const recordCancel = event => connectEvents.push(`cancel cancelable=${event.cancelable}`), recordClose = () => connectEvents.push('close');
       window.addEventListener('keydown', countEscape, true);
-      connection.addEventListener('cancel', recordCancel); connection.addEventListener('close', recordClose);
       for (const count of [1, 2, 3]) {
         await window.__smokeProgress('driver: press-escape smoke-connect-target');
         await wait(() => connectEscapes === count, `trusted Escape ${count} reaches the page`);
         await new Promise(resolve => setTimeout(resolve, 0));
-        check(connection.open && !connectEvents.includes('close') && form.dataset.connecting === 'true', `Escape ${count} does not close the connection dialog while connecting: open=${connection.open} ${JSON.stringify(connectEvents)}`);
+        check(connection.open && !connectEvents.some(event => event.startsWith('close')) && form.dataset.connecting === 'true', `Escape ${count} does not close the connection dialog while connecting: open=${connection.open} connecting=${form.dataset.connecting} at ${Math.round(performance.now() - connectStart)}ms events=${JSON.stringify(connectEvents)}`);
       }
       window.removeEventListener('keydown', countEscape, true);
-      connection.removeEventListener('cancel', recordCancel); connection.removeEventListener('close', recordClose);
+      connection.removeEventListener('cancel', recordEvent); connection.removeEventListener('close', recordEvent);
       await window.__smokeProgress('driver: silent-listener close');
       await wait(() => form.dataset.connecting !== 'true', 'the attempt fails once the port closes');
       check(connection.open && document.querySelector('#connect-error').textContent, `the failure shows in the open dialog: ${document.querySelector('#connect-error').textContent}`);
