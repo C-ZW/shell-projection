@@ -10,7 +10,7 @@
 | SSH | Disposable Alpine/OpenSSH Docker container (`npm run test:ssh`, `npm run test:mcp:ssh`). Runs in CI on Linux. |
 | Desktop UI | Scripted smoke runs of the native app on macOS (`npm run test:ui`, `npm run test:devices`, `npm run test:i18n:ui`). `test:ui` runs in CI; the other two are local. `npm run test:serial-desktop` (below) is local too. |
 | Web front end ([web.md](web.md)) | The desktop's UI scenarios plus a web-only scenario, run against the debug web server in headless Google Chrome on macOS (`npm run test:web`; `test:web:devices` and `test:web:i18n` are local). Rust protocol tests and a transport test on a stub DOM run in `npm test`. Safari, Firefox, headed browsers and non-macOS desktops are not tested. |
-| Windows and Linux desktop builds | Not built or tested. The service and web crates build, lint and run their Rust tests on Linux in CI. |
+| Windows and Linux desktop builds | Not built or tested. The core, MCP, service and web crates build, lint and run their Rust tests on Linux in CI. |
 | Other boards, BusyBox builds and distributions | Not tested. One Alpine image and one OpenWrt image do not certify other devices. |
 
 The 29-case count is the number of `runCase` calls in `scripts/test-serial-qemu.cjs`. The pass result is recorded by the maintainer from local runs; CI does not reproduce it.

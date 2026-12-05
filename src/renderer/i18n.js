@@ -37,7 +37,7 @@ const staticEnglish = {
   '主機位置':'Host','連接埠':'Port','使用者':'Username','驗證方式':'Authentication','密碼':'Password',
   '私鑰檔案':'Private key','僅用於本次連線，不儲存':'Used for this connection only; not saved','私鑰路徑':'Private key path',
   '選擇':'Choose','私鑰密語':'Key passphrase','Serial 裝置':'Serial device','掃描':'Scan','鮑率':'Baud rate',
-  '8N1。連線後先在主控台登入。GUI 模式需要 POSIX Shell、base64 與 base64 -d。文字儲存限 SSH。':'8N1. Log in through the terminal first. GUI mode needs a POSIX shell, base64 and base64 -d. Text saving requires SSH.',
+  '8N1。連線後先在主控台登入。GUI 模式需要 sh、printf、cat 或 dd、rm、mkdir、mv，以及 base64、od 或 hexdump 其一。':'8N1. Log in through the terminal first. GUI mode needs sh, printf, cat or dd, rm, mkdir, mv, and one of base64, od or hexdump.',
   '連線設定會儲存；密碼與密語不會。':'Connection settings are saved; passwords and passphrases are not.',
   '先選擇連線方式':'Choose a connection method','取消':'Cancel','確認':'Confirm','新增網頁應用':'Add web app',
   '加入桌面，以應用程式視窗開啟。':'Add a desktop shortcut that opens in its own app window.','網址':'URL',

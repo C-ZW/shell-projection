@@ -52,6 +52,6 @@ CI (`.github/workflows/ci.yml`) runs `npm run check`, `npm test`, `npm run test:
 
 ## Working here
 
-- The work branch is `serial-v2`; agent worktrees may be cut from `main`, so run `git merge --ff-only serial-v2` first.
+- The work branch is `serial-v2` (kept equal to `main`); a fresh clone has no local `serial-v2`, and an agent worktree cut from an older `main` should fast-forward to `origin/main` first.
 - One writer per file at a time. Do not reformat files you are not changing.
 - Docs must stay true: serial is validated on OpenWrt in QEMU only, never on physical hardware. Known limitations are listed in `README.md`, `docs/drivers.md` and `docs/history.md`; update them when behaviour changes.
