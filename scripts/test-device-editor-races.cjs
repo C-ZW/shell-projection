@@ -663,6 +663,32 @@ const tests = {
     resolveList([job(2, '/retained')]); await open;
     assert.match(jobs.textContent, /\/retained/);
   },
+  async 'progress events repaint the job list at most about five times a second and state changes at once'() {
+    const h = setup(), layer = new FakeElement('div');
+    h.context.$ = selector => selector === '#window-layer' ? layer : layer.descendants().find(node => `#${node.id}` === selector) || null;
+    vm.runInContext('jobWindow()', h.context);
+    const list = h.context.$('#file-jobs');
+    let renders = 0; const replace = list.replaceChildren.bind(list); list.replaceChildren = (...nodes) => { renders++; replace(...nodes); };
+    const update = vm.runInContext('updateFileJob', h.context);
+    const job = {id:1, kind:'transfer', input:{paths:['/a'], directory:'/b'}, state:'running', completedPaths:[], skippedPaths:[], total:100};
+    for (let i = 1; i <= 40; i++) update({...job, revision:i, bytes:i});
+    assert.ok(renders <= 2, `40 progress events rendered ${renders} times at once`);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.ok(renders <= 3, `the trailing render is one more render, not ${renders}`);
+    assert.match(list.textContent, /40 B \/ 100 B/, 'the trailing render shows the last progress');
+    for (let i = 41; i <= 60; i++) update({...job, revision:i, bytes:i});
+    update({...job, revision:61, bytes:100, state:'completed'});
+    assert.match(list.textContent, /完成 · /, 'a state change renders at once');
+    assert.match(list.textContent, /100 B \/ 100 B/);
+    const before = renders;
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.ok(renders - before <= 1, 'a leftover trailing render does no harm');
+    assert.match(list.textContent, /完成 · /, 'a late trailing render keeps the final state');
+    update({...job, id:2, revision:1, bytes:5});
+    assert.match(list.textContent, /5 B \/ 100 B/, 'a new job renders at once');
+    update({...job, id:2, revision:2, bytes:6, warnings:['w']});
+    assert.match(list.textContent, /警告：w/, 'a new warning renders at once');
+  },
   async 'a completed transfer displays the service warnings'() {
     const h = setup(), layer = new FakeElement('div');
     h.context.$ = selector => selector === '#window-layer' ? layer : layer.descendants().find(node => '#' + node.id === selector) || null;

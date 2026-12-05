@@ -65,9 +65,21 @@ function renderJobs() {
     row.append(info,actions);list.append(row);
   }
 }
+// The core reports progress once per 256 KiB chunk; repaint the list about 5 times a second, with a trailing repaint.
+// Anything but a plain progress change (state, phase, error, warning, retry flags, a new job) repaints at once.
+const jobRender={timer:null,at:0};
+function renderJobsNow() {if(jobRender.timer!==null){clearTimeout(jobRender.timer);jobRender.timer=null;}jobRender.at=Date.now();renderJobs();}
+function renderJobsSoon() {
+  if(jobRender.timer!==null)return;
+  jobRender.timer=setTimeout(renderJobsNow,Math.max(0,200-(Date.now()-jobRender.at)));
+}
+function jobChangedShape(before,job) {
+  return !before||['state','phase','error','retryBlocked','retriedBy'].some(key=>before[key]!==job[key])||(before.warnings?.length||0)!==(job.warnings?.length||0);
+}
 function updateFileJob(job) {
-  if ((fileJobs.entries.get(job.id)?.revision || 0) > (job.revision || 0)) return;
-  fileJobs.entries.set(job.id,job);renderJobs();
+  const before=fileJobs.entries.get(job.id);
+  if ((before?.revision || 0) > (job.revision || 0)) return;
+  fileJobs.entries.set(job.id,job);if(jobChangedShape(before,job))renderJobsNow();else renderJobsSoon();
   if(job.state!=='running') {const callback=fileJobs.watchers.get(job.id);if(callback){fileJobs.watchers.delete(job.id);callback(job);}}
 }
 async function refreshFileJobs() {
