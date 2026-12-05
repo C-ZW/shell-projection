@@ -158,6 +158,21 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
         return Err("INVALID_REQUEST: 未知工作類型".into());
     };
     let mut jobs = state.jobs.entries.lock().map_err(|_| "Job 鎖錯誤")?;
+    // `retryOf`: the job this one retries. A job is retried once; a second
+    // request would replay its original input.
+    let retry_of = match payload["retryOf"].as_u64() {
+        Some(id) => jobs.get(&id).cloned(),
+        None => None,
+    };
+    if let Some(original) = &retry_of {
+        let status = original.status.lock().map_err(|_| "Job 鎖錯誤")?;
+        if status["retriedBy"].is_u64() {
+            return Err("CONFLICT: 此工作已重試過".into());
+        }
+        if !matches!(status["state"].as_str(), Some("failed" | "cancelled")) {
+            return Err("CONFLICT: 只有失敗或已取消的工作可以重試".into());
+        }
+    }
     let running = jobs
         .values()
         .filter(|j| j.status.lock().is_ok_and(|s| s["state"] == "running"))
@@ -182,7 +197,15 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
         ),
     });
     jobs.insert(id, job.clone());
+    if let Some(original) = &retry_of
+        && let Ok(mut status) = original.status.lock()
+    {
+        status["retriedBy"] = json!(id);
+    }
     drop(jobs);
+    if let Some(original) = retry_of {
+        publish(service, &original, json!({"retriedBy":id}));
+    }
     let handle = service.clone();
     let input = payload["input"].clone();
     std::thread::spawn(move || {
@@ -549,6 +572,80 @@ mod tests {
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, ["first.txt", "second.txt"]);
+        service.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A job that has been retried is not retried again: the second request
+    /// would replay the original input, so it is refused, and the original
+    /// status says it was retried (the renderer then hides Retry, also after
+    /// a reload).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_job_can_be_retried_only_once() {
+        let root = std::env::temp_dir().join(format!(
+            "sp-service-job-retry-once-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let data = root.join("data");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        for directory in [&data, &source, &destination] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let first = source.join("first.txt");
+        let second = source.join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::os::unix::fs::symlink(&first, &second).unwrap();
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data,
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            Arc::new(QuietHost),
+        );
+        let from = fenced_session(&service, "source-device", 11, &destination);
+        let to = fenced_session(&service, "destination-device", 22, &source);
+        let input = json!({
+            "paths":[first.to_str().unwrap(),second.to_str().unwrap()],
+            "directory":destination.to_str().unwrap(),
+            "conflict":"error",
+            "cut":false
+        });
+        let started = dispatch(
+            &service,
+            "device-job-start",
+            json!({"apiVersion":1,"kind":"transfer","source":from,"destination":to,"input":input}),
+        )
+        .unwrap();
+        let original = started["id"].as_u64().unwrap();
+        let job = wait_for_end(&service, original);
+        assert_eq!(job["state"], "failed", "{job}");
+        assert!(job["retriedBy"].is_null(), "{job}");
+
+        std::fs::remove_file(&second).unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+        let mut request = retry_request(&job);
+        request["retryOf"] = json!(original);
+        let retried = dispatch(&service, "device-job-start", request.clone())
+            .unwrap_or_else(|error| panic!("Retry was refused: {error}"));
+        let retry_id = retried["id"].as_u64().unwrap();
+        let listed = dispatch(&service, "device-job-list", Value::Null).unwrap();
+        let listed = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"] == original)
+            .unwrap();
+        assert_eq!(listed["retriedBy"], retry_id, "{listed}");
+        let error = dispatch(&service, "device-job-start", request).unwrap_err();
+        assert!(error.starts_with("CONFLICT"), "{error}");
+        wait_for_end(&service, retry_id);
         service.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

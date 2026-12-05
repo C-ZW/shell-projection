@@ -35,7 +35,7 @@ function jobWindow() {
   }
   windows.open('transfers');renderJobs();
 }
-function retryableFileJob(job) {return job&&['failed','cancelled'].includes(job.state)&&!job.retryBlocked;}
+function retryableFileJob(job) {return job&&['failed','cancelled'].includes(job.state)&&!job.retryBlocked&&!job.retriedBy;}
 function renderJobs() {
   const list=$('#file-jobs');if(!list)return;list.replaceChildren();
   for(const job of [...fileJobs.entries.values()].reverse()) {
@@ -60,7 +60,7 @@ function renderJobs() {
         if(pending.size)input.finish=[...pending.values()];else delete input.finish;
       }
       if(current.kind==='transfer'&&!input.paths.length&&!input.finish)return;
-      await startFileJob({kind:current.kind,source:current.source,destination:current.destination,input});
+      await startFileJob({kind:current.kind,source:current.source,destination:current.destination,input,retryOf:current.id});
     })));
     row.append(info,actions);list.append(row);
   }

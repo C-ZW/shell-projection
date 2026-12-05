@@ -695,6 +695,9 @@ const tests = {
     update({...job, revision:2, retryBlocked:true, phase:'finalizing'});
     await retry();
     assert.equal(restarts.length, 1, 'a previously rendered button cannot bypass a more recent retry block');
+    assert.equal(restarts[0].retryOf, 1, 'the retry names the job it retries');
+    update({...job, revision:3, retriedBy:9});
+    assert.equal(h.context.$('#file-jobs').children.find(row => row.textContent.includes('/dest')).descendants().filter(node => node.tagName === 'BUTTON').length, 0, 'a retried job offers no Retry');
   },
   async 'reopening a custom app retries a failed initial load'() {
     for (const command of ['custom-state-load','custom-context']) {
