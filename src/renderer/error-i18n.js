@@ -104,6 +104,8 @@ const errorI18nExact = new Map([
   ['無法確認各目的項目是否為不同項目；請改用重新命名', 'Could not confirm that the destination items are different entries. Choose Rename instead.'],
   ['無法確認目的位置與來源在裝置上是否為同一位置', 'Could not confirm on the device whether the destination and the source are the same location.'],
   ['無法找到可用名稱', 'No available destination name was found.'],
+  ['此工作已重試過', 'This job has already been retried.'],
+  ['只有失敗或已取消的工作可以重試', 'Only a failed or cancelled job can be retried.'],
   ['無法判定來源裝置的家目錄', 'The home directory of the source device could not be determined.'],
   ['無法在裝置上比對路徑是否為同一項目', 'Could not compare on the device whether the paths are the same entry.'],
   ['裝置回傳的路徑比對結果無效', 'The device returned an invalid path comparison result.'],
