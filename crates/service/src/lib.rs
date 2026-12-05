@@ -236,7 +236,8 @@ impl Service {
             custom_local_writes: Mutex::new(()),
             sessions: Mutex::new(HashMap::new()),
             device_dirty: Mutex::new(HashSet::new()),
-            generation: AtomicU64::new(0),
+            // Milliseconds since the Unix epoch: a reference from an earlier process is never current.
+            generation: AtomicU64::new(shell_projection_core::now()),
             connect_gate: Mutex::new(HashSet::new()),
             store: Mutex::new(ConnectionStore::new(&directory)),
             webapps: Mutex::new(shell_projection_core::webapps::WebAppStore::new(&directory)),
@@ -588,6 +589,18 @@ mod tests {
             .unwrap();
         assert_eq!(fixture.events(), vec![("devices-changed", Value::Null)]);
         assert!(fixture.service.sessions.lock().unwrap().is_empty());
+    }
+
+    /// A reference kept from before a restart must not be accepted by the
+    /// next process: generations start from the wall clock, not from 1, and
+    /// stay below 2^53 so the renderer holds them exactly as JSON numbers.
+    #[test]
+    fn session_generations_are_seeded_from_the_clock() {
+        let before = shell_projection_core::now();
+        let fixture = Fixture::new("generation-seed");
+        let first = fixture.service.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(first > before, "{first} <= {before}");
+        assert!(first < 1 << 53, "{first}");
     }
 
     /// A disconnect that validated generation 1 must not remove a session that a

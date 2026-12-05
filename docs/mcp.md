@@ -60,7 +60,7 @@ Discover operations using the returned `session` reference:
 
 ```json
 {
-  "session": { "id": "profile-<returned ID>", "generation": 1 },
+  "session": { "id": "profile-<returned ID>", "generation": 1796484455850 },
   "operation": "files.search"
 }
 ```
@@ -70,7 +70,7 @@ Send this to `operations_list`. Then use the exact session reference in an opera
 ```json
 {
   "apiVersion": 1,
-  "session": { "id": "profile-<returned ID>", "generation": 1 },
+  "session": { "id": "profile-<returned ID>", "generation": 1796484455850 },
   "operation": "files.search",
   "input": {
     "root": "/absolute/project/folder",

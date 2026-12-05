@@ -38,12 +38,23 @@ impl Session {
         result
     }
 }
-#[derive(Default)]
 struct Server {
     sessions: BTreeMap<String, Session>,
     generation: u64,
     initialized: bool,
     history: Option<Arc<History>>,
+}
+impl Default for Server {
+    /// Generations start at the wall clock (milliseconds since the Unix
+    /// epoch), so a reference kept from an earlier process is never current.
+    fn default() -> Self {
+        Self {
+            sessions: BTreeMap::new(),
+            generation: shell_projection_core::now(),
+            initialized: false,
+            history: None,
+        }
+    }
 }
 /// The local driver drives the Mac the server runs on, and exists on macOS
 /// only. The message is the desktop's (service `connect`).
@@ -732,6 +743,30 @@ mod tests {
         let (driver, info) = fixture_driver();
         let result = server.register_session(id, &args, driver, info, None, None);
         (server, result)
+    }
+
+    /// A reference kept from before a server restart must not be accepted by
+    /// the next process: generations start from the wall clock, not from 1,
+    /// and stay below 2^53 so a JavaScript client holds them exactly.
+    #[cfg(unix)]
+    #[test]
+    fn session_generations_are_seeded_from_the_clock() {
+        let before = shell_projection_core::now();
+        let fixture = Fixture::new("generation-seed");
+        let (server, first) = fixture_connection(&fixture, false);
+        let generation = first["session"]["generation"].as_u64().unwrap();
+        assert!(generation > before, "{generation} <= {before}");
+        assert!(generation < 1 << 53, "{generation}");
+        assert!(
+            server
+                .current(&serde_json::from_value(first["session"].clone()).unwrap())
+                .is_ok()
+        );
+        let stale = SessionRef {
+            id: first["session"]["id"].as_str().unwrap().into(),
+            generation: 1,
+        };
+        assert!(server.current(&stale).is_err());
     }
 
     #[test]
