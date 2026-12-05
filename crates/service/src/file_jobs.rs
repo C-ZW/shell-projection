@@ -15,6 +15,10 @@ use std::{
 pub struct Job {
     pub cancel: AtomicBool,
     pub status: Mutex<Value>,
+    /// Held through a publish, emit included, so that the job's events
+    /// reach the host in revision order although `status` is not held while
+    /// the host emits.
+    pub emitting: Mutex<()>,
 }
 #[derive(Default)]
 pub struct Jobs {
@@ -23,8 +27,12 @@ pub struct Jobs {
 }
 /// The job request as submitted. Retry sends these back, so progress never changes them.
 const REQUEST: [&str; 5] = ["id", "kind", "source", "destination", "input"];
+/// Merge `patch` into the job status and emit the new status. The host may
+/// block in `emit`, so it is called after `status` is released (readers such
+/// as `device-job-list` do not wait for it) and with `emitting` held.
 pub(crate) fn publish(service: &Service, job: &Job, patch: Value) {
-    if let Ok(mut status) = job.status.lock() {
+    let _emitting = job.emitting.lock();
+    let snapshot = if let Ok(mut status) = job.status.lock() {
         for (key, value) in patch.as_object().into_iter().flatten() {
             if REQUEST.contains(&key.as_str()) {
                 continue;
@@ -59,8 +67,11 @@ pub(crate) fn publish(service: &Service, job: &Job, patch: Value) {
             }
         }
         status["revision"] = json!(status["revision"].as_u64().unwrap_or(0) + 1);
-        service.emit(Event::Job(status.clone()));
-    }
+        status.clone()
+    } else {
+        return;
+    };
+    service.emit(Event::Job(snapshot));
 }
 fn current(service: &Service, value: &Value) -> Result<Arc<crate::Session>> {
     let reference: SessionRef = serde_json::from_value(value.clone())
@@ -195,6 +206,7 @@ pub fn dispatch(service: &Arc<Service>, command: &str, payload: Value) -> Result
         status: Mutex::new(
             json!({"id":id,"kind":kind,"state":"running","source":payload["source"],"destination":payload["destination"],"input":payload["input"],"bytes":0,"total":0,"completedPaths":[],"skippedPaths":[],"copiedPaths":[],"warnings":[]}),
         ),
+        emitting: Mutex::new(()),
     });
     jobs.insert(id, job.clone());
     if let Some(original) = &retry_of
@@ -322,6 +334,7 @@ mod tests {
         let job = Job {
             cancel: AtomicBool::new(false),
             status: Mutex::new(json!({"id":1,"completedPaths":[],"skippedPaths":[]})),
+            emitting: Mutex::new(()),
         };
         publish(&service, &job, json!({"warning":"one"}));
         publish(&service, &job, json!({"warning":"two"}));
@@ -354,6 +367,7 @@ mod tests {
         let job = Job {
             cancel: AtomicBool::new(false),
             status: Mutex::new(status),
+            emitting: Mutex::new(()),
         };
         publish(
             &service,
@@ -366,6 +380,135 @@ mod tests {
         }
         assert_eq!(status["completedPaths"], json!(["/x"]));
         assert_eq!(status["phase"], "committed");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    fn service_with(name: &str, host: Arc<dyn Host>) -> (Arc<Service>, std::path::PathBuf) {
+        let data = std::env::temp_dir().join(format!(
+            "sp-service-job-{name}-{}-{}",
+            std::process::id(),
+            shell_projection_core::now()
+        ));
+        let service = Service::new(
+            ServiceConfig {
+                data_dir: data.clone(),
+                app_dir_override: None,
+                #[cfg(debug_assertions)]
+                test_root: None,
+            },
+            host,
+        );
+        (service, data)
+    }
+
+    /// A front end whose emit does not return (a renderer that stopped
+    /// reading) holds up the job that publishes, but not `device-job-list`.
+    #[test]
+    fn job_list_answers_while_the_host_blocks_an_emit() {
+        use std::{sync::mpsc, time::Duration};
+        struct Blocking {
+            entered: Mutex<mpsc::Sender<()>>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Host for Blocking {
+            fn emit(&self, event: Event) -> bool {
+                if matches!(event, Event::Job(_)) {
+                    let _ = self.entered.lock().unwrap().send(());
+                    let _ = self.release.lock().unwrap().recv();
+                }
+                true
+            }
+            fn confirm(&self, _: Prompt) -> bool {
+                false
+            }
+        }
+        let (entered, emitting) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (service, data) = service_with(
+            "blocking-emit",
+            Arc::new(Blocking {
+                entered: Mutex::new(entered),
+                release: Mutex::new(released),
+            }),
+        );
+        let job = Arc::new(Job {
+            cancel: AtomicBool::new(false),
+            status: Mutex::new(
+                json!({"id":1,"state":"running","bytes":0,"completedPaths":[],"skippedPaths":[]}),
+            ),
+            emitting: Mutex::new(()),
+        });
+        service.jobs.entries.lock().unwrap().insert(1, job.clone());
+        let publisher = {
+            let (service, job) = (service.clone(), job.clone());
+            std::thread::spawn(move || publish(&service, &job, json!({"bytes":5})))
+        };
+        emitting
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the publish reached the host");
+        let (answer, answered) = mpsc::channel();
+        let lister = {
+            let service = service.clone();
+            std::thread::spawn(move || {
+                let _ = answer.send(dispatch(&service, "device-job-list", Value::Null));
+            })
+        };
+        let listed = answered.recv_timeout(Duration::from_secs(10));
+        release.send(()).unwrap();
+        publisher.join().unwrap();
+        lister.join().unwrap();
+        let listed = listed
+            .expect("device-job-list hung while the host blocked an emit")
+            .unwrap();
+        assert_eq!(listed[0]["bytes"], 5, "{listed}");
+        assert_eq!(listed[0]["revision"], 1, "{listed}");
+        service.shutdown();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Publishes from two threads (the job and a Retry marking it) reach the
+    /// host in revision order.
+    #[test]
+    fn concurrent_publishes_are_emitted_in_revision_order() {
+        struct Recording(Mutex<Vec<u64>>);
+        impl Host for Recording {
+            fn emit(&self, event: Event) -> bool {
+                if let Event::Job(status) = event {
+                    std::thread::yield_now();
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(status["revision"].as_u64().unwrap());
+                }
+                true
+            }
+            fn confirm(&self, _: Prompt) -> bool {
+                false
+            }
+        }
+        let host = Arc::new(Recording(Mutex::new(Vec::new())));
+        let (service, data) = service_with("emit-order", host.clone());
+        let job = Arc::new(Job {
+            cancel: AtomicBool::new(false),
+            status: Mutex::new(json!({"id":1,"completedPaths":[],"skippedPaths":[]})),
+            emitting: Mutex::new(()),
+        });
+        let threads: Vec<_> = (0..2)
+            .map(|n| {
+                let (service, job) = (service.clone(), job.clone());
+                std::thread::spawn(move || {
+                    for i in 0..500 {
+                        publish(&service, &job, json!({"bytes":i,"thread":n}));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let revisions = host.0.lock().unwrap().clone();
+        assert_eq!(revisions, (1..=1000).collect::<Vec<u64>>());
+        service.shutdown();
         let _ = std::fs::remove_dir_all(&data);
     }
 

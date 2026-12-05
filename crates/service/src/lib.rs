@@ -665,6 +665,7 @@ mod tests {
             status: Mutex::new(
                 json!({"id":1,"state":"running","bytes":0,"completedPaths":[],"skippedPaths":[]}),
             ),
+            emitting: Mutex::new(()),
         };
         file_jobs::publish(&fixture.service, &job, json!({"bytes":5,"completed":"/a"}));
         file_jobs::publish(&fixture.service, &job, json!({"skipped":"/b"}));
