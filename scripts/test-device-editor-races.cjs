@@ -121,7 +121,7 @@ function load({ loading = false, preferences } = {}) {
     displayFileType: type => type, closeMenus() {}, showMenu() {}, openConnect() {}, desktopAction() {}, showView() {},
     openExternalEditor() {}, openExternalCopies() {}, requestAnimationFrame: callback => setImmediate(callback),
     // Keeps what is on screen: reset clears it.
-    Terminal: class { constructor() { this.output = ''; } loadAddon() {} open() {} onData() {} onResize() {} focus() {} reset() { this.output = ''; } write(data) { this.output += data; } },
+    Terminal: class { constructor() { this.output = ''; this.options = { cursorBlink: true }; } loadAddon() {} open() {} onData() {} onResize() {} focus() {} reset() { this.output = ''; } write(data) { this.output += data; } },
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} },
   });
   for (const file of ['device-apps.js', 'device-files.js', 'device-history.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer', file), 'utf8'), context, { filename: file });

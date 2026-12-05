@@ -79,6 +79,17 @@ function deviceTool(view) {
 }
 // DeviceApp.rpc short name -> core operation name (scripts/check-operation-names.cjs compares it with the Rust sources).
 const deviceOperationNames = { list:'files.list', read:'files.read', stat:'files.stat', save:'files.write', create:'files.create', chmod:'files.chmod', mkdir:'files.mkdir', rename:'files.rename', remove:'files.remove', processes:'processes.list', terminate:'processes.terminate', run:'programs.run', 'terminal-open':'terminal.open', 'terminal-write':'terminal.write', 'terminal-resize':'terminal.resize', 'serial-probe':'serial.probe' };
+// xterm's DOM renderer blinks the cursor with an infinite CSS animation, which keeps the WebView
+// producing frames for as long as a terminal exists. Blink while there is activity and stop after a quiet spell.
+const CURSOR_BLINK_IDLE_MS = 5000;
+function idleCursorBlink(term, idleMs = CURSOR_BLINK_IDLE_MS) {
+  let timer = null;
+  const set = on => { if (term.options.cursorBlink !== on) term.options.cursorBlink = on; };
+  const stop = () => { if (timer !== null) { clearTimeout(timer); timer = null; } set(false); };
+  const touch = () => { set(true); if (timer !== null) clearTimeout(timer); timer = setTimeout(stop, idleMs); };
+  touch();
+  return { touch, stop };
+}
 class DeviceApp {
   constructor(entry) {
     this.entry = entry; this.id = entry.profile.id; this.editorId = `device-${this.id}-editor`;
@@ -97,7 +108,7 @@ class DeviceApp {
     if (changed) {
       this.listSequence++;
       for (const tool of this.tools.values()) tool.status.textContent = this.online ? t("已連線，請重新整理資料","Connected. Refresh to load current data.") : entry.state === 'serial-login' ? t("等待登入 · 請先在終端機登入裝置","Waiting for login · Log in through the terminal first") : t("裝置離線 · 顯示上次讀取內容","Device offline · Showing the last loaded content");
-      if (this.term) { this.term.reset(); this.term.write(t('\r\n[連線狀態已變更]\r\n','\r\n[Connection state changed]\r\n')); }
+      if (this.term) { this.term.reset(); this.writeTerminal(t('\r\n[連線狀態已變更]\r\n','\r\n[Connection state changed]\r\n')); }
       this.replayLaterOutput();
       const files = this.tools.get('files');
       if (files) {
@@ -115,8 +126,9 @@ class DeviceApp {
   // A device-terminal event. Generations only grow, and a transition (a takeover, a return to the
   // console, a shell lost to a reboot) issues the new one before this window has learned it: output
   // of a newer generation is kept until update() adopts that generation, older output is dropped.
+  writeTerminal(data) { this.term?.write(data); this.cursorBlink?.touch(); }
   terminalOutput(event) {
-    if (event.generation === this.entry.generation) { this.term?.write(event.data); return; }
+    if (event.generation === this.entry.generation) { this.writeTerminal(event.data); return; }
     if (!(event.generation > this.newestGeneration)) return;
     this.laterOutput.push(event); this.laterOutputSize = (this.laterOutputSize || 0) + event.data.length;
     while (this.laterOutputSize > 262144 && this.laterOutput.length) this.laterOutputSize -= this.laterOutput.shift().data.length;
@@ -124,7 +136,7 @@ class DeviceApp {
   replayLaterOutput() {
     const generation = this.entry.generation, kept = [];
     for (const event of this.laterOutput) {
-      if (event.generation === generation) this.term?.write(event.data);
+      if (event.generation === generation) this.writeTerminal(event.data);
       else if (event.generation > generation) kept.push(event);
     }
     this.laterOutput = kept; this.laterOutputSize = kept.reduce((size, event) => size + event.data.length, 0);
@@ -355,8 +367,8 @@ class DeviceApp {
     const node = element('div', undefined, 'terminal'); body.append(this.serialLoginHelp, bar);
     if (this.entry.profile.type === 'serial') body.append(this.buildConsoleLog());
     body.append(node);
-    this.term = new Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000 }); this.fit = new FitAddon.FitAddon(); this.term.loadAddon(this.fit); this.term.open(node);
-    this.term.onData(data => this.rpc('terminal-write', data).catch(error => { this.tools.get('terminal').status.textContent = error.message; }));
+    this.term = new Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000 }); this.cursorBlink = idleCursorBlink(this.term); const terminalWindow = windows.windows.get(this.tools.get('terminal')?.id); if (terminalWindow) { const closed = terminalWindow.onClose; terminalWindow.onClose = () => { closed?.(); this.cursorBlink.stop(); }; } this.fit = new FitAddon.FitAddon(); this.term.loadAddon(this.fit); this.term.open(node);
+    this.term.onData(data => { this.cursorBlink.touch(); return this.rpc('terminal-write', data).catch(error => { this.tools.get('terminal').status.textContent = error.message; }); });
     this.term.onResize(size => { if (this.entry.state !== 'disconnected') this.rpc('terminal-resize', size).catch(() => {}); });
     this.observer = new ResizeObserver(() => { if (!this.tools.get('terminal').node.hidden) this.fit.fit(); }); this.observer.observe(node);
   }

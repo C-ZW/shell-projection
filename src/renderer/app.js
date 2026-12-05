@@ -65,8 +65,14 @@ document.addEventListener('keydown', event => {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'm' && windows.active) { event.preventDefault(); windows.minimize(windows.active); }
   if (!browserOwnsKeys && event.key === 'F11') { event.preventDefault(); windows.showDesktop(); }
 });
-function tickClock() { $('#clock').textContent = new Date().toLocaleString(uiLocale(), { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false }); }
-tickClock(); setInterval(tickClock, 1000);
+// The text has no seconds: write it only when it changes, and wake once a minute, on the minute (the delay is recomputed every time, so sleep/wake and clock changes cannot drift it).
+function tickClock() {
+  const now = new Date(), clock = $('#clock');
+  const text = now.toLocaleString(uiLocale(), { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
+  if (clock.textContent !== text) clock.textContent = text;
+  setTimeout(tickClock, 60000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50);
+}
+tickClock();
 function selectDesktop(node) { document.querySelectorAll('.desktop-file').forEach(item => item.classList.toggle('selected', item === node)); }
 function desktopAction(node, action) {
   node.addEventListener('click', () => selectDesktop(node)); node.addEventListener('dblclick', action);

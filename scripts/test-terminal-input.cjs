@@ -76,7 +76,7 @@ function harness({ deviceWindows = false } = {}) {
       displayFileType: type => type, closeMenus() {}, showMenu() {}, openConnect() {}, desktopAction() {}, showView() {},
       openExternalEditor() {}, openExternalCopies() {}, requestAnimationFrame: callback => setImmediate(callback),
       Option: class extends FakeElement { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
-      Terminal: class { constructor() { terminals.push(this); this.written = []; } loadAddon() {} open() {} onData(callback) { this.input = callback; } onResize(callback) { this.resized = callback; } focus() {} reset() {} write(data) { this.written.push(data); } },
+      Terminal: class { constructor() { terminals.push(this); this.written = []; this.options = { cursorBlink: true }; } loadAddon() {} open() {} onData(callback) { this.input = callback; } onResize(callback) { this.resized = callback; } focus() {} reset() {} write(data) { this.written.push(data); } },
       FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} },
     });
     vm.runInContext('const api = window.projection;', context);
