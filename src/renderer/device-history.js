@@ -54,18 +54,31 @@ function historySkippedList(skipped) {
 function historyLineDiff(oldText, newText, labels, context = 3) {
   // A last line without its newline gets a trailing '\n' in its key, so it differs from the same line with one.
   const split = text => { const lines = text.split('\n'); if (lines[lines.length - 1] === '') lines.pop(); else lines[lines.length - 1] += '\n'; return lines; };
-  const a = split(oldText), b = split(newText), n = a.length, m = b.length, w = m + 1;
-  if (n * m > 4000000) throw new Error(t("檔案太大，無法在此與編輯內容比較","Too large to compare with the editor text here"));
-  const table = new Uint32Array((n + 1) * w);
-  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) table[i * w + j] = a[i] === b[j] ? table[(i + 1) * w + j + 1] + 1 : Math.max(table[(i + 1) * w + j], table[i * w + j + 1]);
-  const ops = []; let i = 0, j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) { ops.push([' ', a[i]]); i++; j++; }
-    else if (table[(i + 1) * w + j] >= table[i * w + j + 1]) ops.push(['-', a[i++]]);
-    else ops.push(['+', b[j++]]);
+  const a = split(oldText), b = split(newText);
+  // Up to 4,000,000 table cells the whole inputs are compared as always. Beyond that the lines the two texts
+  // share at the start and at the end are set aside first and the limit applies to what is left between them.
+  const limit = 4000000, lcsOps = (x, y) => {
+    const n = x.length, m = y.length, w = m + 1, table = new Uint32Array((n + 1) * w), ops = [];
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) table[i * w + j] = x[i] === y[j] ? table[(i + 1) * w + j + 1] + 1 : Math.max(table[(i + 1) * w + j], table[i * w + j + 1]);
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (x[i] === y[j]) { ops.push([' ', x[i]]); i++; j++; }
+      else if (table[(i + 1) * w + j] >= table[i * w + j + 1]) ops.push(['-', x[i++]]);
+      else ops.push(['+', y[j++]]);
+    }
+    while (i < n) ops.push(['-', x[i++]]);
+    while (j < m) ops.push(['+', y[j++]]);
+    return ops;
+  };
+  let ops;
+  if (a.length * b.length <= limit) ops = lcsOps(a, b);
+  else {
+    let head = 0; while (head < a.length && head < b.length && a[head] === b[head]) head++;
+    let tail = 0; while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+    const middleA = a.slice(head, a.length - tail), middleB = b.slice(head, b.length - tail);
+    if (middleA.length * middleB.length > limit) throw new Error(t("檔案太大，無法在此與編輯內容比較","Too large to compare with the editor text here"));
+    ops = [...a.slice(0, head).map(line => [' ', line]), ...lcsOps(middleA, middleB), ...a.slice(a.length - tail).map(line => [' ', line])];
   }
-  while (i < n) ops.push(['-', a[i++]]);
-  while (j < m) ops.push(['+', b[j++]]);
   const changes = ops.flatMap((op, index) => op[0] === ' ' ? [] : [index]);
   if (!changes.length) return '';
   const oldPos = [], newPos = []; let o = 0, p = 0;

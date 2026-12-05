@@ -890,6 +890,20 @@ const tests = {
     assert.notEqual(diff('a\nb', 'a\nb\n\n', labels), '');
     assert.notEqual(diff('a\n', 'a\n\n', labels), '', 'an added empty line is a difference');
   },
+  async 'the history line diff handles a long file with a small edit'() {
+    const h = setup(), diff = h.context.historyLineDiff, labels = ['a', 'b'];
+    const lines = Array.from({ length: 5000 }, (_, index) => `line ${index + 1}`);
+    const edited = [...lines]; edited[2499] = 'changed';
+    const out = diff(lines.join('\n') + '\n', edited.join('\n') + '\n', labels);
+    assert.equal(out, ['--- a', '+++ b', '@@ -2497,7 +2497,7 @@', ' line 2497', ' line 2498', ' line 2499', '-line 2500', '+changed', ' line 2501', ' line 2502', ' line 2503', ''].join('\n'));
+    // A line inserted in the middle and a block removed from it.
+    const inserted = [...lines.slice(0, 10), 'new', ...lines.slice(10)];
+    assert.ok(diff(lines.join('\n') + '\n', inserted.join('\n') + '\n', labels).includes('@@ -8,6 +8,7 @@'));
+    assert.ok(diff(lines.join('\n') + '\n', lines.slice(0, 20).concat(lines.slice(4000)).join('\n') + '\n', labels).includes('-line 21'));
+    // Little in common: still too large.
+    const other = Array.from({ length: 5000 }, (_, index) => `other ${index}`);
+    assert.throws(() => diff(lines.join('\n'), other.join('\n'), labels), /Too large|檔案太大/);
+  },
   // Closing the editor window with unsaved text asks first; only an accepted discard resets the text,
   // and a dirty background tab with no current file (the current document was closed) must not throw.
   async 'closing the editor window asks before discarding and survives having no current file'() {
