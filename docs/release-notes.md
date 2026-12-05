@@ -1,7 +1,7 @@
 Shell Projection 0.2.0 lets a PC supply operations that an embedded Linux device cannot do itself, over SSH, a local shell or a bare serial console. Nothing is installed on the device. It is a single-user tool.
 
 - A file manager, a text editor with content-verified saves, folder-scoped search, command execution, and file and folder transfers between the PC and devices or between devices. When the device lacks a tool such as `stat`, `base64`, `find`, `grep` or a checksum tool, the PC substitutes for it; the capability report shows what is used.
-- File history and snapshots are kept on the PC: the previous and new content of files changed through the desktop or MCP (up to 1 MiB per file), explicit folder snapshots, diffs and undoable restores. See docs/history.md for what is not recorded.
+- File history and snapshots are kept on the PC: the previous and new content of files changed through the desktop, the web front end or MCP (up to 1 MiB per file), explicit folder snapshots, diffs and undoable restores. See docs/history.md for what is not recorded.
 - Serial GUI mode gives the file manager over a serial console after you log in to the device shell. Console output of serial sessions is saved on the PC while the session is in console mode (5 MiB, one rotated file).
 - The desktop app (macOS Apple Silicon) and a standalone stdio MCP server with the same operations are provided as separate packages. The MCP server does not need the desktop app.
 - A web front end, `shell-projection-web`, shows the same UI in a browser tab on the same PC. It listens on 127.0.0.1 only, is protected by an access token and allows one controlling tab. It is run from source (`npm run web`) and is not in the release archives. Read the security model in docs/web.md first.
