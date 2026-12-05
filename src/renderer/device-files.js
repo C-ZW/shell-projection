@@ -102,7 +102,7 @@ DeviceApp.prototype.buildFilesBrowser=function(body) {
   const filters=element('div',undefined,'list-toolbar');this.filter=element('input');this.filter.placeholder=t("篩選目前列表…","Filter this list…");this.filter.setAttribute('aria-label',t("篩選檔名","Filter filenames"));
   this.hiddenFiles=element('input');this.hiddenFiles.type='checkbox';const hidden=element('label');hidden.append(this.hiddenFiles,document.createTextNode(t(" 顯示隱藏檔"," Show hidden files")));
   this.sortFiles=selectField([['name',t("名稱","Name")],['type',t("類型","Type")],['size',t("大小","Size")],['modified',t("修改時間","Modified")]],t("排序","Sort"));this.selectionCount=element('span','','muted');
-  filters.append(this.filter,hidden,this.sortFiles,button(t("全選","Select All"),()=>{this.visibleEntries.forEach(entry=>this.selection.add(entry.path));this.renderFiles();}),this.selectionCount);
+  filters.append(this.filter,hidden,this.sortFiles,button(t("全選","Select All"),()=>{this.selection=new Set(this.visibleEntries.map(entry=>entry.path));this.renderFiles();}),this.selectionCount);
   this.filter.oninput=()=>this.renderFiles();this.hiddenFiles.onchange=()=>this.renderFiles();this.sortFiles.onchange=()=>this.enrichAndRender();
   const search=element('form',undefined,'pathbar');this.searchQuery=element('input');this.searchQuery.placeholder=t("在此資料夾搜尋…","Search this folder…");this.searchQuery.setAttribute('aria-label',t("搜尋文字","Find text"));
   this.searchMode=selectField([['name',t("檔名","Filename")],['content',t("檔案內容","File contents")]],t("搜尋模式","Search mode"));this.recursive=element('input');this.recursive.type='checkbox';this.recursive.checked=true;const recursiveLabel=element('label');recursiveLabel.append(this.recursive,document.createTextNode(t(" 含子資料夾"," Include subfolders")));
@@ -110,7 +110,7 @@ DeviceApp.prototype.buildFilesBrowser=function(body) {
   search.onsubmit=event=>{event.preventDefault();this.searchFiles();};
   this.searchScope=element('div',t("搜尋僅限這個 session 的目前資料夾。","Search is limited to this connection’s current folder."),'fetch-time');
   this.files=element('div',t("連線後即可瀏覽檔案。","Connect to browse files."),'file-list device-files');this.files.tabIndex=0;this.files.setAttribute('role','listbox');this.files.setAttribute('aria-multiselectable','true');
-  this.files.onkeydown=event=>{if(event.target.matches('input,textarea,select'))return;const key=event.key.toLowerCase();if(event.metaKey||event.ctrlKey){if(['a','c','x','v'].includes(key)){event.preventDefault();event.stopPropagation();if(key==='a'){this.visibleEntries.forEach(entry=>this.selection.add(entry.path));this.renderFiles();}else if(key==='v')this.pasteFiles();else this.copyFiles(key==='x');}}else if(key==='delete'||key==='backspace'){event.preventDefault();this.deleteFiles();}};
+  this.files.onkeydown=event=>{if(event.target.matches('input,textarea,select'))return;const key=event.key.toLowerCase();if(event.metaKey||event.ctrlKey){if(['a','c','x','v'].includes(key)){event.preventDefault();event.stopPropagation();if(key==='a'){this.selection=new Set(this.visibleEntries.map(entry=>entry.path));this.renderFiles();}else if(key==='v')this.pasteFiles();else this.copyFiles(key==='x');}}else if(key==='delete'||key==='backspace'){event.preventDefault();this.deleteFiles();}};
   filters.hidden=true;search.hidden=true;
   const searchToggle=button(t("搜尋與篩選","Search and Filter"),()=>{filters.hidden=!filters.hidden;search.hidden=filters.hidden;searchToggle.setAttribute('aria-expanded',String(!search.hidden));if(!search.hidden)this.searchQuery.focus();});searchToggle.setAttribute('aria-expanded','false');actions.append(searchToggle);
   this.fileActions=actions;
@@ -157,6 +157,8 @@ DeviceApp.prototype.enrichAndRender=async function(){
 DeviceApp.prototype.renderFiles=function(){
   const listing=this.listing;if(!listing)return;this.files.replaceChildren();const query=this.filter.value.toLocaleLowerCase(),sort=this.sortFiles.value;
   this.visibleEntries=this.listing.entries.filter(entry=>(this.hiddenFiles.checked||!entry.hidden)&&`${entry.name} ${entry.relative||''}`.toLocaleLowerCase().includes(query)).sort((a,b)=>sort==='size'||sort==='modified'?Number(b[sort]||0)-Number(a[sort]||0):(sort==='type'?a.type.localeCompare(b.type):0)||a.name.localeCompare(b.name));
+  // Entries the filter or the hidden-file switch no longer shows must not stay selected: Cut and Delete would act on them unseen.
+  const shown=new Set(this.visibleEntries.map(entry=>entry.path));for(const selected of this.selection)if(!shown.has(selected))this.selection.delete(selected);
   for(const [index,entry] of this.visibleEntries.entries()){
     const row=element('div',undefined,'device-file-row');row.dataset.path=entry.path;row.setAttribute('role','option');row.setAttribute('aria-selected',String(this.selection.has(entry.path)));row.classList.toggle('selected',this.selection.has(entry.path));
     // Keep the range anchor tied to a file, even when filtering or sorting changes row indices.

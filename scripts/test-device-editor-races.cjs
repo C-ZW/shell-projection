@@ -599,6 +599,21 @@ const tests = {
     current.resolve({path:'/fixture',entries:[{path:'/fixture/current',name:'current',type:'file'}],fetchedAt:2}); await tick();
     assert.ok(r.files.textContent.includes('current'));
   },
+  async 'Select All selects exactly the visible entries and a filter drops hidden selections'() {
+    const h = setup(), r = h.runtime;
+    r.create('files'); r.sortFiles.value = 'name';
+    r.listing = { path: '/d', fetchedAt: 1, entries: ['alpha', 'beta', 'alpine'].map(name => ({ path: `/d/${name}`, name, type: 'file' })) };
+    r.renderFiles();
+    r.selection.add('/d/beta');
+    r.filter.value = 'al'; r.filter.dispatchEvent({ type: 'input' });
+    assert.deepEqual([...r.selection], [], 'a selection that the filter hides is dropped');
+    r.selection.add('/d/beta'); // stale entry left by an earlier state
+    r.filter.parentElement.children.find(node => node.textContent === '全選').click();
+    assert.deepEqual([...r.selection].sort(), ['/d/alpha', '/d/alpine'], 'Select All replaces the selection with the visible entries');
+    r.selection.add('/d/beta');
+    r.files.onkeydown({ key: 'a', metaKey: true, target: { matches: () => false }, preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual([...r.selection].sort(), ['/d/alpha', '/d/alpine'], 'Cmd+A also replaces');
+  },
   async 'a transfer completion leaves navigation and search in control of the file listing'() {
     const h = setup(), r = h.runtime, completions = [];
     r.create('files'); r.sortFiles.value = 'name';
