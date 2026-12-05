@@ -495,6 +495,17 @@ const outcome = async promise => { try { return { ok: true, value: plain(await p
   oneHook(chooser(), 'chooser-cancel').click();
   assert.equal(await picked, false, 'cancelled: false');
   assert.equal(ws.requests('custom-export').length, 2);
+  // A case-insensitive volume treats custom-app.json and Custom-App.json as one file: ask before replacing it.
+  picked = p.api['custom-export']({ id: 'app-1' });
+  await listing('/Users/u', '/Users', [{ name: 'Custom-App.json', dir: false }, { name: 'Apps', dir: true }]);
+  const folded = oneHook(chooser(), 'chooser-name');
+  folded.value = 'custom-app.json'; folded.dispatch('input'); confirm(); await settle();
+  assert.equal(ws.requests('custom-export').length, 2, 'a name differing only in case is not replaced without a second click');
+  assert.match(oneHook(chooser(), 'chooser-error').textContent, /Click Replace again/);
+  folded.value = 'apps'; folded.dispatch('input'); confirm();
+  assert.match(oneHook(chooser(), 'chooser-error').textContent, /A folder with this name exists/, 'a folder differing only in case is not a free name');
+  oneHook(chooser(), 'chooser-cancel').click();
+  assert.equal(await picked, false);
   // The native pickers are never sent to the server; a disconnected page does not open a chooser.
   for (const command of ['choose-key', 'device-pick-files', 'device-pick-folder']) assert.equal(ws.requests(command).length, 0);
   ws.drop(); await settle();

@@ -388,7 +388,8 @@
         else {
           const name = nameInput.value.trim();
           if (!name || name.includes('/') || name.includes('\0') || name === '.' || name === '..') { error.textContent = t('名稱不可包含斜線或使用 . / ..', 'Names cannot contain / or be . or ..'); return; }
-          const existing = state.entries.find(entry => entry.name === name);
+          // Case-insensitive: on a case-insensitive volume a name that differs only in case is the same entry.
+          const folded = name.toLocaleLowerCase(), existing = state.entries.find(entry => entry.name.toLocaleLowerCase() === folded);
           if (existing?.dir) { error.textContent = t('已有同名資料夾，請改用其他檔名。', 'A folder with this name exists. Choose another file name.'); return; }
           if (existing && state.replace !== name) { state.replace = name; error.textContent = t('已有同名檔案。再按一次「取代」會覆寫它。', 'A file with this name exists. Click Replace again to overwrite it.'); update(); return; }
           value = joinPath(state.path, name);
