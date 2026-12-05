@@ -42,7 +42,12 @@ function renderJobs() {
     const row=element('article',undefined,'webapp-row');const info=element('div',undefined,'webapp-info');
     const title=job.kind==='search'?t("搜尋 {path}","Search {path}",{path:job.input.root}):t("{action} {count} 個項目 → {path}","{action} {count} items → {path}",{action:job.input.cut?t("移動","Move"):t("複製","Copy"),count:job.input.paths.length+(job.input.finish?.length||0),path:job.input.directory});
     info.append(element('strong',title),element('small',`${({running:t("執行中","Running"),completed:t("完成","Completed"),failed:t("失敗","Failed"),cancelled:t("已取消","Cancelled")})[job.state]} · ${({copying:t('複製中','Copying'),verifying:t('驗證中','Verifying'),installing:t('安裝中','Installing'),finalizing:t('正在完成','Finalizing'),'install-unknown':t('安裝結果未知','Installation result unknown'),committed:t('已寫入','Written')})[job.phase]||job.phase||''}`));
-    if(job.kind==='transfer') {const progress=element('progress');progress.max=job.total||1;progress.value=job.bytes||0;info.append(progress,element('small',t("{bytes} / {total} · {completed} 完成，{skipped} 略過","{bytes} / {total} · {completed} completed, {skipped} skipped",{bytes:bytes(job.bytes||0),total:bytes(job.total||0),completed:job.completedPaths.length,skipped:job.skippedPaths.length})));}
+    if(job.kind==='transfer') {
+      // While a copy is verified, the bar follows the bytes re-read for it (`verified` of `verifyTotal`).
+      const verifying=job.state==='running'&&job.phase==='verifying'&&Number.isFinite(job.verifyTotal), counts={completed:job.completedPaths.length,skipped:job.skippedPaths.length};
+      const progress=element('progress');progress.max=(verifying?job.verifyTotal:job.total)||1;progress.value=(verifying?job.verified:job.bytes)||0;
+      info.append(progress,element('small',verifying?t("已驗證 {verified} / {total} · {completed} 完成，{skipped} 略過","Verified {verified} / {total} · {completed} completed, {skipped} skipped",{verified:bytes(job.verified||0),total:bytes(job.verifyTotal),...counts}):t("{bytes} / {total} · {completed} 完成，{skipped} 略過","{bytes} / {total} · {completed} completed, {skipped} skipped",{bytes:bytes(job.bytes||0),total:bytes(job.total||0),...counts})));
+    }
     if(job.error)info.append(element('small',localizeError(job.error,job.code)));
     for(const warning of job.warnings||[])info.append(element('small',t("警告：{message}","Warning: {message}",{message:localizeError(warning)})));
     const actions=element('div',undefined,'webapp-actions');

@@ -703,6 +703,32 @@ const tests = {
     update({...job, id:2, revision:2, bytes:6, warnings:['w']});
     assert.match(list.textContent, /警告：w/, 'a new warning renders at once');
   },
+  async 'a transfer being verified shows the bytes re-read, not a frozen 100%'() {
+    const h = setup(), layer = new FakeElement('div');
+    h.context.$ = selector => selector === '#window-layer' ? layer : layer.descendants().find(node => `#${node.id}` === selector) || null;
+    vm.runInContext('jobWindow()', h.context);
+    const list = h.context.$('#file-jobs'), bar = () => list.descendants().find(node => node.tagName === 'PROGRESS');
+    const update = vm.runInContext('updateFileJob', h.context);
+    const job = {id:1, kind:'transfer', input:{paths:['/a'], directory:'/b'}, state:'running', completedPaths:[], skippedPaths:[], total:100};
+    update({...job, revision:1, bytes:100, phase:'copying'});
+    assert.match(list.textContent, /100 B \/ 100 B/);
+    update({...job, revision:2, bytes:100, phase:'verifying', verified:0, verifyTotal:200});
+    assert.match(list.textContent, /驗證中/, 'the phase change renders at once');
+    assert.match(list.textContent, /已驗證 0 B \/ 200 B/);
+    assert.deepEqual([bar().value, bar().max], [0, 200]);
+    update({...job, revision:3, bytes:100, phase:'verifying', verified:120, verifyTotal:200});
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.match(list.textContent, /已驗證 120 B \/ 200 B/, 'verification progress repaints like copy progress');
+    assert.deepEqual([bar().value, bar().max], [120, 200]);
+    update({...job, revision:4, bytes:100, phase:'installing', verified:200, verifyTotal:200});
+    assert.match(list.textContent, /100 B \/ 100 B/, 'after verification the bar shows the copy again');
+    assert.doesNotMatch(list.textContent, /已驗證/);
+    assert.deepEqual([bar().value, bar().max], [100, 100]);
+    update({...job, revision:5, bytes:100, phase:'verifying', verified:50, verifyTotal:200, state:'failed', error:'x'});
+    assert.doesNotMatch(list.textContent, /已驗證/, 'a job that stopped while verifying shows what was copied');
+    update({...job, id:2, revision:1, bytes:7, phase:'verifying'});
+    assert.match(list.textContent, /7 B \/ 100 B/, 'a status without verification counts shows the copy');
+  },
   async 'a completed transfer displays the service warnings'() {
     const h = setup(), layer = new FakeElement('div');
     h.context.$ = selector => selector === '#window-layer' ? layer : layer.descendants().find(node => '#' + node.id === selector) || null;

@@ -221,7 +221,15 @@ fn protect_cut_home(
     }
     Ok(())
 }
-fn hash(driver: &Driver, path: &str, size: u64, check: &dyn Fn() -> Result<()>) -> Result<String> {
+/// SHA-256 of the first `size` bytes of `path`, read chunk by chunk; `read`
+/// is told the bytes read so far after each chunk.
+fn hash(
+    driver: &Driver,
+    path: &str,
+    size: u64,
+    check: &dyn Fn() -> Result<()>,
+    read: &dyn Fn(u64),
+) -> Result<String> {
     let mut digest = Sha256::new();
     let mut offset = 0;
     while offset < size {
@@ -236,6 +244,7 @@ fn hash(driver: &Driver, path: &str, size: u64, check: &dyn Fn() -> Result<()>) 
         }
         digest.update(&bytes);
         offset += bytes.len() as u64;
+        read(offset);
     }
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -246,18 +255,22 @@ fn hash(driver: &Driver, path: &str, size: u64, check: &dyn Fn() -> Result<()>) 
 fn read_unsized(driver: &Driver, path: &str) -> Result<Vec<u8>> {
     driver.read.invoke(R::Download, json!(path))?.bytes()
 }
-/// SHA-256 of the content of a regular file whose stat size is `size`.
+/// SHA-256 of the content of a regular file whose stat size is `size`;
+/// `read` as for [`hash`].
 fn content_digest(
     driver: &Driver,
     path: &str,
     size: u64,
     check: &dyn Fn() -> Result<()>,
+    read: &dyn Fn(u64),
 ) -> Result<String> {
     if size == 0 {
         check()?;
-        Ok(format!("{:x}", Sha256::digest(read_unsized(driver, path)?)))
+        let data = read_unsized(driver, path)?;
+        read(data.len() as u64);
+        Ok(format!("{:x}", Sha256::digest(data)))
     } else {
-        hash(driver, path, size, check)
+        hash(driver, path, size, check, read)
     }
 }
 /// A cut source changed after it was copied (or no longer matches the copy).
@@ -359,6 +372,7 @@ fn verify_source(driver: &Driver, item: &Item, check: &dyn Fn() -> Result<()>) -
             &item.path,
             item.metadata["size"].as_u64().ok_or("檔案大小無效")?,
             check,
+            &|_| {},
         )?;
         if digest != *expected
             || stat(driver, &item.path)?["signature"] != item.metadata["signature"]
@@ -502,9 +516,9 @@ fn remove_matching(
             continue;
         }
         let size = item.metadata["size"].as_u64().ok_or("檔案大小無效")?;
-        let digest = content_digest(source, &item.path, size, check)?;
+        let digest = content_digest(source, &item.path, size, check, &|_| {})?;
         let copy_size = installed["size"].as_u64().ok_or("檔案大小無效")?;
-        if content_digest(destination, &copy, copy_size, check)? != digest {
+        if content_digest(destination, &copy, copy_size, check, &|_| {})? != digest {
             return Err(CUT_CHANGED.into());
         }
         item.digest = Some(digest);
@@ -891,15 +905,28 @@ pub fn transfer_with_pending(
                     );
                 }
                 let expected = format!("{:x}", digest.finalize());
-                progress(
-                    json!({"path":item.path,"bytes":bytes_done,"total":total,"phase":"verifying"}),
-                );
                 // A metadata-only fallback signature cannot see same-second,
                 // same-size edits; re-read the source so the copy stays content-verified.
+                let reread = crate::substitute::weak_signature(&item.metadata["signature"]);
+                // `verified` of `verifyTotal`: bytes re-read so far, the copy and then
+                // the source. Reported every second chunk and at the end of each
+                // read, so verifying (one read per chunk) emits no faster than
+                // copying (a read and a write per chunk).
+                let verify_total = if reread { 2 * length } else { length };
+                progress(
+                    json!({"path":item.path,"bytes":bytes_done,"total":total,"phase":"verifying","verified":0,"verifyTotal":verify_total}),
+                );
+                let report = |before: u64, read: u64| {
+                    if read == length || read.is_multiple_of(2 * CHUNK as u64) {
+                        progress(json!({"verified":before + read}));
+                    }
+                };
                 if stat(source, &item.path)?["signature"] != item.metadata["signature"]
-                    || hash(destination, &path, length, check)? != expected
-                    || (crate::substitute::weak_signature(&item.metadata["signature"])
-                        && content_digest(source, &item.path, size, check)? != expected)
+                    || hash(destination, &path, length, check, &|read| report(0, read))? != expected
+                    || (reread
+                        && content_digest(source, &item.path, size, check, &|read| {
+                            report(length, read)
+                        })? != expected)
                 {
                     return Err("CONFLICT: 傳輸驗證失敗，來源保留".into());
                 }

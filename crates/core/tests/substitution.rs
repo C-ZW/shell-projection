@@ -2196,6 +2196,72 @@ fn transfer_copies_files_whose_stat_size_is_zero() {
     }
 }
 
+/// While a copy is verified, progress counts the bytes re-read (`verified` of
+/// `verifyTotal`): the copy, and the source again when its signature is
+/// metadata-only (above the PC hashing budget without a hash tool). Verifying
+/// reports no more often than copying.
+#[test]
+fn transfer_reports_progress_while_verifying() {
+    const CHUNK: usize = 256 * 1024;
+    let size = 5 * CHUNK + 100;
+    for (name, profile, scripts) in STRATEGIES {
+        let d = device_with(*profile, "local", scripts);
+        let src = d.dir.join("big.bin");
+        let dest = d.dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &content).unwrap();
+        let patches = Mutex::new(Vec::<Value>::new());
+        transfer(
+            &d.driver,
+            &d.driver,
+            &TransferOptions {
+                paths: vec![s(&src)],
+                directory: s(&dest),
+                conflict: "error".into(),
+                cut: false,
+            },
+            true,
+            &|| Ok(()),
+            &|patch| patches.lock().unwrap().push(patch),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(fs::read(dest.join("big.bin")).unwrap() == content, "{name}");
+        let patches = patches.into_inner().unwrap();
+        let copying = patches.iter().filter(|p| p["phase"] == "copying").count();
+        assert_eq!(copying, 6, "{name}");
+        let start = patches
+            .iter()
+            .position(|p| p["phase"] == "verifying")
+            .unwrap_or_else(|| panic!("{name}: no verifying phase"));
+        let reread = *name == "openwrt without hash tools";
+        let total = if reread { 2 * size } else { size } as u64;
+        assert_eq!(patches[start]["verified"], 0, "{name}");
+        assert_eq!(patches[start]["verifyTotal"], total, "{name}");
+        assert_eq!(patches[start]["bytes"], size as u64, "{name}");
+        let verified: Vec<u64> = patches[start + 1..]
+            .iter()
+            .take_while(|p| p.as_object().unwrap().keys().eq(["verified"]))
+            .map(|p| p["verified"].as_u64().unwrap())
+            .collect();
+        // Every second chunk and the end of each read: 2 and 4 chunks, the size.
+        let pass =
+            |before: u64| [2 * CHUNK as u64, 4 * CHUNK as u64, size as u64].map(|n| before + n);
+        let mut expected = pass(0).to_vec();
+        if reread {
+            expected.extend(pass(size as u64));
+        }
+        assert_eq!(verified, expected, "{name}");
+        assert!(verified.len() <= copying, "{name}");
+        assert!(
+            patches[start + 1 + verified.len()..]
+                .iter()
+                .all(|p| p.get("verified").is_none()),
+            "{name}"
+        );
+    }
+}
+
 /// chmod re-tests the type and signature of the entry in the command that
 /// changes the mode: an entry replaced by a symbolic link after the check is
 /// refused instead of changing the mode of the link's target.
